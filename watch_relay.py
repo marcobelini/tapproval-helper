@@ -765,7 +765,7 @@ def run_admin(args):
     a live change with no restart and no dropped card.
     """
     if _probe_relay() is None:
-        print("Tapproval Base is not running. Start a Claude Code session "
+        print("Tapproval is not running on this computer. Start a Claude Code session "
               "(or run --ensure) and try again.", file=sys.stderr)
         return 1
     if args.rotate_token:
@@ -7960,9 +7960,9 @@ def check_codex_hook():
     if trusted is False:
         note_condition(
             "codex",
-            "Codex asks its questions on the computer until you allow "
-            "Tapproval's hooks: in the ChatGPT app, Review hooks, then Allow "
-            "all, and start a new chat; in a terminal, \"Trust all and continue\".")
+            "Codex asks its questions on the computer until you trust "
+            "Tapproval's hooks: in the ChatGPT app, Settings, Hooks, Trust all, "
+            "then a new chat; in a terminal, \"Trust all and continue\".")
         return False
     clear_condition("codex")
     return True

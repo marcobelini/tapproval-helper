@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 230" width="760" height="230" role="img" aria-labelledby="t d">
+  <title id="t">How Tapproval fits together</title>
+  <desc id="d">Your Apple Watch runs the Tapproval app. It talks to Tapproval Base, a free helper on your computer, over your Wi-Fi at home or the internet when you are away. Tapproval Base sits beside Claude Code or Codex on that computer, sends each question to the watch and hands your answer back. Keep the computer on and awake.</desc>
+  <style>
+    .box { fill: #ffffff; stroke: #d0cbc4; stroke-width: 1.5; }
+    .base { fill: #fbeee8; stroke: #d97757; stroke-width: 2; }
+    .h { font: 600 17px -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1f1d1a; }
+    .s { font: 14px -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #5b5750; }
+    .a { font: 13px -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #5b5750; }
+    .line { stroke: #d97757; stroke-width: 2; fill: none; }
+    .note { font: 600 14px -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #b4532f; }
+  </style>
+  <defs>
+    <marker id="end" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#d97757"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="760" height="230" rx="16" fill="#f7f5f2"/>
+
+  <rect class="box" x="24" y="40" width="170" height="104" rx="14"/>
+  <text class="h" x="109" y="78" text-anchor="middle">Apple Watch</text>
+  <text class="s" x="109" y="102" text-anchor="middle">Tapproval app:</text>
+  <text class="s" x="109" y="122" text-anchor="middle">you see and tap</text>
+
+  <path class="line" d="M200 92 L330 92" marker-start="url(#end)" marker-end="url(#end)"/>
+  <text class="a" x="265" y="80" text-anchor="middle">Wi-Fi at home,</text>
+  <text class="a" x="265" y="114" text-anchor="middle">internet away</text>
+
+  <rect class="box" x="336" y="20" width="400" height="144" rx="14" stroke-dasharray="5 4"/>
+  <text class="s" x="536" y="44" text-anchor="middle">Your computer (Mac, Linux or Windows)</text>
+  <rect class="base" x="352" y="58" width="172" height="90" rx="12"/>
+  <text class="h" x="438" y="90" text-anchor="middle">Tapproval Base</text>
+  <text class="s" x="438" y="112" text-anchor="middle">free helper:</text>
+  <text class="s" x="438" y="132" text-anchor="middle">carries questions</text>
+  <path class="line" d="M530 103 L566 103" marker-start="url(#end)" marker-end="url(#end)"/>
+  <rect class="box" x="572" y="58" width="148" height="90" rx="12"/>
+  <text class="h" x="646" y="98" text-anchor="middle">Claude Code</text>
+  <text class="h" x="646" y="122" text-anchor="middle">or Codex</text>
+
+  <text class="note" x="380" y="200" text-anchor="middle">Keep the computer on and awake: while it sleeps, your agent pauses and the watch waits.</text>
+</svg>

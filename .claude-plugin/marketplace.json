@@ -1,19 +1,32 @@
 {
   "name": "tapproval",
-  "description": "Tapproval Base — the computer half of Tapproval, so Claude Code can ask your wrist.",
+  "description": "Tapproval: approve Claude Code from your Apple Watch.",
   "owner": {
-    "name": "Tapproval"
+    "name": "Tapproval",
+    "email": "tapproval@thoughtfulsteward.org"
   },
   "plugins": [
     {
       "name": "tapproval-helper",
+      "displayName": "Tapproval",
       "source": "./",
-      "description": "Tapproval Base — answer Claude Code's permission prompts from your Apple Watch. Nothing is approved automatically unless you turn it on, and a CRITICAL call never is: a person taps Allow or Deny on the watch, or the usual terminal prompt appears exactly as before. Open source, standard-library Python only, no servers, no accounts. Get the watch app from the App Store, or the free-unlock beta on TestFlight.",
-      "version": "1.1.146",
+      "description": "Approve Claude Code from your Apple Watch. Install it on the computer where Claude Code runs; it works with the Tapproval watch app. By default nothing is approved until you tap Allow on the watch or answer the usual prompt in the terminal. No servers, no accounts; open source (MIT). Get the watch app on the App Store, or the free-unlock beta on TestFlight. Not affiliated with Anthropic.",
+      "version": "1.1.147",
       "author": {
-        "name": "Tapproval"
+        "name": "Tapproval",
+        "email": "tapproval@thoughtfulsteward.org",
+        "url": "https://tapproval.thoughtfulsteward.org"
       },
-      "homepage": "https://github.com/marcobelini/tapproval-helper",
+      "homepage": "https://tapproval.thoughtfulsteward.org/apple-watch-claude-code.html",
+      "repository": "https://github.com/marcobelini/tapproval-helper",
+      "license": "MIT",
+      "keywords": [
+        "apple-watch",
+        "approvals",
+        "permissions",
+        "tapproval",
+        "claude-code"
+      ],
       "category": "workflow"
     }
   ]

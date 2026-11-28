@@ -13996,6 +13996,19 @@ class TestPluginManifest:
         assert _helper_manifest(
             ".claude-plugin", "plugin.json")["version"] == crc.__version__
 
+    def test_it_shows_as_tapproval_with_the_same_words_in_both_files(self):
+        """One name for people, "Tapproval"; the id stays tapproval-helper so
+        no install becomes a second plugin (2026-11-28)."""
+        market = _helper_manifest(".claude-plugin", "marketplace.json")
+        plugin = _helper_manifest(".claude-plugin", "plugin.json")
+        entry, = market["plugins"]
+        assert plugin["displayName"] == entry["displayName"] == "Tapproval"
+        assert plugin["description"] == entry["description"]
+        assert plugin["homepage"] == entry["homepage"]
+        assert plugin["homepage"].startswith("https://tapproval.thoughtfulsteward.org/")
+        assert "Base" not in plugin["description"]
+        assert "Not affiliated with Anthropic" in plugin["description"]
+
     def test_marketplace_lists_the_plugin_it_ships(self):
         market = _helper_manifest(".claude-plugin", "marketplace.json")
         plugin = _helper_manifest(".claude-plugin", "plugin.json")
@@ -23596,7 +23609,7 @@ def test_the_tester_note_names_the_helper_the_build_expects():
     with open(swift, encoding="utf-8") as handle:
         expected = re.search(r'static let expected = "([^"]+)"', handle.read()).group(1)
     with open(note, encoding="utf-8") as handle:
-        named = re.findall(r"needs helper (\d+\.\d+\.\d+)", handle.read())
+        named = re.findall(r"needs Tapproval (\d+\.\d+\.\d+) on your computer", handle.read())
     assert named, "the tester note no longer names a helper"
     assert set(named) == {expected}, (named, expected)
 
@@ -25452,8 +25465,9 @@ class TestCodexAgent:
         said = capsys.readouterr().out
         assert "Trust all and continue" in said and "/hooks" not in said
         # The ChatGPT app (Codex's desktop app since 2026-07) has its own
-        # buttons: an app user is never told the terminal's words alone.
-        assert "Review hooks" in said and "Allow all" in said
+        # place: Settings, Hooks, Trust all; a chat shows no "Review hooks"
+        # button (seen in the real app, 2026-11-28).
+        assert "Settings, Hooks" in said and "Review hooks" not in said
 
 
 class TestTheWatchLearnsWhichAgentsAreWired:
@@ -25515,8 +25529,8 @@ class TestTheCodexPluginFolderChangesOnlyOnPurpose:
     that is what you mean: move the version in its plugin.json, say so in
     the release notes, and record the new pair here."""
 
-    VERSION = "1.0.0"
-    FINGERPRINT = "11e14605bab7edcb6c64e63017b5f6ea12ce4525702e7700523b502803d60361"
+    VERSION = "1.1.0"
+    FINGERPRINT = "5712b100386e764396867dd3f90ac339de3d35f227cfded461bc8ef3d5f52a19"
 
     def test_the_folder_is_the_one_recorded_with_its_version(self):
         with open(os.path.join(CODEX_PLUGIN_DIR, ".codex-plugin", "plugin.json"),
@@ -25565,6 +25579,22 @@ class TestCodexPlugin:
         assert ask["command"].endswith('/tapproval.py" permission')
         assert ask["timeout"] == crc.WATCH_HOOK_TIMEOUT
         assert hooks["PermissionRequest"][0]["matcher"] == "*"
+
+    def test_it_looks_like_tapproval_in_the_chatgpt_app(self):
+        """ChatGPT reads `interface`, not `homepage`: without it the plugin
+        showed a placeholder icon, "Tapproval Helper" and "Website:
+        Unavailable" (2026-11-28)."""
+        face = self._manifest("codex-plugin", ".codex-plugin", "plugin.json")["interface"]
+        assert face["displayName"] == "Tapproval" == face["developerName"]
+        for key in ("websiteURL", "privacyPolicyURL"):
+            assert face[key].startswith("https://tapproval.thoughtfulsteward.org/"), key
+        for key in ("logo", "composerIcon"):
+            path = os.path.join(CODEX_PLUGIN_DIR, face[key])
+            with open(path, "rb") as handle:
+                assert handle.read(8) == b"\x89PNG\r\n\x1a\n", key
+        words = face["longDescription"]
+        assert "Base" not in words and "helper" not in words.lower()
+        assert "not affiliated with OpenAI" in words and "computer where Codex runs" in words
 
     def test_the_script_switches_the_wrist_on_as_the_claude_plugin_does(self):
         assert _codex_plugin_script().WRIST == crc.WATCH_ENV
@@ -25643,8 +25673,9 @@ class TestCodexPluginInTheHelper:
         crc.run_status()
         said = capsys.readouterr().out
         assert "Codex         : the Codex plugin, not trusted yet" in said
-        # The plugin's hooks run only in a chat started after allowing them.
-        assert "Allow all" in said and "new chat" in said
+        # Trust is on the plugin's own page in the ChatGPT app, and its hooks
+        # run only in a chat started after that (2026-11-28, the real app).
+        assert "Plugins, Tapproval, \"Trust all\"" in said and "new chat" in said
         self._config(trusted=True)
         crc.run_status()
         assert "Codex         : the Codex plugin, trusted" in capsys.readouterr().out
@@ -25825,7 +25856,8 @@ class TestCodexHookTrust:
         assert watch_relay.check_codex_hook() is False
         said = [c for c in watch_relay.conditions() if c["key"] == "codex"]
         assert said and "Trust all and continue" in said[0]["detail"], said
-        assert "Review hooks" in said[0]["detail"] and "Allow all" in said[0]["detail"]
+        assert "Settings, Hooks, Trust all" in said[0]["detail"]
+        assert "Review hooks" not in said[0]["detail"]
         assert "new chat" in said[0]["detail"], said   # setup runs only in the next chat
         self._trust(key)
         assert watch_relay.check_codex_hook() is True

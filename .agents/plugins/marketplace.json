@@ -1,5 +1,8 @@
 {
   "name": "tapproval",
+  "interface": {
+    "displayName": "Tapproval"
+  },
   "owner": {
     "name": "Tapproval",
     "email": "tapproval@thoughtfulsteward.org"
@@ -7,7 +10,7 @@
   "plugins": [
     {
       "name": "tapproval-helper",
-      "description": "Tapproval Base for Codex: Codex's questions on your Apple Watch.",
+      "description": "Approve Codex from your Apple Watch.",
       "source": {
         "source": "local",
         "path": "./codex-plugin"

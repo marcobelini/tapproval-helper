@@ -1,11 +1,11 @@
 #!/bin/bash
-# Tapproval Base uninstaller — a clean exit, announced first.
+# Tapproval uninstaller — a clean exit, announced first.
 #
 #   curl -fsSL https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/uninstall.sh | bash
 #
 set -euo pipefail
 
-echo "Tapproval Base uninstaller — here is everything it will do:"
+echo "Tapproval uninstaller — here is everything it will do:"
 echo "  1. Remove Base's hooks, settings entries and login wake-up"
 echo "     (a settings backup is kept)"
 echo "  2. Stop the local relay"
@@ -91,5 +91,5 @@ rm -rf "$HOME"/.tapproval.superseded-* "$HOME"/.tapproval.fresh-*
 
 echo ""
 echo "TAPPROVAL_BASE_REMOVED"
-echo "OK: Tapproval Base is gone. The audit log (~/.claude/risk-audit.jsonl)"
+echo "OK: Tapproval is gone from this computer. The audit log (~/.claude/risk-audit.jsonl)"
 echo "    was left for you to keep or delete."

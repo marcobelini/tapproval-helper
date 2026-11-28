@@ -1,6 +1,6 @@
 # Security
 
-Tapproval Base decides whether a tool call reaches you or runs, so a bug
+Tapproval decides whether a tool call reaches you or runs, so a bug
 here is a bug in someone's permission boundary. Reports are welcome and
 will be taken seriously.
 
@@ -35,7 +35,7 @@ longer. A problem that is not yet fixed is not described in public.
 ## What is known and accepted
 
 - **A process running as you, on your machine, can talk to the local
-  relay.** Base does not defend against a compromised machine: such a
+  relay.** Tapproval does not defend against a compromised machine: such a
   process can read the key file too. Another account on the same Mac
   cannot, and neither can a port-forward into it: loopback alone opens only
   `/health`, and everything else takes the key file, which only your own
@@ -55,13 +55,18 @@ longer. A problem that is not yet fixed is not described in public.
   words only, never a command, and the turn runs without network access,
   with writes limited to the workspace and anything else sent back to you
   for approval. A chat that connection cannot limit this way is refused.
-- **The Codex plugin downloads Base, then steps aside.** Its first session
-  start clones this repository into `~/.tapproval` over HTTPS, as the
-  terminal installer does, and from then on its two hooks only hand over to
-  that copy, which updates itself. Codex runs the plugin's hooks only after
-  you trust them, and asks again if the plugin's own folder changes; it
-  does not ask when Base updates, because Base's code is outside that
-  folder. That is the trade: one trust click for every update, in exchange
+- **The Codex plugin downloads Tapproval, then steps aside.** Its first
+  session start clones this repository into `~/.tapproval` over HTTPS, as
+  the terminal installer does, and from then on its two hooks only hand
+  over to that copy, which updates itself. Codex runs the plugin's hooks
+  only after you choose **Trust all** for them (on the plugin's page in the
+  ChatGPT app, or Settings, Hooks), and asks again if the plugin's own
+  folder changes; it does not ask when Tapproval updates, because its code
+  is outside that folder. **What Trust all allows:** two commands, one at
+  each session start (download or start Tapproval) and one at each
+  question Codex would ask you (show it on your watch). Both run outside
+  Codex's sandbox, as every hook does, and neither approves anything by
+  itself. That is the trade: one trust click for every update, in exchange
   for trusting what this repository publishes, as a terminal install does.
 - **Cards travel through your own private iCloud or a tunnel** when you
   are away from home. The tunnel carries them in transit only; in iCloud a
@@ -98,7 +103,7 @@ longer. A problem that is not yet fixed is not described in public.
   for the exact command (or the web host) in the project's
   `.claude/settings.local.json`, or a switch to accept edits for this
   session. Never to your user or shared project settings, never on a
-  CRITICAL card, and never anything Base cannot read word for word. Until
+  CRITICAL card, and never anything Tapproval cannot read word for word. Until
   then the watch offers "Always allow for this session", which the relay
   remembers until it restarts and which writes nothing.
   Codex cards are answered once: the watch offers no "don't ask again"

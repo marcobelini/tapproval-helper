@@ -1,4 +1,4 @@
-# Tapproval Base uninstaller for Windows: a clean exit, announced first.
+# Tapproval uninstaller for Windows: a clean exit, announced first.
 #
 #   irm https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/uninstall.ps1 | iex
 #
@@ -6,7 +6,7 @@
 # bridge, so there is nothing of the Mac's to stop.
 $ErrorActionPreference = "Continue"
 
-Write-Host "Tapproval Base uninstaller - here is everything it will do:"
+Write-Host "Tapproval uninstaller - here is everything it will do:"
 Write-Host "  1. Remove Base's hooks and settings entries (a settings backup is kept)"
 Write-Host "  2. Stop the local relay and its travel tunnel"
 Write-Host "  3. Delete ~\.tapproval (the helper, its data and its logs)"

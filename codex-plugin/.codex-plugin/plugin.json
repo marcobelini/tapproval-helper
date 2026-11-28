@@ -1,14 +1,28 @@
 {
   "name": "tapproval-helper",
-  "version": "1.0.0",
-  "description": "Tapproval Base for Codex: Codex's questions on your Apple Watch, marked by risk, answered with a tap. Needs the Tapproval watch app.",
+  "version": "1.1.0",
+  "description": "Approve Codex from your Apple Watch. Install it on the computer where Codex runs; it works with the Tapproval watch app.",
   "author": {
     "name": "Tapproval",
-    "email": "tapproval@thoughtfulsteward.org"
+    "email": "tapproval@thoughtfulsteward.org",
+    "url": "https://tapproval.thoughtfulsteward.org"
   },
-  "homepage": "https://tapproval.thoughtfulsteward.org",
+  "homepage": "https://tapproval.thoughtfulsteward.org/apple-watch-codex.html",
   "repository": "https://github.com/marcobelini/tapproval-helper",
   "license": "MIT",
-  "keywords": ["apple-watch", "approvals", "permissions", "hooks", "codex"],
-  "hooks": "./hooks/hooks.json"
+  "keywords": ["apple-watch", "approvals", "permissions", "tapproval", "codex"],
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "Tapproval",
+    "shortDescription": "Approve Codex from your Apple Watch",
+    "longDescription": "Tapproval puts Codex's questions on your Apple Watch, each marked by its risk, and your tap answers them. Install it on the computer where Codex runs, together with the Tapproval app on your watch. By default nothing is approved until you tap. It has no servers and no accounts: questions travel encrypted between your own computer and your own watch. Open source (MIT) on GitHub. Made by the Tapproval app's developer; not affiliated with OpenAI.",
+    "developerName": "Tapproval",
+    "category": "Productivity",
+    "websiteURL": "https://tapproval.thoughtfulsteward.org/apple-watch-codex.html",
+    "privacyPolicyURL": "https://tapproval.thoughtfulsteward.org/privacy.html",
+    "logo": "./assets/tapproval.png",
+    "composerIcon": "./assets/tapproval-small.png",
+    "brandColor": "#E28B6A",
+    "screenshots": []
+  }
 }
