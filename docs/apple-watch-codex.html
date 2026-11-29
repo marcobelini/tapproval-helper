@@ -34,7 +34,7 @@
 <p>Get <a href="https://apps.apple.com/app/tapproval/id6805869018">Tapproval on the App Store</a>. Downloaded it on your iPhone and it isn't on the watch? Open the Watch app on the iPhone and tap <b>Install</b> next to Tapproval under <b>Available Apps</b>.</p>
 
 <h2 id="helper">2. Install the helper</h2>
-<p>The watch needs a small bridge on the computer, called Tapproval Base. It is open source and uses only Python's standard library. In a terminal, one command:</p>
+<p>The watch needs Tapproval on the computer as well. It is open source and uses only Python's standard library. In a terminal, one command:</p>
 <pre data-copy-label="helper install command">curl -fsSL https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/install.sh | bash</pre>
 <p>On Windows, <a href="https://github.com/marcobelini/tapproval-helper#readme">the helper's README</a> has the PowerShell line. The installer finds Codex's folder (<code>~/.codex</code>, or wherever <code>CODEX_HOME</code> points) and adds Tapproval's hook to Codex's <code>hooks.json</code>. It changes nothing else of Codex's. If you use Claude Code too, it wires that in the same run.</p>
 

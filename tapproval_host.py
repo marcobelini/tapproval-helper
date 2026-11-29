@@ -734,7 +734,7 @@ def login_file_text(python, relay):
         for char in '\\"`$':
             word = word.replace(char, "\\" + char)
         return '"%s"' % word.replace("%", "%%")
-    return ("[Desktop Entry]\nType=Application\nName=Tapproval Base\n"
+    return ("[Desktop Entry]\nType=Application\nName=Tapproval\n"
             "Comment=Lets your watch reach this computer after a restart\n"
             "Exec=%s %s --ensure\nTerminal=false\nNoDisplay=true\n"
             "X-GNOME-Autostart-enabled=true\n" % (quoted(python), quoted(relay)))

@@ -113,7 +113,7 @@ class Risk(IntEnum):
 # One number the whole install can be identified by. Surfaced by --status
 # and by the relay's /health, so a support question ("what are you
 # running?") has an answer that does not depend on the user knowing.
-__version__ = "1.1.147"
+__version__ = "1.1.148"
 
 # The project's own public page. Not a deployment hostname — those belong
 # in site-rules.json — but a constant of the project itself, the same way
@@ -6104,7 +6104,7 @@ def run_command(words):
         script = os.path.join(here, "uninstall.sh")
         call = ["bash", script]
     if not os.path.exists(script):
-        print("Tapproval: the uninstaller is not beside this helper (%s). "
+        print("Tapproval: the uninstaller is not beside this copy (%s). "
               "A plugin install is removed with /plugin uninstall %s; the "
               "README says how to clear what that leaves."
               % (script, PLUGIN_NAME), file=sys.stderr)
@@ -6738,7 +6738,7 @@ def connection_lines(health, tunnel, away_ok):
         lines.append("Next step     : start it: python3 ~/.tapproval/watch_relay.py --ensure")
         lines.append("Relay log     : %s" % RELAY_LOG_PATH)
         return lines
-    lines.append("Relay         : running, helper %s" % health.get("helper", "?"))
+    lines.append("Relay         : running, version %s" % health.get("helper", "?"))
     icloud = health.get("alert_route") == "bridge"
     lines.append("iCloud route  : %s" % ("on (the Mac bridge is polling)" if icloud
                                          else "off (no Mac bridge is polling)"))

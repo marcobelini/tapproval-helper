@@ -108,7 +108,7 @@ python3 "$DIR/watch_relay.py" --ensure
 
 echo ""
 echo "TAPPROVAL_BASE_READY"
-echo "OK: Tapproval Base is ready. Start a new Claude Code or Codex session,"
+echo "OK: Tapproval is ready. Start a new Claude Code or Codex session,"
 echo "    then open Tapproval on your watch, on the same Wi-Fi - it pairs by itself."
 echo "    It worked when this computer's name is at the top of the watch's list."
 echo "    Keep this computer on and awake: while it sleeps, your agent pauses"
