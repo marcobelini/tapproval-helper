@@ -17,7 +17,7 @@
 <header class="top"><a href="./" style="display:flex;align-items:center;gap:12px;color:inherit"><img src="img/icon.png" alt=""><strong>Tapproval</strong></a></header>
 <main class="policy">
 <h1>Tapproval Privacy Policy</h1>
-<p><em>Last updated: 25 November 2026</em></p>
+<p><em>Last updated: 29 November 2026</em></p>
 <p>Tapproval is built so that your data stays yours.</p>
 <h2>What Tapproval collects</h2>
 <p><strong>Nothing.</strong> Tapproval has no accounts, no analytics, no tracking, and
@@ -28,14 +28,14 @@ conversations, or your taps.</p>
 the App Store since 24 October 2026. Earlier versions sign everything, so nobody can
 fake or change an answer, but do not encrypt it.</p>
 <ul>
-<li><strong>On your own devices.</strong> The watch app talks directly to a small
-  helper running on your own computer, over your own network. Prompts,
+<li><strong>On your own devices.</strong> The watch app talks directly to Tapproval
+  on your own computer, over your own network. Prompts,
   sessions and decisions travel between your watch and your computer —
   nowhere else. On this road it is encrypted, and the watch accepts only
   your computer's own certificate, so nobody on the same network can read
   what passes. Every request is also signed, so nobody can fake or change
   an answer.</li>
-<li><strong>In your own iCloud, on a Mac.</strong> On a Mac the helper installs a small
+<li><strong>In your own iCloud, on a Mac.</strong> On a Mac, Tapproval installs a small
   bridge, so approval cards also travel through CloudKit's <em>private
   database</em>, storage that belongs to your personal Apple ID. Your answers
   go back the same way. The same place holds a "last seen" time for the
@@ -67,13 +67,13 @@ fake or change an answer, but do not encrypt it.</p>
   and the names of the last three slash commands you sent (never what you
   wrote).</li>
 <li><strong>With Codex, on your own computer.</strong> From watch app 3.0, if you use
-  Codex, the helper reads Codex's own chat list and conversations from
+  Codex, Tapproval on your computer reads Codex's own chat list and conversations from
   your computer and talks to Codex through its private connection on that
   same computer, to show its sessions on the watch, carry its prompts and
   your answers, and pass on what you send it from the wrist. A message
   you send to Codex or Claude Code from the watch is handled by that
-  agent just as if you had typed it, under your own account with it; the
-  helper itself sends nothing to OpenAI or Anthropic.</li>
+  agent just as if you had typed it, under your own account with it;
+  Tapproval itself sends nothing to OpenAI or Anthropic.</li>
 </ul>
 <h2>Purchases</h2>
 <p>Tapproval offers an optional $1 tip ("Coffee for the developer") and,
@@ -86,8 +86,8 @@ whether this Apple ID has unlocked each agent, how many free answers it has used
 how many answers it has given since unlocking. How many coffees you have
 given is kept on the watch only. A TestFlight copy keeps its purchases on
 the watch and out of your iCloud.</p>
-<h2>What the open-source helper stores locally</h2>
-<p>The helper keeps a few files on your computer. In its own folder,
+<h2>What Tapproval stores on your computer</h2>
+<p>Tapproval keeps a few files on your computer. In its own folder,
 <code>~/.tapproval</code>: its logs (the relay's, the travel tunnel's, and the output
 of work you start from the watch), the pairing keys for your watch, the
 travel address, the crash record described below and, on a Mac, the
@@ -95,14 +95,14 @@ iCloud bridge. Beside Claude Code's own files it keeps the audit log
 described below. If you use Codex, it adds its hook to Codex's
 <code>hooks.json</code> (in <code>~/.codex</code>, or wherever <code>CODEX_HOME</code> points) and changes
 nothing else of Codex's. (An older install kept some of these loose in your home
-folder as <code>~/.tapproval-…</code>; the helper moves them into <code>~/.tapproval</code> by
+folder as <code>~/.tapproval-…</code>; Tapproval moves them into <code>~/.tapproval</code> by
 itself.) None of them leaves your computer.</p>
 <p>A picture in a conversation is sent to the watch from memory. To send a
-smaller copy, the helper writes it briefly to a private temporary folder
+smaller copy, Tapproval writes it briefly to a private temporary folder
 that only your account can open, makes the copy there with macOS's own
 <code>sips</code>, and deletes the folder straight away. The copy then lives only in
-the helper's memory.</p>
-<p>To stay current, a helper installed with the one-line installer fetches
+Tapproval's memory.</p>
+<p>To stay current, a copy installed with the one-line installer fetches
 its own new versions from GitHub at most once an hour. One installed as a
 Claude Code plugin instead asks GitHub once a day for the newest version
 number, so the watch can say when an update is waiting. Neither sends
@@ -114,7 +114,7 @@ name, the tier, the answer, and the card's own text: the command, or the
 file it would write, with its path. Anything shaped like a password, key
 or token is removed first. It never holds what a file would contain, and
 it never leaves your computer.</p>
-<p><strong>A crash record.</strong> If the relay, the part of the helper that keeps
+<p><strong>A crash record.</strong> If the relay, the part of Tapproval that keeps
 running, fails, it writes down what failed before it tries anything else,
 so that a fault cannot pass unnoticed. A failure in the permission hook
 itself simply leaves the ordinary prompt in your terminal. This one is
@@ -126,7 +126,7 @@ its own faults the same way, to your own computer, over the connection it
 is already using: what went wrong, the app's version and the watch's
 watchOS version, and, for a problem with the App Store, which country's
 store answered. It goes nowhere else.</p>
-<p>The helper can also e-mail a crash record, and on your machine it will
+<p>Tapproval can also e-mail a crash record, and on your machine it will
 not: doing so needs a mail key kept outside the program, and a copy you
 install does not have one. So it records the fault and shows it to you,
 and sends nothing to anybody. If you ever want us to see one, you send
@@ -148,7 +148,7 @@ decisions and audit log stay on your own devices and in your own iCloud.
 We have no servers, no accounts and no analytics, so there is nothing for
 us to look at, sell, lose or be asked to hand over.</p>
 <p>That is not just a promise about our intentions — it is a fact about the
-architecture, and you can check it. The helper that runs on your computer
+architecture, and you can check it. The part of Tapproval that runs on your computer
 is open source, and the watch app talks only to it and to your own
 Apple ID's private iCloud storage.</p>
 <p>In legal terms: for what happens inside the app we are not a <em>controller</em>
@@ -242,8 +242,8 @@ and the date at the top says when.</p>
 <p>Questions, and any request about your own data:
 <strong>tapproval@thoughtfulsteward.org</strong></p>
 <p>This policy is published at https://tapproval.thoughtfulsteward.org/privacy.html,
-which is where the App Store listing links. The watch app does not carry a
-copy of its own; the page is the policy.</p>
+which is where the App Store listing links. The watch app carries the same
+text, under Settings → How it works → Privacy policy.</p>
 <p>We have not appointed a Data Protection Officer, and are not required to:
 Tapproval is not a public authority, its core activity is not large-scale
 monitoring of people, and it processes no special categories of data

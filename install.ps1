@@ -98,7 +98,7 @@ if ($LASTEXITCODE -ne 0) { throw "the hook could not be installed (exit $LASTEXI
 
 Write-Host ""
 Write-Host "TAPPROVAL_BASE_READY"
-Write-Host "OK: Tapproval Base is ready. Start a new Claude Code or Codex session,"
+Write-Host "OK: Tapproval is ready. Start a new Claude Code or Codex session,"
 Write-Host "    then open Tapproval on your watch, on the same Wi-Fi - it pairs by itself."
 Write-Host "    It worked when this computer's name is at the top of the watch's list."
 Write-Host "    Keep this computer on and awake: while it sleeps, your agent pauses"

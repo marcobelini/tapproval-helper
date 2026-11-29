@@ -20387,7 +20387,7 @@ class TestTheBetaIsOfferedWherePeopleAlreadyAre:
 
     def test_the_installer_names_the_beta_after_its_ready_lines(self):
         script = self._read("install.sh")
-        ready = 'echo "TAPPROVAL_BASE_READY"\necho "OK: Tapproval Base is ready.'
+        ready = 'echo "TAPPROVAL_BASE_READY"\necho "OK: Tapproval is ready.'
         assert ready in script, "callers match these lines exactly"
         assert script.index(self.INSTALLER) > script.index("TAPPROVAL_BASE_READY")
 
@@ -22951,13 +22951,13 @@ class TestConditionsCarryATone:
 
     # (key, how the sentence opens) for every note_condition(..., tone="in_hand").
     IN_HAND = {
-        ("update", "A newer helper is waiting to take over."),
+        ("update", "A newer Tapproval is waiting to take over."),
         ("tunnel", "The away address changed."),
         ("tunnel", "Answering from away stopped. Reopening it"),
         ("bonjour", "The network announcement stopped"),
         # A tip, not a fault: the old helper keeps working, and the owner
         # releases often, so this must never look like something broke.
-        ("outdated", "A newer helper is out."),
+        ("outdated", "A newer Tapproval is out."),
     }
 
     @staticmethod
@@ -31609,7 +31609,7 @@ class TestEveryHostHasItsOwnWindows:
         assert crc.install_launch_agent() is True
         text = target.read_text(encoding="utf-8")
         assert text.startswith("[Desktop Entry]\n")
-        assert "Name=Tapproval Base\n" in text and "relay\n" not in text.split("Exec=")[0]
+        assert "Name=Tapproval\n" in text and "relay\n" not in text.split("Exec=")[0]
         assert text == tapproval_host.login_file_text("/usr/bin/python3", crc._relay_path())
         assert 'Exec="/usr/bin/python3" "' in text and '--ensure\n' in text
         assert crc.remove_launch_agent() is True and not target.exists()
@@ -31692,7 +31692,7 @@ class TestEveryHostHasItsOwnWindows:
                                            "tapproval-relay.desktop", "tapproval-base.desktop")
         monkeypatch.setattr(watch_relay._host, "is_mac", lambda: False)
         assert watch_relay._rename_old_login_file() is True
-        assert "Name=Tapproval Base\n" in new.read_text(encoding="utf-8") and not old.exists()
+        assert "Name=Tapproval\n" in new.read_text(encoding="utf-8") and not old.exists()
 
     def test_an_update_gives_no_login_file_to_an_install_that_had_none(
             self, linux, monkeypatch, tmp_path):

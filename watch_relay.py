@@ -205,13 +205,13 @@ def install_crash_reporting():
     # once it was answered, so its row leaves on its own an hour after the
     # last one (owner, 2026-11-21 review).
     def _wrist(entry):
-        note_condition("crash", "Tapproval's helper hit a problem it did not "
+        note_condition("crash", "Tapproval on this computer hit a problem it did not "
                        "expect (%s). It is written down on the computer; "
                        "restarting the computer clears this."
                        % entry.get("message", "")[:80])
 
     def _wrist_request(entry):
-        note_condition("crash", "Tapproval's helper hit a problem it did not "
+        note_condition("crash", "Tapproval on this computer hit a problem it did not "
                        "expect (%s). It is written down on the computer, "
                        "and this clears on its own within an hour."
                        % entry.get("message", "")[:80], expires_in=CRASH_ROW_SECONDS)
@@ -454,7 +454,7 @@ ADMIN_CONDITIONS = {
     # wrist, false, for the rest of a long session.
     "/admin/update-deferred": lambda: note_condition(
         "update",
-        "A newer helper is waiting to take over. It will replace this one "
+        "A newer Tapproval is waiting to take over. It will replace this one "
         "the next time Claude Code or Codex starts with no card waiting.",
         tone="in_hand"),
     # The hourly pull failed in a way the next one will repeat (a diverged
@@ -462,8 +462,8 @@ ADMIN_CONDITIONS = {
     # goes to the log, not to the wrist.
     "/admin/update-stuck": lambda: note_condition(
         "stuck",
-        "The helper on this computer can no longer update itself, so it "
-        "will miss fixes. Ask Claude Code to reinstall Tapproval's helper."),
+        "Tapproval on this computer can no longer update itself, so it "
+        "will miss fixes. Ask Claude Code to reinstall Tapproval."),
     "/admin/update-unstuck": lambda: clear_condition("stuck"),
     # The detached --bridge-update could not install the pinned bridge.
     # Fixed wording, no body, like update-stuck: why goes to the bridge's
@@ -487,7 +487,7 @@ def check_helper_is_visible():
     if HELPER_VERSION == "unknown":
         note_condition(
             "helper",
-            "This relay cannot see the Tapproval helper on this computer, "
+            "This relay cannot see which Tapproval is on this computer, "
             "so it cannot tell you which version is running.")
         return False
     clear_condition("helper")
@@ -973,7 +973,7 @@ def check_for_newer_helper(releases=_helper_releases, auto_update=_auto_update_o
     elif any(version > ours for version in missed):
         note_condition(
             "outdated",
-            "A newer helper is out. Claude Code can install updates by "
+            "A newer Tapproval is out. Claude Code can install updates by "
             "itself: type /plugin, open Marketplaces, choose tapproval and "
             "pick Enable auto-update.", tone="in_hand")
     else:
@@ -1877,9 +1877,9 @@ def check_dashboard_is_loaded():
     if _DASHBOARD_ERROR:
         note_condition(
             "dashboard",
-            "Part of the Tapproval helper failed to load, so sessions and "
+            "Part of Tapproval on this computer failed to load, so sessions and "
             "threads cannot show here. Approvals still reach your wrist; "
-            "reinstalling the helper should fix it.")
+            "reinstalling Tapproval there should fix it.")
         return False
     clear_condition("dashboard")
     return True
@@ -2564,7 +2564,7 @@ def ensure_claude_on_path(environ=None, homes=None):
                 return True
     except Exception:
         pass
-    note_condition("claude", "The helper cannot find Claude Code on your "
+    note_condition("claude", "Tapproval cannot find Claude Code on your "
                              "computer, so messages from the watch cannot "
                              "be sent. Open Claude Code there once, then try "
                              "again.")
@@ -6318,7 +6318,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         if not isinstance(on, bool):
             self._send_json({"error": "expected {\"on\": true or false}"}, 400)
         elif not _plugin_install():
-            self._send_json({"error": "This helper updates itself when Claude Code or Codex starts."}, 409)
+            self._send_json({"error": "Tapproval on this computer updates itself when Claude Code or Codex starts."}, 409)
         else:
             state, why = set_auto_update(on)
             if why:
