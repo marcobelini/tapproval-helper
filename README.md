@@ -31,8 +31,8 @@ or Windows computer running Claude Code or Codex.
 **Three steps, about two minutes:**
 
 1. **On your iPhone, get the watch app:** [Tapproval on the App Store](https://apps.apple.com/app/tapproval/id6805869018). Not on the watch? Open the Watch app on the iPhone and tap **Install** under **Available Apps**. From the beta, tap **Accept**, then **Install**: Accept alone puts nothing on the watch.
-2. **On your computer, add the Tapproval plugin:** for Claude Code, two lines typed into Claude Code; for Codex, install it from Codex's own plugin list; or one line in a terminal for either or both ([Install](#install), below). macOS, Linux and Windows.
-3. **On your watch, open Tapproval, on the same Wi-Fi.** It finds the computer and pairs by itself; click **Allow** if the computer asks. It worked when your computer's name is at the top of the watch's list. From then on, what your agent asks comes to your wrist, marked by its risk, at home or away.
+2. **On your computer, in a project, tell Claude Code or Codex: *Install marcobelini/tapproval-helper*.** It installs Tapproval itself; approve when it asks. Then, in Claude Code, start a new session; in Codex, choose **Trust all** for Tapproval's two hooks and start a new chat. Other ways to install are under [Install](#install), below. macOS, Linux and Windows.
+3. **On your watch, open Tapproval, on the same Wi-Fi.** It finds the computer and pairs by itself; click **Allow** if the computer asks. A card, **Tapproval is set up**, then arrives on the watch: tap **Allow** on it, and you have seen the whole road work. It approves nothing. From then on, what your agent asks comes to your wrist, marked by its risk, at home or away.
 
 On the App Store: free for 2 weeks or 100 answers, whichever lasts longer, then one purchase per agent (Claude Code, Codex). No subscription.
 In the TestFlight beta the unlock is free.
@@ -81,18 +81,27 @@ Two lines, typed into Claude Code itself:
 /plugin install tapproval-helper@tapproval
 ```
 
-Quit Claude Code and run `claude` again, and that is the whole setup. The plugin registers
+Then start a new session (in a terminal, quit Claude Code and run `claude` again; in the Claude app, open a new session), and that is the whole setup. The plugin registers
 the permission hook and wires the relay to start itself with every
 session; there is nothing to keep running and nothing to maintain.
 
 **Prefer to let the agent do it?** Tell Claude Code, in its own chat
 (from your phone works too):
 
-> Install the Tapproval plugin from marcobelini/tapproval-helper
+> Install marcobelini/tapproval-helper
 
-### Codex: from Codex's plugin list
+### Codex: tell it, or use its plugin list
 
-In the ChatGPT app (Codex's desktop app, renamed in 2026): choose
+**Let Codex do it.** In a project Codex trusts, tell it:
+
+> Install marcobelini/tapproval-helper
+
+It asks before it installs (with the `codex` command, to add the plugin;
+in the ChatGPT app, to run the installer below): approve. Then trust the
+hooks and start a new chat, as below. In a folder Codex does not trust,
+it cannot ask, and answers with these steps instead.
+
+**Or in the ChatGPT app** (Codex's desktop app, renamed in 2026): choose
 **Plugins** in the sidebar, then **Add** and **Add a marketplace**, enter
 `marcobelini/tapproval-helper` as the source and choose **Add
 marketplace**. Open **Tapproval** and choose **Install plugin**. In a
@@ -117,6 +126,10 @@ the plugin's own folder (`codex-plugin/`) holds only its two hooks and one
 small script, which a Tapproval update leaves alone. On the rare release that
 changes that folder, Codex asks once more, and the release notes say so.
 `uninstall.sh` takes the plugin out with everything else.
+
+Then open Tapproval on the watch, on the same Wi-Fi. The first time, a card
+saying **Tapproval is set up** arrives: tap **Allow** on it to see that
+answers reach this computer. It approves nothing else.
 
 ### Or one line in a terminal: Codex, Claude Code, or both
 
@@ -178,7 +191,9 @@ your first Claude Code session brings Tapproval back by itself.
 
 Then install **Tapproval** on your Apple Watch and open it once on the
 same Wi-Fi — it finds this computer by itself, pairs automatically, and
-quietly learns how to reach it when you're away from home. Downloaded it
+quietly learns how to reach it when you're away from home. The first time,
+a card saying **Tapproval is set up** comes to the watch; tapping **Allow**
+on it shows that answers reach this computer, and does nothing else. Downloaded it
 on your iPhone and it isn't on the watch? Open the Watch app on the
 iPhone and tap **Install** next to Tapproval under **Available Apps**.
 
@@ -274,8 +289,9 @@ the Mac bridge.
 
 **If your user uses Codex** (or you are Codex), add Codex's plugin:
 `codex plugin marketplace add marcobelini/tapproval-helper`, then
-`codex plugin add tapproval-helper@tapproval` (or use the installer
-below). Afterwards, tell them to allow the hooks once, which you cannot do
+`codex plugin add tapproval-helper@tapproval`, or use the installer
+below, which is the way when `codex` is not on the PATH (a ChatGPT app
+install keeps it inside the app). Afterwards, tell them to allow the hooks once, which you cannot do
 for them: in the ChatGPT app, **Plugins**, **Tapproval**, **Trust all**,
 and then a new chat; in `codex` in a terminal, **Trust all and
 continue**.
@@ -288,11 +304,12 @@ three:
     claude plugin install tapproval-helper@tapproval
 
 Both succeed in a couple of seconds. Then tell your user two things:
-**quit this session and run `claude` again** — Tapproval starts from a
+**start a new session** (in a terminal, quit and run `claude` again; in the Claude app, open a new session) — Tapproval starts from a
 hook that fires when a session begins, so the session you installed
 from cannot start it, and you cannot start a session for them — and
 open Tapproval on their watch on the same Wi-Fi. The
-watch finds the computer by itself and confirms on its own screen. What
+watch finds the computer by itself, and a card, **Tapproval is set up**,
+asks them to tap Allow once to see it work. What
 they get: every permission prompt as a card on the wrist, and **live
 access to their sessions** — the running list, the conversation as it
 happens, and a way to send instructions back.
@@ -337,7 +354,9 @@ open Tapproval on the watch now. (A computer that has never paired opens
 the window by itself for half an hour after every Claude Code or Codex
 session starts, so a first install needs no command — but then the computer shows
 "Allow a watch to pair?" when the watch knocks, and your user clicks
-**Allow** on it. On Linux the dialog needs a desktop and zenity or
+**Allow** on it. Then the watch
+then gets one card, "Tapproval is set up"; tell your user to tap Allow on
+it. On Linux the dialog needs a desktop and zenity or
 kdialog; on Windows it is Windows' own. Where no such dialog can be shown,
 such as a computer with no screen, use `--pair`.)
 

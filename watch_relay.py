@@ -160,6 +160,11 @@ PAIR_WINDOW_CLAIMS = 3      # one watch: its ask, and two more if the answer is 
 PAIR_FIRST_WINDOW_SECONDS = 1800   # never paired: half an hour, re-lit by every session start
 PAIR_ASK_SECONDS = 120      # how long the Mac's "Allow a watch?" question waits for a click
 PAIR_CONSENT_SECONDS = 120  # how long an Allow lets that address claim its key
+# Where iCloud can carry the key, how long the "Allow this watch?" question
+# waits for it first: the bridge puts the key in iCloud a little after the
+# relay starts, and a watch opened in that gap pairs silently a few seconds
+# later instead of asking anyone to click (onboarding ADR, 2026-11-30).
+PAIR_ICLOUD_GRACE_SECONDS = 45.0
 DEFAULT_WAIT = 6.0     # how long POST /card blocks by default
 try:
     # One number, one owner: the hook's wait, its timeout and this clamp
@@ -2635,8 +2640,32 @@ def ask_owner_to_pair(client_ip):
     return allowed
 
 
+def _icloud_pairs_it_first(auth, ticket, sleep=time.sleep):
+    """True when nobody needs asking after all: while iCloud can carry the
+    key, wait up to PAIR_ICLOUD_GRACE_SECONDS for the watch to arrive with
+    it, or for the door to shut or be replaced. False, at once, where iCloud
+    carries nothing (Linux, Windows, a Mac signed out) — and after the wait,
+    for a watch on another Apple Account, which never sees the key."""
+    try:
+        if not icloud_carries_the_key():
+            return False
+    except Exception:
+        return False
+    deadline = time.monotonic() + PAIR_ICLOUD_GRACE_SECONDS
+    while time.monotonic() < deadline:
+        if auth.paired_ever or not auth.asks_for(ticket):
+            return True
+        sleep(0.25)
+    return False
+
+
 def _settle_pair_request(auth, client_ip, ticket):
     """Ask, then record the answer — a no if the asking itself breaks."""
+    if _icloud_pairs_it_first(auth, ticket):
+        auth.drop_asking(client_ip, ticket)
+        print("relay: pairing from %s needed no question: iCloud carried the key"
+              % client_ip, file=sys.stderr)
+        return
     allowed = False
     try:
         allowed = ask_owner_to_pair(client_ip)
@@ -7020,6 +7049,10 @@ class Auth:
         self._consented = {}        # address -> until when its Allow holds
         self._asking = None         # (address, window) the Mac is asking about now
         self._window_gen = 1        # which window an answer belongs to
+        # Called once, off the lock, when the first watch ever reaches this
+        # machine (the relay sends its setup card). None outside a running
+        # relay: --pair, the installer and the e2e scripts send nothing.
+        self.on_first_pair = None
         self._load()
         # A machine that has never paired opens its door for a while at
         # every relay start (here) and every --ensure (relight), not
@@ -7218,12 +7251,15 @@ class Auth:
                                  "label": str(label or "Apple Watch")[:40],
                                  "issued": int(time.time()), "last_seen": 0,
                                  "source": source})
-            if not self.paired_ever:
+            first = not self.paired_ever
+            if first:
                 # The first watch is through: the first-run door shuts
                 # behind it. From here only --pair opens one.
                 self._window_until = 0.0
             self.paired_ever = True
             self.save()
+        if first:
+            self._first_pair()
         return token
 
     def revoke_token(self, token):
@@ -7325,6 +7361,20 @@ class Auth:
             self._asking = (client_ip, self._window_gen)
             return self._window_gen
 
+    def asks_for(self, ticket):
+        """Is the door that asked (``ticket``) still the open one?"""
+        with self._lock:
+            return (ticket == self._window_gen and self._window_asks
+                    and time.time() < self._window_until)
+
+    def drop_asking(self, client_ip, ticket):
+        """Free the question slot with nothing asked and nothing decided:
+        iCloud paired the watch, or the door shut, while the question
+        waited. The door is left as it is."""
+        with self._lock:
+            if self._asking == (client_ip, ticket):
+                self._asking = None
+
     def finish_asking(self, client_ip, allowed, ticket):
         """An Allow lets this address claim for PAIR_CONSENT_SECONDS.
         Anything else — Don't Allow, no answer, no way to ask — shuts the
@@ -7402,6 +7452,18 @@ class Auth:
             self.paired_ever = True
             self._window_until = 0.0
             self.save()
+        self._first_pair()
+
+    def _first_pair(self):
+        """Tell the relay, once, that the first watch has arrived. Never
+        raises: pairing has happened whatever the card does."""
+        callback = self.on_first_pair
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception as error:
+            print("relay: no setup card: %s" % error, file=sys.stderr)
 
 
 # What the bridge last said of this Mac's iCloud account (/bridge-status):
@@ -8120,6 +8182,30 @@ def _classified_card(command):
     return card
 
 
+# The first watch ever to reach this machine gets one card of its own, so
+# the person setting up sees the whole road work within seconds instead of
+# waiting for Claude's next question (onboarding ADR, 2026-11-30). It
+# belongs to no prompt and no session: an answer is taken by the card's own
+# id (CardQueue.decide), so it can approve nothing else. LOW, so a closed
+# watch offers Allow first; never "always", which needs can_always.
+SETUP_CARD = {"tier": "LOW", "headline": "Tapproval is set up",
+              "detail": ("Tap Allow to finish. This card only checks that "
+                         "your answers reach your computer; it approves nothing."),
+              "project": "Tapproval"}
+SETUP_CARD_WAIT = 1800      # half an hour on the wrist, then it goes
+
+
+def send_setup_card(queue, wait=SETUP_CARD_WAIT):
+    """Put the setup card on the wrist, unless a real question is already
+    there: that one proves the road as well, and two cards at once is how a
+    tap meant for one lands on the other. Returns the waiting thread."""
+    if queue.pending():
+        print("relay: no setup card: a real card is already waiting", file=sys.stderr)
+        return None
+    print("relay: the first watch is here; sending the setup card", file=sys.stderr)
+    return _inject(queue, dict(SETUP_CARD), wait)
+
+
 def _inject(queue, card, wait):
     def worker():
         card_id, decision, _answer = queue.submit(card, wait)
@@ -8575,6 +8661,8 @@ def main(argv=None):
         auth.path = AUTH_FILE
     print("relay: listening on http://%s:%d" % (args.host, args.port),
           file=sys.stderr)
+    # The first watch ever to arrive gets the setup card.
+    auth.on_first_pair = lambda: send_setup_card(queue)
     _start_tls(args, queue, auth)
     stop_slow_parts = _start_slow_parts(args, queue, auth)
     threading.Thread(target=watch_bridge, args=(queue,), daemon=True).start()
