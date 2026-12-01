@@ -1,0 +1,89 @@
+# Issues that wait on the person who opened them (the owner, 2026-12-01).
+#
+# In plain words: when we have answered and the next move is theirs, the
+# issue gets one of two labels. Fourteen quiet days later it gets one
+# friendly reminder, and seven days after that it closes, saying it can be
+# reopened any time. If they reply, the label comes off and a person
+# answers. Nothing without one of these labels is ever closed here, and
+# pull requests are never touched. RELEASING.md, "Replying to people",
+# has the rule this follows.
+name: issues waiting for a reply
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+  issue_comment:
+    types: [created]
+
+# Only issues are written: labels and comments, nothing in the repository.
+permissions:
+  issues: write
+
+jobs:
+  remind-and-close:
+    if: github.event_name != 'issue_comment'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # We think it is solved: an answer, a workaround, or a cause outside
+      # Tapproval. Silence then means it is, so it closes as completed.
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          only-issue-labels: "solved, please confirm"
+          days-before-issue-stale: 14
+          days-before-issue-close: 7
+          days-before-pr-stale: -1
+          days-before-pr-close: -1
+          stale-issue-label: "reminder sent"
+          remove-issue-stale-when-updated: true
+          close-issue-reason: completed
+          stale-issue-message: >
+            A gentle reminder (this one is automatic): we believe this is
+            solved. If it still happens, just reply here and I'll pick it up
+            again. Otherwise this issue closes in a week, and you can reopen
+            it any time. Thanks again for reporting it. — Marco
+          close-issue-message: >
+            Closing this, as we believe it is solved (automatic, after three
+            quiet weeks). If it comes back, reply here or reopen it and I'll
+            look again. Thank you! — Marco
+      # We need something from them (a log, the steps). Silence means we
+      # cannot act on it, so it closes as not planned.
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          only-issue-labels: "needs info"
+          days-before-issue-stale: 14
+          days-before-issue-close: 7
+          days-before-pr-stale: -1
+          days-before-pr-close: -1
+          stale-issue-label: "reminder sent"
+          remove-issue-stale-when-updated: true
+          close-issue-reason: not_planned
+          stale-issue-message: >
+            A gentle reminder (this one is automatic): to look into this I
+            still need the details asked for above. Reply whenever you can.
+            If I don't hear back, this issue closes in a week, and you can
+            reopen it any time. — Marco
+          close-issue-message: >
+            Closing this for now, without the details to act on (automatic,
+            after three quiet weeks). Reopen it any time with them and I'll
+            take it from there. Thank you! — Marco
+
+  # The person who opened the issue replied: the next move is ours again.
+  their-reply:
+    if: >
+      github.event_name == 'issue_comment' &&
+      !github.event.issue.pull_request &&
+      github.event.comment.user.login == github.event.issue.user.login
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Take the waiting labels off
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: |
+          for label in "solved, please confirm" "needs info" "reminder sent"; do
+            gh issue edit "$NUMBER" --repo "$REPO" --remove-label "$label" || true
+          done

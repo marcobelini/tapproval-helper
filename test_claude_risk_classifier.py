@@ -13620,6 +13620,41 @@ class TestEveryPublicWorkflowIsPublished:
         assert missing == []
 
 
+@pytest.mark.private_layout
+class TestTheIssueWaitingWorkflowClosesOnlyWhatItShould:
+    """issue-waiting.yml closes issues on the public helper (the owner,
+    2026-12-01). It may close only issues carrying one of the two waiting
+    labels, never a pull request, and it may write nothing but issues."""
+
+    @staticmethod
+    def _text():
+        with open(os.path.join(_ROOT, "helper", ".github", "workflows", "issue-waiting.yml"),
+                  encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_every_closing_step_is_held_to_one_waiting_label(self):
+        text = self._text()
+        steps = text.split("- uses: actions/stale@")[1:]
+        assert len(steps) == 2
+        labels = sorted(re.search(r'only-issue-labels: "([^"]+)"', s).group(1) for s in steps)
+        assert labels == ["needs info", "solved, please confirm"]
+        for step in steps:
+            assert "days-before-pr-stale: -1" in step and "days-before-pr-close: -1" in step
+            assert "days-before-issue-stale: 14" in step and "days-before-issue-close: 7" in step
+
+    def test_it_writes_issues_and_nothing_else_with_pinned_actions(self):
+        text = self._text()
+        permissions = re.search(r"^permissions:\n((?:  .*\n)+)", text, re.M).group(1)
+        assert permissions.strip() == "issues: write"
+        for used in re.findall(r"uses: (\S+)", text):
+            assert re.match(r"[\w-]+/[\w-]+@[0-9a-f]{40}$", used), used
+
+    def test_only_the_person_who_opened_it_takes_the_labels_off(self):
+        text = self._text()
+        assert "github.event.comment.user.login == github.event.issue.user.login" in text
+        assert "!github.event.issue.pull_request" in text
+
+
 class TestTheSyncScriptSaysWhatItDidAndDidNot:
     """`sync-helper.sh` publishes to the public repo. Two of the things it
     said about itself were wrong on 2026-09-17, in the same way: a
