@@ -30,7 +30,7 @@ jobs:
       # Tapproval. Silence then means it is, so it closes as completed.
       - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
         with:
-          only-issue-labels: "solved, please confirm"
+          only-issue-labels: "solved: please confirm"
           days-before-issue-stale: 14
           days-before-issue-close: 7
           days-before-pr-stale: -1
@@ -84,6 +84,6 @@ jobs:
           REPO: ${{ github.repository }}
           NUMBER: ${{ github.event.issue.number }}
         run: |
-          for label in "solved, please confirm" "needs info" "reminder sent"; do
+          for label in "solved: please confirm" "needs info" "reminder sent"; do
             gh issue edit "$NUMBER" --repo "$REPO" --remove-label "$label" || true
           done

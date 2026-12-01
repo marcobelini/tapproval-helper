@@ -13637,10 +13637,19 @@ class TestTheIssueWaitingWorkflowClosesOnlyWhatItShould:
         steps = text.split("- uses: actions/stale@")[1:]
         assert len(steps) == 2
         labels = sorted(re.search(r'only-issue-labels: "([^"]+)"', s).group(1) for s in steps)
-        assert labels == ["needs info", "solved, please confirm"]
+        assert labels == ["needs info", "solved: please confirm"]
         for step in steps:
             assert "days-before-pr-stale: -1" in step and "days-before-pr-close: -1" in step
             assert "days-before-issue-stale: 14" in step and "days-before-issue-close: 7" in step
+
+    def test_no_label_name_has_a_comma(self):
+        # actions/stale and gh both read a comma as "and another label":
+        # "solved, please confirm" became "solved" AND "please confirm",
+        # which no issue carries, and GitHub refused it besides (2026-12-01).
+        text = self._text()
+        names = re.findall(r'(?:only-issue-labels|stale-issue-label): "([^"]+)"', text)
+        names += re.findall(r'"([^"]+)"', re.search(r"for label in (.+); do", text).group(1))
+        assert len(names) >= 5 and not [n for n in names if "," in n]
 
     def test_it_writes_issues_and_nothing_else_with_pinned_actions(self):
         text = self._text()
@@ -20045,6 +20054,23 @@ class TestTheSitemapDatesFollowThePages:
             text = handle.read()
         assert text.index("python3 render-sitemap.py") < text.index('copy_public_tree "$CLONE"\n')
 
+    def test_the_site_keeps_its_own_pages_and_only_dates_move_forward(self, sitemap):
+        # The site's /setup.html is unknown here; copying ours over the
+        # site's sitemap dropped it (2026-12-01).
+        site = self._xml(("", "2026-11-30"), ("setup.html", "2026-12-01"),
+                         ("changelog.html", "2026-11-20"), ("privacy.html", "2026-11-29"))
+        ours = self._xml(("", "2026-11-01"), ("changelog.html", "2026-12-01"),
+                         ("privacy.html", "2026-11-29"), ("gone.html", "2026-12-01"))
+        assert sitemap.merge(site, ours) == self._xml(
+            ("", "2026-11-30"), ("setup.html", "2026-12-01"),
+            ("changelog.html", "2026-12-01"), ("privacy.html", "2026-11-29"))
+
+    def test_the_site_sync_merges_rather_than_copies(self):
+        with open(os.path.join(_ROOT, "sync-site.sh"), encoding="utf-8") as handle:
+            text = handle.read()
+        assert 'render-sitemap.py --into "$SITE/public/sitemap.xml"' in text
+        assert "sitemap.xml\" \"$SITE" not in text and 'cp helper/docs/sitemap.xml' not in text
+
     def test_the_dates_are_set_on_the_committed_sitemap(self, sitemap, tmp_path):
         # The sync tolerates this file uncommitted, because a --check
         # rewrites it; an uncommitted entry must not ride along.
@@ -20377,6 +20403,8 @@ class TestTheReleaseWritesTheWebsite:
     site repository, with bun kept off PATH."""
 
     IDENTITY = "Tapproval <99010972+marcobelini@users.noreply.github.com>"
+    SITEMAP = ("<url><loc>https://tapproval.thoughtfulsteward.org/changelog.html</loc>"
+               "<lastmod>%s</lastmod></url>\n")
 
     @staticmethod
     def _script(name):
@@ -20398,8 +20426,11 @@ class TestTheReleaseWritesTheWebsite:
         (product / "helper" / "docs").mkdir(parents=True)
         (product / "sync-site.sh").write_text(self._script("sync-site.sh"))
         (product / "sync-site.sh").chmod(0o755)
-        for name in ("changelog.html", "privacy.html", "sitemap.xml"):
+        for name in ("render-sitemap.py", "render_page.py"):
+            (product / name).write_text(self._script(name))
+        for name in ("changelog.html", "privacy.html"):
             (product / "helper" / "docs" / name).write_text("<p>%s one</p>\n" % name)
+        (product / "helper" / "docs" / "sitemap.xml").write_text(self.SITEMAP % "2026-12-01")
         git(product, "init", "-q", "-b", "main")
         git(product, "add", "-A")
         git(product, "commit", "-q", "-m", "product")
@@ -20414,7 +20445,7 @@ class TestTheReleaseWritesTheWebsite:
         (work / "README.md").write_text("site\n")
         (work / "src" / "content" / "pages" / "changelog.ts").write_text("old\n")
         (work / "src" / "content" / "pages" / "privacy.ts").write_text("old\n")
-        (work / "public" / "sitemap.xml").write_text("old\n")
+        (work / "public" / "sitemap.xml").write_text(self.SITEMAP % "2026-11-01")
         git(work, "init", "-q", "-b", "main")
         git(work, "add", "-A")
         git(work, "commit", "-q", "-m", "site")
