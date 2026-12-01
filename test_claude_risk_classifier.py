@@ -20618,6 +20618,37 @@ class TestTheInstallerEndsWithTheNextSteps:
         out = self._ending(codex=True, claude=True)
         assert out.index("1. Codex") < out.index("2. Claude Code") < out.index("3. Open Tapproval")
 
+    @posix_scripts
+    def test_its_ending_survives_curl_pipe_bash(self, tmp_path):
+        """Under `curl ... | bash` the script arrives on bash's input, and a
+        command that reads its input swallows every line after it. The relay
+        --ensure leaves running did exactly that, so no one ever saw the
+        ready line, the OK or the next steps (2026-12-01). The stand-in
+        python3 here reads all its input, as that relay did."""
+        script = self._script()
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        stand_in = bin_dir / "python3"
+        stand_in.write_text("#!/bin/sh\ncat >/dev/null\n")
+        stand_in.chmod(0o755)
+        detect = script[script.index('had_codex=""'):script.index("# One call: --watch")]
+        rest = script[script.index('python3 "$DIR/ClaudeRiskClassifier.py"'):]
+        piped = "set -euo pipefail\nDIR=/nowhere\n" + detect + rest
+        done = subprocess.run([_BASH], input=piped, capture_output=True, text=True,
+                              env={"HOME": str(tmp_path), "PATH": "%s:/usr/bin:/bin" % bin_dir})
+        assert done.returncode == 0, done.stderr
+        assert "TAPPROVAL_BASE_READY" in done.stdout
+        assert "Open Tapproval on your watch" in done.stdout
+
+    @posix_scripts
+    def test_no_command_it_runs_reads_the_piped_script(self):
+        """Every git and python3 line keeps off bash's input, so the next
+        one added cannot swallow the rest of the script either."""
+        for line in self._script().splitlines():
+            code = line.split("#", 1)[0]
+            if re.search(r"(^|\s)(git clone|python3) ", code):
+                assert "</dev/null" in code, line
+
     def test_windows_ends_the_same_way(self):
         path = os.path.join(_ROOT, "install.ps1")
         if not os.path.isfile(path):

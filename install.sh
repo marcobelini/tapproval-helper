@@ -26,7 +26,7 @@ if [ -d "$DIR/.git" ]; then
     # while every hook still pointed here (2026-10-19 review).
     fresh="$DIR.fresh-$$"
     rm -rf "$fresh"
-    if git clone -q --depth 1 "$REPO" "$fresh"; then
+    if git clone -q --depth 1 "$REPO" "$fresh" </dev/null; then
       # The installed Mac bridge, the helper's data (the paired watches'
       # keys among it), its logs and the user's site rules live in the
       # checkout but are not part of it (gitignored): they move with the
@@ -97,7 +97,7 @@ elif [ -d "$DIR" ]; then
   git -C "$DIR" fetch -q --depth 1 origin main
   git -C "$DIR" checkout -q -f -B main --track origin/main
 else
-  git clone -q --depth 1 "$REPO" "$DIR"
+  git clone -q --depth 1 "$REPO" "$DIR" </dev/null
 fi
 
 # Which agents were here before the install, for the next steps at the
@@ -110,8 +110,12 @@ if command -v claude >/dev/null 2>&1 || [ -d "$HOME/.claude" ]; then had_claude=
 # One call: --watch wires enforce mode and the relay address so the first
 # card reaches the wrist. As two calls the transcript promised "shadow
 # mode, work a week" and, three lines later, "wrist approvals are ON".
-python3 "$DIR/ClaudeRiskClassifier.py" --install --watch
-python3 "$DIR/watch_relay.py" --ensure
+# Neither reads this script's input (</dev/null): under `curl | bash` that
+# input is the rest of this script, and the relay --ensure leaves running
+# inherited it and swallowed every line below, so no one ever saw the ready
+# line or the next steps (found 2026-12-01, recording a first install).
+python3 "$DIR/ClaudeRiskClassifier.py" --install --watch </dev/null
+python3 "$DIR/watch_relay.py" --ensure </dev/null
 
 echo ""
 echo "TAPPROVAL_BASE_READY"
@@ -128,7 +132,8 @@ echo "Next:"
 step=1
 if [ -n "$had_codex" ]; then
   echo "  $step. Codex: choose \"Trust all\" for Tapproval's two hooks (codex asks when it"
-  echo "     next starts; in the ChatGPT app: Settings, Hooks), then start a new chat."
+  echo "     next starts; in the ChatGPT app: Settings, Hooks), then send any message"
+  echo "     in a new chat: Codex starts Tapproval with a chat's first message."
   step=$((step + 1))
 fi
 if [ -n "$had_claude" ]; then

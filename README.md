@@ -31,7 +31,7 @@ or Windows computer running Claude Code or Codex.
 **Three steps, about two minutes:**
 
 1. **On your iPhone, get the watch app:** [Tapproval on the App Store](https://apps.apple.com/app/tapproval/id6805869018). Not on the watch? Open the Watch app on the iPhone and tap **Install** under **Available Apps**. From the beta, tap **Accept**, then **Install**: Accept alone puts nothing on the watch.
-2. **On your computer, in a project, tell Claude Code or Codex: *Install marcobelini/tapproval-helper*.** It installs Tapproval itself; approve when it asks. Then, in Claude Code, start a new session; in Codex, choose **Trust all** for Tapproval's two hooks and start a new chat. Other ways to install are under [Install](#install), below. macOS, Linux and Windows.
+2. **On your computer, add Tapproval to your agent.** Claude Code: tell it *Install marcobelini/tapproval-helper*, approve when it asks, then start a new session. Codex: in the ChatGPT app, add the marketplace `marcobelini/tapproval-helper` under **Plugins** and install Tapproval; in a terminal, run the one install line below. Then choose **Trust all** for its two hooks and send any message in a new chat ([Install](#install), below). macOS, Linux and Windows.
 3. **On your watch, open Tapproval, on the same Wi-Fi.** It finds the computer and pairs by itself; click **Allow** if the computer asks. A card, **Tapproval is set up**, then arrives on the watch: tap **Allow** on it, and you have seen the whole road work. It approves nothing. From then on, what your agent asks comes to your wrist, marked by its risk, at home or away.
 
 On the App Store: free for 2 weeks or 100 answers, whichever lasts longer, then one purchase per agent (Claude Code, Codex). No subscription.
@@ -90,18 +90,13 @@ session; there is nothing to keep running and nothing to maintain.
 
 > Install marcobelini/tapproval-helper
 
-### Codex: tell it, or use its plugin list
+### Codex: from its plugin list, or one line in a terminal
 
-**Let Codex do it.** In a project Codex trusts, tell it:
+Asking Codex to install it is not dependable: the same words led a new
+Codex four different ways in ten tries (2026-12-01), one of them a Codex
+"skill" that does nothing for Tapproval. These steps worked every time.
 
-> Install marcobelini/tapproval-helper
-
-It asks before it installs (with the `codex` command, to add the plugin;
-in the ChatGPT app, to run the installer below): approve. Then trust the
-hooks and start a new chat, as below. In a folder Codex does not trust,
-it cannot ask, and answers with these steps instead.
-
-**Or in the ChatGPT app** (Codex's desktop app, renamed in 2026): choose
+**In the ChatGPT app** (Codex's desktop app, renamed in 2026): choose
 **Plugins** in the sidebar, then **Add** and **Add a marketplace**, enter
 `marcobelini/tapproval-helper` as the source and choose **Add
 marketplace**. Open **Tapproval** and choose **Install plugin**. In a
@@ -118,8 +113,10 @@ says "2 hooks need review": choose **Trust all** there (or later in
 continue** when it asks. Codex runs no hook you have not trusted, and
 Tapproval never trusts one for you.
 
-Then start a new chat and send a message: hooks run only in a chat started
-after you trusted them. That chat downloads Tapproval into `~/.tapproval`
+Then send any message in a new chat: Codex starts a chat's hooks with its
+first message, so until you send one Tapproval has not started (in a
+terminal, the chat that opens right after **Trust all and continue** will
+do). That chat downloads Tapproval into `~/.tapproval`
 (it needs git and a connection) and starts it. From then on Tapproval
 updates itself without asking for your trust again:
 the plugin's own folder (`codex-plugin/`) holds only its two hooks and one
@@ -293,8 +290,9 @@ the Mac bridge.
 below, which is the way when `codex` is not on the PATH (a ChatGPT app
 install keeps it inside the app). Afterwards, tell them to allow the hooks once, which you cannot do
 for them: in the ChatGPT app, **Plugins**, **Tapproval**, **Trust all**,
-and then a new chat; in `codex` in a terminal, **Trust all and
-continue**.
+and then any message in a new chat; in `codex` in a terminal, **Trust all
+and continue**, then any message. Codex starts a chat's hooks with its
+first message, so Tapproval has not started until one is sent.
 
 **For Claude Code alone, prefer the plugin.** It is two commands, needs no
 script fetched or read, and asks your user for one permission instead of

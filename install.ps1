@@ -115,7 +115,8 @@ Write-Host "Next:"
 $Step = 1
 if ($HadCodex) {
   Write-Host "  $Step. Codex: choose `"Trust all`" for Tapproval's two hooks (codex asks when it"
-  Write-Host "     next starts; in the ChatGPT app: Settings, Hooks), then start a new chat."
+  Write-Host "     next starts; in the ChatGPT app: Settings, Hooks), then send any message"
+  Write-Host "     in a new chat: Codex starts Tapproval with a chat's first message."
   $Step++
 }
 if ($HadClaude) {
