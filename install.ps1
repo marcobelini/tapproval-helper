@@ -91,6 +91,11 @@ if (Test-Path (Join-Path $Dir ".git")) {
 }
 
 $Python = Find-Python
+# Which agents were here before the install, for the next steps at the end.
+$CodexDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME ".codex" }
+$HadCodex = Test-Path $CodexDir
+$HadClaude = [bool](Get-Command claude -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path $HOME ".claude"))
+
 # One call: --watch wires enforce mode and the relay address, as install.sh.
 & $Python (Join-Path $Dir "ClaudeRiskClassifier.py") --install --watch
 if ($LASTEXITCODE -ne 0) { throw "the hook could not be installed (exit $LASTEXITCODE)" }
@@ -98,12 +103,24 @@ if ($LASTEXITCODE -ne 0) { throw "the hook could not be installed (exit $LASTEXI
 
 Write-Host ""
 Write-Host "TAPPROVAL_BASE_READY"
-Write-Host "OK: Tapproval is ready. Start a new Claude Code or Codex session,"
-Write-Host "    then open Tapproval on your watch, on the same Wi-Fi - it pairs by itself."
-Write-Host "    It worked when this computer's name is at the top of the watch's list."
-Write-Host "    Keep this computer on and awake: while it sleeps, your agent pauses"
-Write-Host "    and the watch waits."
+Write-Host "OK: Tapproval is ready. Keep this computer on and awake: while it sleeps,"
+Write-Host "    your agent pauses and the watch waits."
 Write-Host "    No watch app yet? https://apps.apple.com/app/tapproval/id6805869018"
 Write-Host "    or the beta, where the unlock is free: https://testflight.apple.com/join/DWQq5jqa"
 Write-Host "    Downloaded it but it's not on the watch? On the iPhone, open the"
 Write-Host "    Watch app and tap Install under Available Apps."
+# The next steps come last, and only those that apply, as in install.sh.
+Write-Host ""
+Write-Host "Next:"
+$Step = 1
+if ($HadCodex) {
+  Write-Host "  $Step. Codex: choose `"Trust all`" for Tapproval's two hooks (codex asks when it"
+  Write-Host "     next starts; in the ChatGPT app: Settings, Hooks), then start a new chat."
+  $Step++
+}
+if ($HadClaude) {
+  Write-Host "  $Step. Claude Code: start a new session."
+  $Step++
+}
+Write-Host "  $Step. Open Tapproval on your watch, on the same Wi-Fi, and tap Allow on the"
+Write-Host "     card `"Tapproval is set up`"."

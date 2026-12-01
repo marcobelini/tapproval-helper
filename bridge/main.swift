@@ -472,6 +472,19 @@ func bootstrapToken() -> String? {
     return nil
 }
 
+/// When to put the relay's address and key into iCloud: at start, then
+/// every 5th tick (~10 s) until one save has worked, then every ~5 min.
+/// The start's try comes before the relay the bridge has just woken is
+/// listening, and waiting 5 min for the next left a new watch pairing over
+/// Wi-Fi, with an "Allow" box on the Mac (onboarding ADR, 2026-11-30). A
+/// Mac with no iCloud account has nowhere to put it, so it is not pressed.
+/// A try that finds nothing changed costs one local request, no iCloud.
+func relayInfoDue(ticks: Int, mirroredOnce: Bool, iCloud: String?) -> Bool {
+    if ticks % 150 == 0 { return true }
+    return !mirroredOnce && iCloud != "noAccount" && iCloud != "restricted"
+        && ticks % 5 == 0
+}
+
 @MainActor func mirrorRelayInfo() async {
     guard let (tunnelData, _) = try? await relayData(
         for: relayRequest("tunnel")),
@@ -892,8 +905,10 @@ Task { @MainActor in
 }
 
 while true {
-    if ticks % 150 == 0 {   // every ~5 min, and at startup
+    if relayInfoDue(ticks: ticks, mirroredOnce: !lastMirroredInfo.isEmpty, iCloud: lastSeenICloud) {
         await mirrorRelayInfo()
+    }
+    if ticks % 150 == 0 {   // every ~5 min, and at startup
         relayTookICloud = nil   // a relay that restarted has forgotten it
         relayTookSavesFailing = nil
     }

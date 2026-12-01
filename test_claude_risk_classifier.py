@@ -6929,6 +6929,43 @@ class TestAnICloudCardIsTheWholeCard:
             "the flip alone must re-save relay-info, or its plain key stays"
         assert 'case updatedWatch = "updated_watch"' in bridge
 
+    def test_the_key_reaches_icloud_soon_after_a_start(self, tmp_path):
+        """The bridge's first try at putting the relay's key in iCloud came
+        before the relay it had just woken was listening, and the next try
+        was five minutes later: a watch opened in that gap paired over
+        Wi-Fi, with an "Allow" box on the Mac (seen in bridge.log after a
+        restart, 2026-11-26: 'tunnel: none', then the tunnel 5 min 18 s
+        later). Until one save has worked it tries every 10 s; then every
+        5 min, as before. Compiled and run, not read."""
+        import shutil
+        import subprocess
+        source = self._read("Bridge", "main.swift")
+        if not shutil.which("swiftc"):
+            pytest.skip("no Swift compiler on this machine")
+        start = source.index("func relayInfoDue(")
+        end = source.index("\n}\n", start) + 3
+        (tmp_path / "Due.swift").write_text(source[start:end])
+        (tmp_path / "main.swift").write_text(
+            "func due(_ t: Int, _ once: Bool, _ c: String?) -> String {\n"
+            "    relayInfoDue(ticks: t, mirroredOnce: once, iCloud: c) ? \"1\" : \"0\" }\n"
+            "print([due(0, false, \"available\"), due(5, false, \"available\"),\n"
+            "       due(7, false, \"available\"), due(5, true, \"available\"),\n"
+            "       due(150, true, \"available\"), due(5, false, \"noAccount\"),\n"
+            "       due(0, false, \"noAccount\"), due(5, false, nil)].joined())\n")
+        binary = tmp_path / "due"
+        built = subprocess.run(["swiftc", "-o", str(binary), str(tmp_path / "Due.swift"),
+                                str(tmp_path / "main.swift")],
+                               capture_output=True, text=True, timeout=300)
+        assert built.returncode == 0, built.stderr[-2000:]
+        ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+        # at start; every 10 s before the first save; not between; every
+        # 5 min after; not with no iCloud account, except the start's try;
+        # and an account not yet known is worth trying.
+        assert ran.stdout.strip() == "11001011"
+        loop = source.split("\nwhile true {", 1)[1]
+        assert ("relayInfoDue(ticks: ticks, mirroredOnce: !lastMirroredInfo.isEmpty,"
+                " iCloud: lastSeenICloud)") in loop
+
     def test_the_pairing_key_travels_sealed(self):
         bridge = self._read("Bridge", "main.swift")
         info = bridge.split("func mirrorRelayInfo(", 1)[1].split("\n}\n", 1)[0]
@@ -9223,6 +9260,70 @@ class TestLanSourceIsNotTrusted:
         self._settle(auth)
         assert asked == ["192.168.1.77"]
         assert self._call(base + "/pair")[0] == 200
+
+    # On a Mac the watch takes its key from iCloud and nobody clicks
+    # anything. But the bridge puts the key there a little after the relay
+    # starts, and a watch opened in that gap fell through to Wi-Fi pairing
+    # and put "Allow this watch?" on the Mac: a step for nothing, on some
+    # installs and not others (2026-11-30, onboarding ADR). Where iCloud
+    # can carry the key, the question now waits a short while for it.
+
+    def test_a_mac_whose_icloud_brings_the_key_meanwhile_asks_nothing(self, lan, monkeypatch):
+        base, _, auth = lan
+        asked = []
+        monkeypatch.setattr(watch_relay, "ask_owner_to_pair", lambda ip: asked.append(ip) or True)
+        monkeypatch.setattr(watch_relay, "icloud_carries_the_key", lambda: True)
+        monkeypatch.setattr(watch_relay, "PAIR_ICLOUD_GRACE_SECONDS", 5.0)
+        self._never_paired(auth)
+        status, body = self._call(base + "/pair")
+        assert status == 403 and body.get("waiting")
+        time.sleep(0.3)
+        auth.note_device_seen()          # the watch arrived with iCloud's key
+        self._settle(auth)
+        assert asked == [], "no question once iCloud has paired the watch"
+        assert auth.paired_ever and not auth.window_open()
+
+    def test_a_mac_whose_icloud_never_brings_it_still_asks(self, lan, monkeypatch):
+        """A watch on another Apple Account never sees the key: after the
+        wait the Mac asks, as before, and the door works as it did."""
+        base, _, auth = lan
+        asked = []
+        monkeypatch.setattr(watch_relay, "ask_owner_to_pair", lambda ip: asked.append(ip) or True)
+        monkeypatch.setattr(watch_relay, "icloud_carries_the_key", lambda: True)
+        monkeypatch.setattr(watch_relay, "PAIR_ICLOUD_GRACE_SECONDS", 0.3)
+        self._never_paired(auth)
+        status, body = self._call(base + "/pair")
+        assert status == 403 and body.get("waiting")
+        self._settle(auth)
+        assert asked == ["192.168.1.77"]
+        assert self._call(base + "/pair")[0] == 200
+
+    def test_without_icloud_the_mac_asks_at_once(self, lan, monkeypatch):
+        """Linux, Windows, a Mac signed out of iCloud: nothing to wait for."""
+        base, _, auth = lan
+        asked = []
+        monkeypatch.setattr(watch_relay, "ask_owner_to_pair", lambda ip: asked.append(ip) or True)
+        monkeypatch.setattr(watch_relay, "icloud_carries_the_key", lambda: False)
+        monkeypatch.setattr(watch_relay, "PAIR_ICLOUD_GRACE_SECONDS", 60.0)
+        self._never_paired(auth)
+        self._call(base + "/pair")
+        _wait_until(lambda: asked, timeout=3, what="the question, without waiting for iCloud")
+        self._settle(auth)
+
+    def test_a_window_shut_while_waiting_asks_nothing(self, lan, monkeypatch):
+        """A burst on /pair shuts the door; a question queued behind the
+        wait must not then put a dialog up for a door that is shut."""
+        base, _, auth = lan
+        asked = []
+        monkeypatch.setattr(watch_relay, "ask_owner_to_pair", lambda ip: asked.append(ip) or True)
+        monkeypatch.setattr(watch_relay, "icloud_carries_the_key", lambda: True)
+        monkeypatch.setattr(watch_relay, "PAIR_ICLOUD_GRACE_SECONDS", 5.0)
+        self._never_paired(auth)
+        self._call(base + "/pair")
+        time.sleep(0.3)
+        auth.close_window()
+        self._settle(auth)
+        assert asked == []
 
     def test_the_owners_own_pair_window_asks_nothing(self, lan):
         """--pair is the owner asking already, and the way to pair where no
@@ -19415,6 +19516,103 @@ class TestSessionRegistry:
         assert watch_relay.recent_sessions(projects_dir=str(tmp_path))[0]["title"] == "Billing fix"
 
 
+class TestTheFirstWatchGetsASetupCard:
+    """After pairing, nothing came to the wrist until Claude next asked
+    something, which could be minutes: nobody could tell whether setup had
+    worked. Now the first watch to pair gets one harmless card, "Tapproval
+    is set up", and tapping it proves the whole road, there and back
+    (onboarding ADR, 2026-11-30). It belongs to no prompt, so its answer
+    can approve nothing."""
+
+    @pytest.fixture
+    def first(self, fresh_auth):
+        watch_relay.LIMITS.reset()
+        auth = _known_watch(fresh_auth)
+        auth.paired_ever = False      # a Mac no watch has reached yet
+        server, queue = watch_relay.serve(port=0, auth=auth)
+        auth.on_first_pair = lambda: watch_relay.send_setup_card(queue, wait=30)
+        real = server.get_request
+
+        def from_the_wifi():
+            sock, addr = real()
+            return sock, ("192.168.1.77", addr[1])
+
+        server.get_request = from_the_wifi
+        _serve(server)
+        yield "http://127.0.0.1:%d" % server.server_address[1], queue, auth
+        server.shutdown()
+        server.server_close()
+
+    def _setup_cards(self, queue):
+        return [c for c in queue.pending() if c.get("headline") == watch_relay.SETUP_CARD["headline"]]
+
+    def test_the_first_watch_to_show_a_key_gets_one(self, first):
+        base, queue, auth = first
+        assert relay_call(base + "/pending", token="devicetoken")[0] == 200
+        cards = _wait_until(lambda: self._setup_cards(queue), what="the setup card")
+        assert len(cards) == 1
+        card = cards[0]
+        assert card["tier"] == "LOW" and card["alert"] == "go"
+        assert not card.get("can_always") and not card.get("session_id")
+        assert "approves nothing" in card["detail"]
+
+    def test_only_the_first_watch_ever(self, first):
+        base, queue, auth = first
+        relay_call(base + "/pending", token="devicetoken")
+        card = _wait_until(lambda: self._setup_cards(queue), what="the setup card")[0]
+        assert relay_call(base + "/decision", token="devicetoken", method="POST",
+                          body={"id": card["id"], "decision": "allow"})[1] == {"ok": True}
+        _wait_until(lambda: not self._setup_cards(queue), what="the answered card to leave")
+        auth.issue_device("w2", source="lan")      # a second watch, later
+        relay_call(base + "/pending", token="devicetoken")
+        time.sleep(0.3)
+        assert self._setup_cards(queue) == []
+
+    def test_a_watch_that_enrols_gets_one_too(self, first):
+        _, queue, auth = first
+        auth.issue_device("watch-1", source="icloud")
+        assert _wait_until(lambda: self._setup_cards(queue), what="the setup card")
+
+    def test_its_answer_touches_no_real_card(self, first):
+        """The 2026-09-27 lesson: a tap aimed at a test card must never land
+        on a real one. Answers go by id, and this card's id is its own."""
+        base, queue, auth = first
+        relay_call(base + "/pending", token="devicetoken")
+        setup = _wait_until(lambda: self._setup_cards(queue), what="the setup card")[0]
+        real = {}
+
+        def ask():
+            real["result"] = queue.submit(
+                {"tier": "HIGH", "headline": "rm -r build", "detail": "rm -r build"}, 5)
+        threading.Thread(target=ask, daemon=True).start()
+        _wait_until(lambda: len(queue.pending()) == 2, what="the real card")
+        relay_call(base + "/decision", token="devicetoken", method="POST",
+                   body={"id": setup["id"], "decision": "allow"})
+        _wait_until(lambda: len(queue.pending()) == 1, what="the setup card to leave")
+        assert queue.pending()[0]["headline"] == "rm -r build", "the real one is still asked"
+        assert "result" not in real, "the real card is still waiting for its answer"
+
+    def test_a_real_question_already_waiting_is_proof_enough(self, fresh_auth):
+        queue = watch_relay.CardQueue()
+        threading.Thread(target=queue.submit,
+                         args=({"tier": "MEDIUM", "headline": "Edit a.py", "detail": "Edit a.py"}, 3),
+                         daemon=True).start()
+        _wait_until(lambda: queue.pending(), what="the real card")
+        assert watch_relay.send_setup_card(queue, wait=3) is None
+        assert len(queue.pending()) == 1
+
+    def test_the_relay_wires_it(self):
+        import inspect
+        assert "auth.on_first_pair = " in inspect.getsource(watch_relay.main)
+
+    def test_a_key_issued_outside_the_relay_sends_nothing(self, fresh_auth):
+        """--pair, the e2e scripts and the installer issue keys with no
+        relay to send a card through; nothing is set, nothing happens."""
+        assert fresh_auth.on_first_pair is None
+        fresh_auth.issue_device("sim", source="test")
+        assert fresh_auth.paired_ever
+
+
 class TestFirstPairingIsAWindow:
     """A machine that has never paired opens its door for half an hour at
     every relay start and session start — not until someone walks in."""
@@ -20358,6 +20556,77 @@ class TestTheSyncRefusesAStalePage:
         done = self._repo(tmp_path, "exit 1\n")
         assert done.returncode == 0, done.stderr
         assert "unchecked" in done.stderr
+
+
+class TestTheInstallerEndsWithTheNextSteps:
+    """The installer's last lines are what people read, and what an agent
+    that ran it repeats to them (a new Codex in the ChatGPT app runs it,
+    2026-12-01). So it ends with the next steps, numbered, and only those
+    that apply: Codex's trust step if Codex was there before the install,
+    a new Claude Code session if Claude Code was, and the set-up card on
+    the watch always. Decided from what was there before, because the
+    install itself creates Claude Code's settings folder."""
+
+    @staticmethod
+    def _script():
+        path = os.path.join(_ROOT, "install.sh")
+        if not os.path.isfile(path):
+            pytest.skip("install.sh not in this layout")
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+
+    def _ending(self, codex, claude):
+        """Run the script's own detection and its ending, in a scratch home."""
+        script = self._script()
+        detect = script[script.index('had_codex=""'):script.index("# One call: --watch")]
+        ending = script[script.index('echo "Next:"'):]
+        home = tempfile.mkdtemp()
+        try:
+            if codex:
+                os.makedirs(os.path.join(home, ".codex"))
+            if claude:
+                os.makedirs(os.path.join(home, ".claude"))
+            done = subprocess.run([_BASH, "-c", "set -euo pipefail\n" + detect + ending],
+                                  env={"HOME": home, "PATH": "/usr/bin:/bin"},
+                                  capture_output=True, text=True, check=True)
+            return done.stdout
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+
+    def test_the_next_steps_are_the_last_thing_it_says(self):
+        script = self._script()
+        assert script.rstrip().endswith('echo "     card \\"Tapproval is set up\\"."')
+        assert script.index('echo "Next:"') > script.index("TAPPROVAL_BASE_READY")
+        assert "name is at the top of the watch's list" not in script
+
+    @posix_scripts
+    def test_codex_alone_gets_its_trust_step_and_the_card(self):
+        out = self._ending(codex=True, claude=False)
+        assert "1. Codex: choose \"Trust all\"" in out
+        assert "Claude Code" not in out
+        assert "2. Open Tapproval on your watch" in out
+
+    @posix_scripts
+    def test_claude_code_alone_gets_a_new_session_and_the_card(self):
+        out = self._ending(codex=False, claude=True)
+        assert "1. Claude Code: start a new session." in out
+        assert "Codex" not in out
+        assert "2. Open Tapproval on your watch" in out
+
+    @posix_scripts
+    def test_both_agents_are_numbered_in_turn(self):
+        out = self._ending(codex=True, claude=True)
+        assert out.index("1. Codex") < out.index("2. Claude Code") < out.index("3. Open Tapproval")
+
+    def test_windows_ends_the_same_way(self):
+        path = os.path.join(_ROOT, "install.ps1")
+        if not os.path.isfile(path):
+            pytest.skip("install.ps1 not in this layout")
+        text = open(path, encoding="utf-8").read()
+        assert text.index('Write-Host "Next:"') > text.index("TAPPROVAL_BASE_READY")
+        for words in ("Trust all", "Claude Code: start a new session.", "Tapproval is set up"):
+            assert words in text[text.index('Write-Host "Next:"'):]
+        assert text.index("$HadCodex = ") < text.index("--install --watch")
 
 
 class TestTheBetaIsOfferedWherePeopleAlreadyAre:

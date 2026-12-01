@@ -100,6 +100,13 @@ else
   git clone -q --depth 1 "$REPO" "$DIR"
 fi
 
+# Which agents were here before the install, for the next steps at the
+# end: the install itself creates Claude Code's settings folder.
+had_codex=""
+if [ -d "${CODEX_HOME:-$HOME/.codex}" ]; then had_codex=1; fi
+had_claude=""
+if command -v claude >/dev/null 2>&1 || [ -d "$HOME/.claude" ]; then had_claude=1; fi
+
 # One call: --watch wires enforce mode and the relay address so the first
 # card reaches the wrist. As two calls the transcript promised "shadow
 # mode, work a week" and, three lines later, "wrist approvals are ON".
@@ -108,12 +115,25 @@ python3 "$DIR/watch_relay.py" --ensure
 
 echo ""
 echo "TAPPROVAL_BASE_READY"
-echo "OK: Tapproval is ready. Start a new Claude Code or Codex session,"
-echo "    then open Tapproval on your watch, on the same Wi-Fi - it pairs by itself."
-echo "    It worked when this computer's name is at the top of the watch's list."
-echo "    Keep this computer on and awake: while it sleeps, your agent pauses"
-echo "    and the watch waits."
+echo "OK: Tapproval is ready. Keep this computer on and awake: while it sleeps,"
+echo "    your agent pauses and the watch waits."
 echo "    No watch app yet? https://apps.apple.com/app/tapproval/id6805869018"
 echo "    or the beta, where the unlock is free: https://testflight.apple.com/join/DWQq5jqa"
 echo "    Downloaded it but it's not on the watch? On the iPhone, open the"
 echo "    Watch app and tap Install under Available Apps."
+# The next steps come last, and only those that apply: people read the end
+# of an installer, and an agent that ran it repeats its last lines.
+echo ""
+echo "Next:"
+step=1
+if [ -n "$had_codex" ]; then
+  echo "  $step. Codex: choose \"Trust all\" for Tapproval's two hooks (codex asks when it"
+  echo "     next starts; in the ChatGPT app: Settings, Hooks), then start a new chat."
+  step=$((step + 1))
+fi
+if [ -n "$had_claude" ]; then
+  echo "  $step. Claude Code: start a new session."
+  step=$((step + 1))
+fi
+echo "  $step. Open Tapproval on your watch, on the same Wi-Fi, and tap Allow on the"
+echo "     card \"Tapproval is set up\"."
