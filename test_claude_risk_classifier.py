@@ -34187,8 +34187,9 @@ class TestWristMessagesCarryNoMark:
     def test_the_list_is_private_and_forgets_after_a_day(self, sent):
         self._note(sent, "⌚ old")
         old = os.path.join(sent, self.SID, tapproval_wire.wrist_sent_name("⌚ old"))
-        assert stat.S_IMODE(os.stat(old).st_mode) == 0o600
-        assert stat.S_IMODE(os.stat(sent).st_mode) == 0o700
+        if os.name != "nt":  # POSIX modes; Windows keeps only a read-only bit
+            assert stat.S_IMODE(os.stat(old).st_mode) == 0o600
+            assert stat.S_IMODE(os.stat(sent).st_mode) == 0o700
         two_days_ago = time.time() - 2 * 86400
         os.utime(old, (two_days_ago, two_days_ago))
         self._note(sent, "⌚ new")
@@ -34345,6 +34346,8 @@ class TestWristMessagesCarryNoMark:
             shutil.rmtree(folder, ignore_errors=True)
         return posted, (json.loads(got[0])["message"]["content"] if got else None)
 
+    @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"),
+                        reason="Claude Code's inbox is a Unix socket; this Python has none")
     def test_a_gated_session_is_sent_the_words_alone_and_the_gate_lets_them_in(
             self, monkeypatch, tmp_path):
         self._brief(monkeypatch, tmp_path, wired=True)
@@ -34352,12 +34355,16 @@ class TestWristMessagesCarryNoMark:
         assert posted is True and content == "⌚ What's left?"
         assert crc.wrist_gate({"prompt": content, "session_id": self.SID})["hookSpecificOutput"]
 
+    @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"),
+                        reason="Claude Code's inbox is a Unix socket; this Python has none")
     def test_a_session_never_briefed_gets_the_long_form_written_down(self, monkeypatch):
         posted, content = self._post(monkeypatch, "Ship it", brief=False)
         assert posted is True and content.startswith(tapproval_wire.WRIST_INBOX_OPENER)
         assert not tapproval_wire.WRIST_CODE.search(content)
         assert crc.wrist_gate({"prompt": content, "session_id": self.SID})["hookSpecificOutput"]
 
+    @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"),
+                        reason="Claude Code's inbox is a Unix socket; this Python has none")
     def test_a_message_that_cannot_be_written_down_is_not_sent(self, monkeypatch, tmp_path):
         self._brief(monkeypatch, tmp_path, wired=True)
         blocker = tmp_path / "a-file"
