@@ -11,7 +11,7 @@ terminal line, that runs where your agent runs.
 [![Website](https://img.shields.io/badge/Website-tapproval.thoughtfulsteward.org-2f7f56?style=for-the-badge)](https://tapproval.thoughtfulsteward.org)
 
 <p align="center">
-  <img src="docs/img/tapproval-demo.gif" width="560"
+  <img src="img/tapproval-demo.gif" width="560"
        alt="Tapproval on an Apple Watch: the list shows which session needs you, a CRITICAL force-push arrives marked by its risk, nothing runs until you tap, and one tap answers a HIGH-risk delete.">
 </p>
 
@@ -21,7 +21,7 @@ watch, and your tap goes back. Keep that computer on and awake: while it
 sleeps, your agent pauses and the watch waits.
 
 <p align="center">
-  <img src="docs/img/how-it-fits.svg" width="640"
+  <img src="img/how-it-fits.svg" width="640"
        alt="Your Apple Watch runs the Tapproval app. It talks to Tapproval on your computer, a free plugin, over Wi-Fi at home or the internet away. Tapproval sits beside Claude Code or Codex and carries each question to the watch and your answer back.">
 </p>
 
