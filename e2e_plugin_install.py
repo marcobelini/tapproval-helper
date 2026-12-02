@@ -134,11 +134,12 @@ def aim(tree, port, tls_port, tunnel_port, sabotage=None):
         ("watch_relay.py", "DEFAULT_PORT = 8977 ", "DEFAULT_PORT = %d " % port),
         ("watch_relay.py", '"--host", "0.0.0.0", "--tunnel"]',
          '"--no-bonjour", "--tls-port", "%d", "--tunnel-port", "%d"]' % (tls_port, tunnel_port)),
-        # The PermissionRequest hook and the archive ask both name the relay.
+        # The PermissionRequest hook, the archive ask and the seal gate all
+        # name the relay.
         (os.path.join("hooks", "hooks.json"), "http://127.0.0.1:8977",
-         "http://127.0.0.1:%d" % port, 2),
+         "http://127.0.0.1:%d" % port, 3),
         (os.path.join("hooks", "hooks.json"), "CLAUDE_RISK_RELAY_WAIT=86400",
-         "CLAUDE_RISK_RELAY_WAIT=%d" % UNANSWERED_WAIT, 2),
+         "CLAUDE_RISK_RELAY_WAIT=%d" % UNANSWERED_WAIT, 3),
     ]
     plugin_script = os.path.join("codex-plugin", "tapproval.py")
     if os.path.isfile(os.path.join(tree, plugin_script)):

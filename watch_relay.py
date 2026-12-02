@@ -2825,8 +2825,18 @@ def _wrist_runs(session_id, ours=None):
     (`claude --resume <id> -p`): never the session's own interactive
     process, which the registry names and the wearer may be using."""
     ours = _our_claude_processes() if ours is None else ours
-    return [pid for pid, command in ours
-            if "--resume " + session_id in command and " -p" in " " + command]
+    return [pid for pid, command in ours if _is_wrist_run(session_id, command)]
+
+
+def _is_wrist_run(session_id, command):
+    """Whether a command line is a reply `say_to_session` started: the
+    session, the wrist's own rules and its `-p --`, in that order. " -p"
+    anywhere on the line was enough before, and an interactive resume whose
+    opening words held " -p" was taken for one (2026-12-02 review)."""
+    resume = command.find("--resume " + session_id)
+    rules = command.find("--append-system-prompt " + WRIST_RUN_RULES[:60])
+    ask = command.find(" -p -- ", max(rules, 0))
+    return 0 <= resume < rules < ask
 
 
 def stop_session(prefix, agent=None):
@@ -2923,6 +2933,10 @@ def _peer_pid(sock):
 # words); any other still gets the long one, which explains itself.
 WRIST_BRIEFED_DIR = (os.environ.get("TAPPROVAL_WRIST_BRIEFED_DIR")
                      or os.path.join(TAPPROVAL_DIR, "data", "wrist-briefed"))
+# Where the relay writes down each wrist message before posting it, for the
+# gate to find (tapproval_wire.wrist_sent_note; 2026-12-02 review, A-L3).
+WRIST_SENT_DIR = (os.environ.get("TAPPROVAL_WRIST_SENT_DIR")
+                  or os.path.join(TAPPROVAL_DIR, "data", "wrist-sent"))
 WRIST_BRIEFED_KEEP = 30 * 86400         # a session older than this starts again
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{7,63}$")
 # The Claude app shows the message itself; a terminal hides it, so only
@@ -2984,12 +2998,27 @@ def brief_session(stdin=None, stdout=None, environ=None, wait=1.0):
                 or "/.codex/" in transcript
                 or not ("/.claude/" in transcript or environ.get("CLAUDE_PROJECT_DIR"))):
             return False
-        # One code per session, kept when it is told again (a resume or a
-        # compaction starts it again): the note it holds and the messages
-        # it is sent must name the same one.
-        code = session_code(session_id, any_wording=True) or wire.new_wrist_code()
-        note = wire.wrist_session_note(
-            echo=environ.get("CLAUDE_CODE_ENTRYPOINT") != _APP_ENTRYPOINT, code=code)
+        echo = environ.get("CLAUDE_CODE_ENTRYPOINT") != _APP_ENTRYPOINT
+        # A session already told a code keeps it when it is told again (a
+        # resume or a compaction starts it again): the note it holds and
+        # the messages it is sent must name the same one. Any other session
+        # is told no code at all when the gate that checks each message
+        # against the relay's list is wired for it (2026-12-02 review,
+        # A-L3); without the gate
+        # it still gets a code, the older and weaker way.
+        code = session_code(session_id, any_wording=True)
+        if code is None and gate_wired(environ):
+            code = SEALED
+            note = wire.wrist_session_note(echo=echo, sealed=True)
+            # The gate checks only once this folder exists (a relay from
+            # before the list never makes it), so make it now.
+            try:
+                os.makedirs(WRIST_SENT_DIR, mode=0o700, exist_ok=True)
+            except OSError:
+                pass
+        else:
+            code = code or wire.new_wrist_code()
+            note = wire.wrist_session_note(echo=echo, code=code)
         stdout.write(json.dumps({"hookSpecificOutput": {
             "hookEventName": "SessionStart", "additionalContext": note}}) + "\n")
         stdout.flush()
@@ -3023,12 +3052,49 @@ def _forget_old_briefings(now=None):
         pass
 
 
-def session_code(session_id, any_wording=False):
-    """The code this session was told its wrist messages carry, when it was
-    told in words this helper still uses; None otherwise. ``any_wording``
-    takes the code whatever the wording, for telling the same session
-    again. Anything unreadable is None: the long message explains itself,
-    and the short one must never arrive unexplained."""
+# What a briefing file holds in place of a code for a session told no code
+# (the gate checks its messages instead), and the gate's mark in a hooks file.
+SEALED = "sealed"
+_GATE_EVENT = "UserPromptSubmit"
+# Where gate_wired looks, when not the places below (tests set it).
+GATE_PLACES = None
+
+
+def gate_wired(environ=None):
+    """Is the gate (the classifier's UserPromptSubmit hook) wired for
+    the sessions this copy starts: in Claude Code's settings, or in the
+    plugin's hooks.json beside this file? Never raises; unsure is False, so
+    a session is never told to wait for check notes that will not come.
+
+    The manifest counts only for a plugin install, as for the archive ask
+    (watch_dashboard._archive_hook_wired): a terminal install is a checkout
+    that carries hooks.json too, which Claude Code never reads."""
+    environ = os.environ if environ is None else environ
+    if GATE_PLACES is not None:
+        places = list(GATE_PLACES)
+    else:
+        here = os.path.dirname(os.path.abspath(__file__))
+        config = environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+        places = [os.path.expanduser(environ.get("CLAUDE_SETTINGS_PATH")
+                                     or os.path.join(config, "settings.json"))]
+        if not os.path.exists(os.path.join(here, ".git")):
+            places.append(os.path.join(here, "hooks", "hooks.json"))
+    for place in places:
+        try:
+            with open(place, encoding="utf-8") as handle:
+                entries = (json.load(handle).get("hooks") or {}).get(_GATE_EVENT) or []
+            for entry in entries if isinstance(entries, list) else []:
+                for handler in (entry.get("hooks") or []) if isinstance(entry, dict) else []:
+                    if (isinstance(handler, dict)
+                            and "ClaudeRiskClassifier.py" in str(handler.get("command", ""))):
+                        return True
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue
+    return False
+
+
+def _briefing(session_id):
+    """(note mark, code or SEALED) from a session's briefing file, or None."""
     if not isinstance(session_id, str) or not _SESSION_ID.match(session_id):
         return None
     try:
@@ -3036,8 +3102,30 @@ def session_code(session_id, any_wording=False):
             lines = handle.read(256).split("\n")
     except (OSError, UnicodeDecodeError):
         return None
-    mark = lines[0].strip()
-    code = lines[1].strip() if len(lines) > 1 else ""
+    return lines[0].strip(), (lines[1].strip() if len(lines) > 1 else "")
+
+
+def session_sealed(session_id, any_wording=False):
+    """Was this session told that the gate checks its wrist messages (and
+    no code), in words this helper still uses? ``any_wording`` takes any."""
+    told = _briefing(session_id)
+    if not told or told[1] != SEALED:
+        return False
+    return any_wording or told[0] in (
+        _note_mark(wire.wrist_session_note(echo=True, sealed=True)),
+        _note_mark(wire.wrist_session_note(echo=False, sealed=True)))
+
+
+def session_code(session_id, any_wording=False):
+    """The code this session was told its wrist messages carry, when it was
+    told in words this helper still uses; None otherwise. ``any_wording``
+    takes the code whatever the wording, for telling the same session
+    again. Anything unreadable is None: the long message explains itself,
+    and the short one must never arrive unexplained."""
+    told = _briefing(session_id)
+    if not told:
+        return None
+    mark, code = told
     if not wire.WRIST_CODE.fullmatch(code):
         return None         # told before codes: the long message, which explains itself
     if any_wording or mark in (_note_mark(wire.wrist_session_note(echo=True, code=code)),
@@ -3049,15 +3137,25 @@ def session_code(session_id, any_wording=False):
 # The wrist thread shows a message as the wearer's only with the session's
 # own code, so the dashboard asks the relay for it (the relay keeps the
 # codes). Nothing to tell where the dashboard did not load.
+# A session told no code is sent no mark: its message is the wearer's only
+# when the relay wrote exactly that down for it (2026-12-02 review, A-L3).
+# Any other session's thread reads as before.
+def _seal_checker(session_id):
+    if not session_sealed(session_id, any_wording=True):
+        return None
+    return lambda inner: wire.wrist_sent_known(WRIST_SENT_DIR, session_id, inner)
+
+
 if "watch_dashboard" in sys.modules:
     sys.modules["watch_dashboard"].WRIST_CODE_FOR = (
         lambda session_id: session_code(session_id, any_wording=True))
+    sys.modules["watch_dashboard"].WRIST_SEAL_CHECK_FOR = _seal_checker
 
 
 def session_briefed(session_id):
-    """Was this session told what a wrist message is, with its code, in
-    words this helper still uses?"""
-    return session_code(session_id) is not None
+    """Was this session told what a wrist message is, with its code or
+    without one (sealed), in words this helper still uses?"""
+    return session_code(session_id) is not None or session_sealed(session_id)
 
 
 def post_to_inbox(entry, text, brief=False, command=False, timeout=INBOX_TIMEOUT):
@@ -3086,12 +3184,21 @@ def post_to_inbox(entry, text, brief=False, command=False, timeout=INBOX_TIMEOUT
     # included: the note says a message without it is not the wearer's.
     session_id = entry.get("session_id")
     code = session_code(session_id, any_wording=True)
-    short = bool(brief and code and session_code(session_id))
+    if code:
+        # Told a code by an earlier helper: kept until the session ends.
+        short = bool(brief and session_code(session_id))
+        content = wire.wrist_inbox_message(text, brief, command, short=short, code=code)
+    else:
+        # No mark in the message, which the phone and the Mac show whole:
+        # the relay writes it down, and the gate finds it there before
+        # Claude reads it (2026-12-02 review, A-L3). Not written, not sent,
+        # since the gate would stop it.
+        short = bool(brief and session_sealed(session_id))
+        content = wire.wrist_inbox_message(text, brief, command, short=short)
+        if not wire.wrist_sent_note(WRIST_SENT_DIR, session_id, content):
+            return False
     line = json.dumps({"type": "user",
-                       "message": {"role": "user",
-                                   "content": wire.wrist_inbox_message(
-                                       text, brief, command, short=short,
-                                       code=code or "")}}) + "\n"
+                       "message": {"role": "user", "content": content}}) + "\n"
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         sock.settimeout(timeout)
@@ -5499,26 +5606,37 @@ class RelayHandler(BaseHTTPRequestHandler):
         else:
             self._send_json({"error": "pairing closed"}, 403)
 
-    def _handle_enroll(self, body):
+    def _enroll_refused(self):
+        """Send the refusal and return True when this caller may not enrol.
+        Cheap: no body is read for it (2026-12-02 review: a sealed body of
+        up to 256 KB was opened, in pure Python, for anyone on the Wi-Fi
+        before the rate limit or the key was asked for)."""
+        if self.required_token is not None:
+            self._send_json({"error": "enrolment is not available here"}, 403)
+            return True
+        auth = self.auth
+        if auth is None or not hasattr(auth, "issue_device"):
+            self._send_json({"error": "pairing closed"}, 403)
+            return True
+        client = self.client_address[0]
+        if self._over_limit("pair", client, 5, 600, "too many attempts"):
+            return True
+        presented = self._presented()
+        if not (auth.is_bootstrap(presented) or auth.matches(presented)):
+            self._send_json({"error": "not paired"}, 403)
+            return True
+        return False
+
+    def _handle_enroll(self, body, checked=False):
         """Trade a bootstrap token for this device's own token.
 
         Per-device tokens mean one watch can be revoked without disturbing
         another, and the relay can say how many devices are paired.
         """
-        if self.required_token is not None:
-            self._send_json({"error": "enrolment is not available here"}, 403)
+        if not checked and self._enroll_refused():
             return
         auth = self.auth
-        if auth is None or not hasattr(auth, "issue_device"):
-            self._send_json({"error": "pairing closed"}, 403)
-            return
-        client = self.client_address[0]
-        if self._over_limit("pair", client, 5, 600, "too many attempts"):
-            return
         presented = self._presented()
-        if not (auth.is_bootstrap(presented) or auth.matches(presented)):
-            self._send_json({"error": "not paired"}, 403)
-            return
         # The watch names itself, inside its own namespace: `icloud` and
         # `lan-*` are rows the relay keeps, and an enrolment claiming
         # `icloud` replaced the iCloud key's row for good (2026-09-30).
@@ -6042,7 +6160,10 @@ class RelayHandler(BaseHTTPRequestHandler):
     # ---- POST --------------------------------------------------------------
 
     def _post_enroll(self, path, query):
-        self._handle_enroll(self._read_json() or {})
+        # Who may enrol is asked before the body is read or opened.
+        if self._enroll_refused():
+            return
+        self._handle_enroll(self._read_json() or {}, checked=True)
 
     def _post_codex_attach(self, path, query):
         body = self._read_json() or {}

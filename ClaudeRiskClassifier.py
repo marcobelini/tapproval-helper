@@ -113,7 +113,7 @@ class Risk(IntEnum):
 # One number the whole install can be identified by. Surfaced by --status
 # and by the relay's /health, so a support question ("what are you
 # running?") has an answer that does not depend on the user knowing.
-__version__ = "1.1.150"
+__version__ = "1.1.151"
 
 # The project's own public page. Not a deployment hostname — those belong
 # in site-rules.json — but a constant of the project itself, the same way
@@ -476,7 +476,8 @@ SQL_CLIENTS = frozenset(
 # one ride along unseen behind a SAFE `echo` (2026-10-19 review). Only the
 # `&` of a redirection (`2>&1`, `>&2`, `<&3`, `&>`) or of `&&` / `|&` is not
 # one. `|&` is a pipe (stderr too), so it splits like `|`.
-SEGMENT_SPLIT = re.compile(r"\s*(?:\|\||&&|\|&|;|\||\n|(?<![<>&|])&(?![&>]))\s*")
+# `>|` is a write that overrides noclobber, not a pipe (2026-12-02 review).
+SEGMENT_SPLIT = re.compile(r"\s*(?:\|\||&&|\|&|;|(?<!>)\||\n|(?<![<>&|])&(?![&>]))\s*")
 
 # Leading VAR=value assignments before the real command; group 1 the name.
 ENV_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=\S*\s+")
@@ -823,10 +824,26 @@ _HIDDEN_ON_REQUEST = frozenset(("rg", "ag"))
 _HIDDEN_FLAGS = frozenset(("--hidden", "-.", "--no-ignore", "--unrestricted"))
 
 
+_DATA_VOLUME = re.compile(r"^/+System/+Volumes/+Data(?=/|$)")
+
+
+def _off_the_data_volume(word):
+    """`/System/Volumes/Data/Users/x` as `/Users/x`: the same folder, by
+    the Mac's firmlink. Anything else as it was."""
+    path = word.strip("'\"")
+    found = _DATA_VOLUME.match(path)
+    if not found:
+        return word
+    return "/" + path[found.end():].lstrip("/")
+
+
 def _is_everything(word):
     """The home folder, the folder of every home, or the root — by any
     spelling the disk takes for one: `~/..`, `/Users/x/..`, `/.`, `///`,
-    and `~x`, which is another account's home (2026-11-21 review)."""
+    and `~x`, which is another account's home (2026-11-21 review); and,
+    on a Mac, any of them under `/System/Volumes/Data`, the disk under `/`
+    by another name (2026-12-02 review)."""
+    word = _off_the_data_volume(word)
     if (_is_home(word) or _root_reach(word) == Reach.MACHINE
             or word.strip("'\"") in ("/", "//", "/*")):
         return True
@@ -1779,6 +1796,93 @@ _IFS = re.compile(r"\$\{?IFS\}?")
 _XARGS_VALUE_FLAGS = frozenset("-n -I -L -P -d -E -s -a".split())
 
 
+# Git settings whose value is a command git runs: `git -c core.fsmonitor=…
+# status` runs it (2026-12-02 review). An alias or a credential helper
+# runs only when its value starts with `!`.
+_GIT_COMMAND_SETTINGS = frozenset((
+    "core.fsmonitor", "core.sshcommand", "core.pager", "core.editor",
+    "diff.external", "sequence.editor", "gpg.program", "core.askpass"))
+_GIT_COMMAND_ENV = frozenset((
+    "GIT_SSH_COMMAND", "GIT_SSH", "GIT_EXTERNAL_DIFF", "GIT_PAGER",
+    "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_ASKPASS"))
+_AWKS = frozenset(("awk", "gawk", "mawk", "nawk"))
+_VIMS = frozenset(("vim", "vi", "nvim", "view", "ex", "vimdiff"))
+_AWK_SYSTEM = re.compile(r"\bsystem\s*\(\s*(?:\"((?:[^\"\\\\]|\\\\.)*)\")?")
+_BRACES = re.compile(r"^\{([^{}\s]*,[^{}\s]*)\}")
+
+
+def _carried(segment):
+    """Commands this segment has another command run for it: git's
+    command settings, its `submodule foreach`, `difftool -x` and
+    `rebase --exec`, the git variables that name a command, `trap`,
+    awk's `system()`, vim's `:!`, and a brace list the shell expands into
+    words. Each is read in its own right, so a carrier can only raise
+    what it carries (2026-12-02 review). A carried command that cannot
+    be read is "?"."""
+    text = segment.strip()
+    braced = _BRACES.match(text)
+    if braced:
+        return [" ".join(braced.group(1).split(",")) + text[braced.end():]]
+    try:
+        words = shlex.split(text)
+    except ValueError:
+        words = [w.strip("'\"") for w in text.split()]
+    out = []
+    while words and ENV_ASSIGN.match(words[0] + " "):
+        name, _, value = words.pop(0).partition("=")
+        if name in _GIT_COMMAND_ENV and value:
+            out.append(value)
+    if not words:
+        return out
+    lead = os.path.basename(words[0]).lower()
+    rest = words[1:]
+    if lead == "git":
+        i = 0
+        while i < len(rest) and rest[i].startswith("-"):
+            flag = rest[i]
+            if flag == "-c" and i + 1 < len(rest):
+                key, _, value = rest[i + 1].partition("=")
+                key = key.lower()
+                if key in _GIT_COMMAND_SETTINGS and value:
+                    out.append(value)
+                elif (key.startswith("alias.") or key.startswith("credential")) and value.startswith("!"):
+                    out.append(value[1:])
+                i += 2
+                continue
+            i += 2 if flag in ("-C", "--git-dir", "--work-tree", "--namespace") else 1
+        sub, args = (rest[i], rest[i + 1:]) if i < len(rest) else ("", [])
+        if sub == "submodule" and args[:1] == ["foreach"]:
+            command = [a for a in args[1:] if a not in ("--recursive", "-q", "--quiet")]
+            if command:
+                out.append(" ".join(command))
+        for j, arg in enumerate(args):
+            if sub == "difftool" and arg in ("-x", "--extcmd") and j + 1 < len(args):
+                out.append(args[j + 1])
+            elif sub == "difftool" and arg.startswith("--extcmd="):
+                out.append(arg.split("=", 1)[1])
+            elif sub == "rebase" and arg in ("-x", "--exec") and j + 1 < len(args):
+                out.append(args[j + 1])
+            elif sub == "rebase" and arg.startswith("--exec="):
+                out.append(arg.split("=", 1)[1])
+    elif lead == "trap" and rest and rest[0] not in ("-", "-l", "-p"):
+        out.append(rest[0])
+    elif lead in _AWKS:
+        for found in _AWK_SYSTEM.finditer(" ".join(rest)):
+            out.append(found.group(1) if found.group(1) else "?")
+    elif lead in _VIMS:
+        for j, arg in enumerate(rest):
+            run = None
+            if arg in ("-c", "--cmd") and j + 1 < len(rest):
+                run = rest[j + 1]
+            elif arg.startswith("+"):
+                run = arg[1:]
+            if run:
+                run = run.lstrip(":").strip()
+                if run.startswith("!"):
+                    out.append(run[1:])
+    return out
+
+
 def _unwrapped(segment):
     """The command a wrapper runs, or None when the segment is not a wrapper.
 
@@ -2023,7 +2127,9 @@ READ_TOOL_ESCAPES = {
     "hostname": lambda segment: any(not w.startswith("-") for w in _tokens(segment)[1:]),
     "uniq": lambda segment: len([w for w in _tokens(segment)[1:]
                                  if not w.startswith("-") and not w.isdigit()]) >= 2,
-    "security": re.compile(r"\b(list|default|login)-keychains?\b[^|;&]*\s-[sd]\b").search,
+    # `security` reads its flags with getopt: `-sd` is `-s -d`, so -s or -d
+    # anywhere in a cluster sets the keychain list (2026-12-02 review).
+    "security": re.compile(r"\b(list|default|login)-keychains?\b[^|;&]*\s-[A-Za-z]*[sd][A-Za-z]*\b").search,
     # -s/--split-exp writes one file per document, named by the
     # expression, anywhere (2026-11-21 review).
     # Anywhere in a cluster, up to a letter that takes the rest as its
@@ -2142,6 +2248,54 @@ def _glob_names(path, pattern):
         return fnmatch.fnmatchcase(path, pattern)
     except re.error:
         return False
+
+
+_ANSI_C = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.S)
+_ANSI_C_ESCAPES = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f",
+                   "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\",
+                   "'": "'", '"': '"', "?": "?"}
+_ANSI_C_ESCAPE = re.compile(
+    r"\\(?:x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})"
+    r"|([0-7]{1,3})|c(.)|(.))", re.S)
+
+
+def _ansi_c_text(body):
+    """What the shell makes of the inside of `$'…'`: `\x2e` is a dot,
+    `\056` too, `\u002e` too."""
+    def one(match):
+        hexa, small, large, octal, control, other = match.groups()
+        try:
+            if hexa or small or large:
+                char = chr(int(hexa or small or large, 16))
+            elif octal:
+                char = chr(int(octal, 8) & 0xFF)
+            elif control:
+                char = chr(ord(control) & 0x1F)
+            else:
+                char = _ANSI_C_ESCAPES.get(other, "\\" + other)
+        except (ValueError, OverflowError):
+            return match.group(0)
+        # A new line or a tab names no file and runs nothing: left as
+        # written, so `IFS=$'\n'` reads as it always did.
+        if len(char) == 1 and (ord(char) < 32 or ord(char) == 127):
+            return match.group(0)
+        return char
+    return _ANSI_C_ESCAPE.sub(one, body)
+
+
+def _ansi_c_decoded(command):
+    """The command with each `$'…'` written as the plain single-quoted
+    text the shell reads it as (2026-12-02 review: `cat ~/$'\x2e'ssh/…`
+    read SAFE). Read beside the command, never instead of it, so it can
+    only ever raise a tier."""
+    def plain(match):
+        text = _ansi_c_text(match.group(1))
+        # A name with nothing the shell reads in it is written bare, as the
+        # disk sees it once the shell is done: `~/$'\x2e'ssh` is `~/.ssh`.
+        if text and re.fullmatch(r"[A-Za-z0-9._/@%+=:,-]+", text):
+            return text
+        return "'" + text.replace("'", "'\"'\"'") + "'"
+    return _ANSI_C.sub(plain, command)
 
 
 def _plain_words(segment):
@@ -2469,6 +2623,18 @@ def _classify_bash(command, _depth, fragment=False):
             cause = cause[len("cmd-substitution-inner:"):]
         bump("cmd-substitution-inner:" + cause, sub_risk)
 
+    # Commands another command runs for it, read in their own right
+    # (2026-12-02 review). Never from a heredoc's body: that is a program's
+    # input, and its lines are not this shell's commands.
+    if _depth < _WRAPPER_DEPTH:
+        for segment in _segments(_without_heredoc_bodies(command)):
+            for carried in _carried(segment):
+                if carried.strip() in ("", "?"):
+                    bump("carried-unread", Risk.MEDIUM)
+                    continue
+                sub_risk, sub_rules, _ = _classify_bash(carried, _depth + 1, fragment=True)
+                bump("carried:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
+
     folder = None
     for segment in _segments(command):
         if segment.strip() in ("}", ")"):
@@ -2588,6 +2754,16 @@ def _classify_bash(command, _depth, fragment=False):
 
         # Unknown command: never assume it is safe.
         bump("unknown-command", Risk.MEDIUM)
+
+    # `$'…'` decoded, read beside the line as written: `\x2e` is a dot to
+    # the shell, so `~/$'\x2e'ssh` is `~/.ssh` (2026-12-02 review).
+    if "$'" in command and _depth < _WRAPPER_DEPTH:
+        decoded = _ansi_c_decoded(command)
+        if decoded != command:
+            sub_risk, sub_rules, sub_levels = _classify_bash(decoded, _depth + 1, fragment)
+            top = max(sub_levels.values(), default=Risk.SAFE)
+            cause = next((r for r in sub_rules if sub_levels[r] == top), "?")
+            bump("ansi-c-quoted:" + cause.split("ansi-c-quoted:")[-1], sub_risk)
 
     return risk, rules, levels
 
@@ -4642,6 +4818,67 @@ ARCHIVE_ASK_OUTPUT = {"hookSpecificOutput": {
 }}
 
 
+# ---- the wrist gate (2026-12-02 review, A-L3) --------------------------------
+#
+# Claude Code runs UserPromptSubmit for a message another session puts in a
+# session's inbox too, with its exact text, and a "block" there keeps it from
+# Claude altogether (seen 2026-12-02, 2.1.333). So a message marked as the
+# wearer's (it opens with the watch sign, or the long form's opener) passes
+# only when the relay wrote exactly that message down for this session a
+# moment ago (tapproval_wire.wrist_sent_take), and Claude is told beside it
+# that Tapproval checked it. Any other such message is stopped, and so is
+# one this cannot check. The message itself carries no mark, because the
+# Claude app shows it whole on the phone and the Mac. A message not marked
+# as the wearer's is not this gate's business.
+GATE_EVENT = "UserPromptSubmit"
+# Where the relay remembers which session was told what (watch_relay
+# WRIST_BRIEFED_DIR): a session told a code by an earlier helper keeps it
+# until it ends, and its messages are left to it, as before.
+WRIST_BRIEFED_DIR = (os.environ.get("TAPPROVAL_WRIST_BRIEFED_DIR")
+                     or os.path.join(os.path.expanduser("~/.tapproval"), "data", "wrist-briefed"))
+# Where the relay writes down each message it posts (watch_relay WRIST_SENT_DIR).
+WRIST_SENT_DIR = (os.environ.get("TAPPROVAL_WRIST_SENT_DIR")
+                  or os.path.join(os.path.expanduser("~/.tapproval"), "data", "wrist-sent"))
+
+
+def _told_a_code(session_id):
+    """Was this session told a code (and not the gate) by the relay?"""
+    if not isinstance(session_id, str) or not re.match(r"^[A-Za-z0-9][A-Za-z0-9-]{7,63}$",
+                                                       session_id):
+        return False
+    try:
+        with open(os.path.join(WRIST_BRIEFED_DIR, session_id), encoding="utf-8") as handle:
+            lines = handle.read(256).split("\n")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return len(lines) > 1 and bool(wire.WRIST_CODE.fullmatch(lines[1].strip()))
+
+
+def wrist_gate(event, now=None):
+    """What the gate writes for one UserPromptSubmit event, or None for
+    nothing (the message goes on as it is). Never raises: anything that
+    goes wrong on a message marked as the wearer's stops it."""
+    try:
+        prompt = event.get("prompt")
+        if not wire.looks_like_wrist(prompt):
+            return None
+        session_id = event.get("session_id")
+        if _told_a_code(session_id):
+            return None
+        # A relay from before the list never makes its folder: its
+        # messages go on as they did until it is replaced (an update swaps
+        # the relay only when no card waits). Removing the folder takes the
+        # same access as reading the relay's key.
+        if not os.path.isdir(WRIST_SENT_DIR):
+            return None
+        if wire.wrist_sent_take(WRIST_SENT_DIR, session_id, prompt, now=now) == "good":
+            return {"hookSpecificOutput": {"hookEventName": GATE_EVENT,
+                                           "additionalContext": wire.WRIST_CHECKED_NOTE}}
+    except Exception:   # noqa: BLE001 — unsure is stopped, below
+        pass
+    return {"decision": "block", "reason": wire.WRIST_GATE_REFUSAL}
+
+
 def _user_permission_rules(cwd=None):
     """The user's own permissions rules, user + project scope.
 
@@ -4826,6 +5063,12 @@ def run_hook(stdin=None, stdout=None, agent=None):
         event = json.loads(raw) if raw and raw.strip() else {}
         if not isinstance(event, dict):
             raise ValueError("event is not a JSON object")
+        if agent != "codex" and event.get("hook_event_name") == GATE_EVENT:
+            gate = wrist_gate(event)
+            if gate is not None:
+                json.dump(gate, stdout)
+                stdout.write("\n")
+            return 0
         if agent != "codex" and event.get("hook_event_name") == "PreToolUse":
             # Only the archive tool is ever matched to this hook; anything
             # else says nothing, which leaves Claude Code's own decision.
@@ -5106,10 +5349,15 @@ DEFAULT_SETTINGS = "~/.claude/settings.json"
 
 
 def _settings_path():
-    """Where Claude Code reads its settings. Overridable for tests."""
-    return os.path.expanduser(
-        os.environ.get("CLAUDE_SETTINGS_PATH", DEFAULT_SETTINGS)
-    )
+    """Where Claude Code reads its settings: in `CLAUDE_CONFIG_DIR` when it
+    is set, as Claude Code itself does (2026-12-02 review: --install and
+    --status reported a hook Claude Code never ran). Overridable for tests."""
+    if os.environ.get("CLAUDE_SETTINGS_PATH"):
+        return os.path.expanduser(os.environ["CLAUDE_SETTINGS_PATH"])
+    folder = os.environ.get("CLAUDE_CONFIG_DIR")
+    if folder:
+        return os.path.join(os.path.expanduser(folder), "settings.json")
+    return os.path.expanduser(DEFAULT_SETTINGS)
 
 
 def _quote_path(path):
@@ -5623,7 +5871,7 @@ def _remove_our_hooks(hooks):
     """Drop our handlers from every event we wire, keeping everyone else's. Empty
     events disappear. Returns how many handlers went."""
     removed = 0
-    for event in ("PermissionRequest", "SessionStart", "PreToolUse"):
+    for event in ("PermissionRequest", "SessionStart", "PreToolUse", GATE_EVENT):
         entries = hooks.get(event)
         if entries is None:
             continue
@@ -6130,10 +6378,16 @@ def ensure_archive_hook(path=None):
         if not ours:
             return False        # a plugin install, or not installed here
         archivers = _event_list(data, "PreToolUse")
-        if archivers is None:
+        gates = _event_list(data, GATE_EVENT)
+        if archivers is None or gates is None:
             return False        # the user's hooks, in a shape we never wrote
-        if not _sync_hook(archivers, str(ours[0].get("command", "")), ARCHIVE_TOOL,
-                          os.path.basename(__file__)):
+        command = str(ours[0].get("command", ""))
+        # The seal gate came with the same kind of update (2026-12-02, the
+        # owner's go-ahead for A-L3): it stops only messages that claim to
+        # be the wearer's and are not, and it approves nothing.
+        changed = _sync_hook(archivers, command, ARCHIVE_TOOL, os.path.basename(__file__))
+        changed = _sync_hook(gates, command, None, os.path.basename(__file__)) or changed
+        if not changed:
             return False
         _backup(path)
         _write_settings(path, data)
@@ -6163,7 +6417,8 @@ def run_install(then_watch=False, bridge=None):
     entries = _event_list(data, "PermissionRequest")
     starters = _event_list(data, "SessionStart")
     archivers = _event_list(data, "PreToolUse")
-    if entries is None or starters is None or archivers is None:
+    gates = _event_list(data, GATE_EVENT)
+    if entries is None or starters is None or archivers is None or gates is None:
         _left_alone(path)
         return 1
     hooks = data["hooks"]
@@ -6171,6 +6426,7 @@ def run_install(then_watch=False, bridge=None):
     changed = _sync_hook(entries, command, "*", os.path.basename(__file__))
     changed = _sync_hook(archivers, command, ARCHIVE_TOOL,
                          os.path.basename(__file__)) or changed
+    changed = _sync_hook(gates, command, None, os.path.basename(__file__)) or changed
     if relay_command:
         changed = _sync_hook(starters, relay_command, None,
                              "watch_relay.py") or changed

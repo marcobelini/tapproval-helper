@@ -11,7 +11,7 @@
       "displayName": "Tapproval",
       "source": "./",
       "description": "Approve Claude Code from your Apple Watch. Install it on the computer where Claude Code runs; it works with the Tapproval watch app. By default nothing is approved until you tap Allow on the watch or answer the usual prompt in the terminal. No servers, no accounts; open source (MIT). Get the watch app on the App Store, or the free-unlock beta on TestFlight. Not affiliated with Anthropic.",
-      "version": "1.1.150",
+      "version": "1.1.151",
       "author": {
         "name": "Tapproval",
         "email": "tapproval@thoughtfulsteward.org",
