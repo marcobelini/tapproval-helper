@@ -877,7 +877,7 @@ def _drop_agent_flag(hooks_path):
 
 # (arm, fault, the check that must catch it)
 NEGATIVES = {
-    "A": ([(os.path.join("hooks", "hooks.json"), "CLAUDE_RISK_MODE=enforce ", "", 2)],
+    "A": ([(os.path.join("hooks", "hooks.json"), "CLAUDE_RISK_MODE=enforce ", "", 3)],
           'plugin/%s: a wrist allow comes back as {"behavior": "allow"}'),
     # Without --agent codex the hook takes Claude Code's path, which finds
     # no Claude settings in Codex's environment and quietly does nothing:

@@ -17946,8 +17946,10 @@ class TestNewSessionFromTheWatch:
         calls, lines = [], {}
         def fake_run(cmd, **kw):
             calls.append(cmd[0])
+            if cmd[0] in ("open", "osascript"):
+                lines.setdefault("env", {})[cmd[0]] = kw.get("env")
             if cmd[0] == "open":
-                command_file = cmd[1]
+                command_file = cmd[-1]
                 assert command_file.endswith(".command")
                 lines["mode"] = oct(os.stat(command_file).st_mode & 0o777)
                 with open(command_file) as handle:
@@ -17975,8 +17977,8 @@ class TestNewSessionFromTheWatch:
 
     def _expected_line(self, tmp_path, text="Fix CI; it's red"):
         import shlex
-        return "unset %s; cd %s && claude --settings %s -- %s" % (
-            " ".join(watch_relay.HOST_SESSION_MARKERS),
+        return "%s; cd %s && claude --settings %s -- %s" % (
+            watch_relay.host_session_scrub(),
             shlex.quote(str(tmp_path / "acme")),
             shlex.quote(watch_relay.BRIEF_REPLY_SETTINGS), shlex.quote(text))
 
@@ -18070,19 +18072,63 @@ class TestNewSessionFromTheWatch:
         inherited = dict(os.environ, PATH="%s:/usr/bin:/bin" % fake_bin,
                          CLAUDE_CODE_CHILD_SESSION="1", CLAUDECODE="1",
                          CLAUDE_CODE_SESSION_ID="parent",
+                         CLAUDE_CODE_HARBOR_KITE="0",
+                         CLAUDE_CODE_HOST_SHORT_TEMP_DIRS="1",
+                         CLAUDE_CODE_ACCOUNT_UUID="00000000-0000-0000-0000-000000000000",
                          CLAUDE_RISK_RELAY="http://127.0.0.1:8977",
                          CLAUDE_CODE_USE_BEDROCK="1")
         def child_env(line):
             out = real_run(["/bin/sh", "-c", line], env=inherited,
                          capture_output=True, text=True, check=True).stdout
             return dict(row.split("=", 1) for row in out.splitlines() if "=" in row)
-        before = child_env(shell_line.split("; ", 1)[1])
+        before = child_env(shell_line[shell_line.index("cd "):])
         assert before.get("CLAUDE_CODE_CHILD_SESSION") == "1", "the harness must reproduce the fault"
+        assert before.get("CLAUDE_CODE_HARBOR_KITE") == "0", "the harness must reproduce #1672"
         after = child_env(shell_line)
-        for marker in ("CLAUDE_CODE_CHILD_SESSION", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID"):
+        # #1672: CLAUDE_CODE_HARBOR_KITE=0 is the Claude app's switch that
+        # turns cross-session messaging off. Kept, a session started from the
+        # wrist had no inbox and the watch said "Ask beside".
+        for marker in ("CLAUDE_CODE_CHILD_SESSION", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID",
+                       "CLAUDE_CODE_HARBOR_KITE", "CLAUDE_CODE_HOST_SHORT_TEMP_DIRS",
+                       "CLAUDE_CODE_ACCOUNT_UUID"):
             assert marker not in after, marker
         assert after.get("CLAUDE_RISK_RELAY") == "http://127.0.0.1:8977", "ours must survive"
         assert after.get("CLAUDE_CODE_USE_BEDROCK") == "1", "a user's own setting must survive"
+
+    def test_the_relay_forgets_the_claude_apps_settings_by_family(self):
+        """#1672: the Claude app sets more than the names listed, and one
+        of them, CLAUDE_CODE_HARBOR_KITE=0, turns off the inbox a wrist
+        message goes into. Whole families go, a person's own settings stay."""
+        env = {"CLAUDE_CODE_HARBOR_KITE": "0", "CLAUDE_CODE_HARBOR_KITE_V2": "0",
+               "CLAUDE_CODE_HOST_SHORT_TEMP_DIRS": "1", "CLAUDE_CODE_SIMPLE": "1",
+               "CLAUDE_CODE_USER_EMAIL": "someone@example.com",
+               "CLAUDE_RISK_MODE": "enforce", "CLAUDE_CODE_USE_BEDROCK": "1",
+               "ANTHROPIC_MODEL": "x", "HOME": "/home/someone"}
+        removed = watch_relay.forget_host_session(env)
+        assert set(removed) == {"CLAUDE_CODE_HARBOR_KITE", "CLAUDE_CODE_HARBOR_KITE_V2",
+                                "CLAUDE_CODE_HOST_SHORT_TEMP_DIRS", "CLAUDE_CODE_SIMPLE",
+                                "CLAUDE_CODE_USER_EMAIL"}
+        assert env == {"CLAUDE_RISK_MODE": "enforce", "CLAUDE_CODE_USE_BEDROCK": "1",
+                       "ANTHROPIC_MODEL": "x", "HOME": "/home/someone"}
+
+    def test_terminal_is_opened_without_the_claude_apps_settings(self, tmp_path, monkeypatch):
+        """#1672: when the relay's `open` is what starts Terminal, Terminal
+        and every window it opens after inherit the relay's environment. So
+        `open` itself is given one without a host session's settings, and
+        so is the AppleScript route."""
+        for name, value in (("CLAUDE_CODE_HARBOR_KITE", "0"), ("CLAUDECODE", "1"),
+                            ("CLAUDE_CODE_HOST_SESSION_ID", "h"),
+                            ("CLAUDE_RISK_RELAY", "http://127.0.0.1:8977")):
+            monkeypatch.setenv(name, value)
+        _, calls, _, lines = self._start(tmp_path, monkeypatch, text="go", open_ok=False)
+        assert calls == ["open", "osascript"]
+        for program in ("open", "osascript"):
+            env = lines["env"][program]
+            assert env is not None, program
+            assert not [n for n in env if n.startswith(("CLAUDE_CODE_HARBOR_KITE",
+                                                         "CLAUDE_CODE_HOST_"))], program
+            assert "CLAUDECODE" not in env, program
+            assert env.get("CLAUDE_RISK_RELAY") == "http://127.0.0.1:8977", program
 
     def test_the_relay_forgets_the_session_that_started_it(self):
         env = {"CLAUDE_CODE_CHILD_SESSION": "1", "CLAUDECODE": "1",
@@ -32284,6 +32330,17 @@ class TestEveryHostHasItsOwnWindows:
             "'--settings' %s '--' 'it''s a&calc $(x)'" % (
                 tapproval_host.powershell_literal(str(tmp_path / "acme")),
                 tapproval_host.powershell_literal(watch_relay.BRIEF_REPLY_SETTINGS)))
+
+    def test_windows_sheds_the_claude_apps_settings_by_family(self, tmp_path, monkeypatch):
+        """#1672 on Windows: the new window drops whole families of the
+        Claude app's settings, the messaging switch among them, as well as
+        the names listed."""
+        status, opened = self._session(tmp_path, monkeypatch, r"C:\Users\x\claude.exe")
+        assert status == "started"
+        head = opened[0].split("Set-Location", 1)[0]
+        for family in ("CLAUDE_CODE_HARBOR_KITE*", "CLAUDE_CODE_HOST_*"):
+            assert "Remove-Item -ErrorAction SilentlyContinue Env:%s;" % family in head
+        assert "Env:CLAUDECODE;" in head
 
     def test_a_powershell_literal_comes_back_as_it_went_in(self, tmp_path):
         """Run where PowerShell is (Windows; pwsh on other runners): the
