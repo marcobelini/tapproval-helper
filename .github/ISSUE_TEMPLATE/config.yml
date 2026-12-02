@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Setting up Tapproval
+    url: https://tapproval.thoughtfulsteward.org/setup.html
+    about: The three steps, and what to do when the watch can't find your computer.
+  - name: A question
+    url: https://tapproval.thoughtfulsteward.org/
+    about: Common answers, and the e-mail address for anything else (tapproval@thoughtfulsteward.org).
+  - name: A security problem
+    url: https://github.com/marcobelini/tapproval-helper/security/advisories/new
+    about: Report it privately here, or by e-mail as SECURITY.md says, never in a public issue.

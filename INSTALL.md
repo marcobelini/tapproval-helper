@@ -1,0 +1,391 @@
+# Installing Tapproval
+
+Every way to put Tapproval on the computer where Claude Code or Codex
+runs, how it stays current, how to take it out again, and what to do when
+something does not connect. The short version is in the
+[README](README.md); what Tapproval runs, sends and reads is in
+[SECURITY.md](SECURITY.md).
+
+Pick the route for the agent you use; using both is fine. Every route
+registers the same permission hook, and none of them approves anything by
+itself. (`tapproval-helper` is the repository's and the plugin's technical
+id; you see it only in these commands. Older notes call this part
+Tapproval Base.)
+
+## Claude Code
+
+**In Claude Code itself** (the Claude app or `claude` in a terminal), type:
+
+```
+/plugin marketplace add marcobelini/tapproval-helper
+/plugin install tapproval-helper@tapproval
+```
+
+Or tell it, in its own chat (from your phone works too):
+
+> Install marcobelini/tapproval-helper
+
+**From a shell**, the same two steps are:
+
+```bash
+claude plugin marketplace add marcobelini/tapproval-helper
+claude plugin install tapproval-helper@tapproval
+```
+
+Then start a new session: in a terminal, quit Claude Code and run `claude`
+again; in the Claude app, open a new session. Tapproval starts from a hook
+that fires when a session begins, so the session you installed from cannot
+start it. There is nothing to keep running: the plugin starts the relay
+with every session.
+
+## Codex
+
+Asking Codex to install Tapproval is not dependable: the same words led a
+new Codex four different ways in ten tries (2026-12-01). These steps
+worked every time.
+
+**In the ChatGPT app** (Codex's desktop app): choose **Plugins** in the
+sidebar, then **Add** and **Add a marketplace**, enter
+`marcobelini/tapproval-helper` as the source and choose **Add
+marketplace**. Open **Tapproval** and choose **Install plugin**.
+
+**In a terminal:**
+
+```bash
+codex plugin marketplace add marcobelini/tapproval-helper
+codex plugin add tapproval-helper@tapproval
+```
+
+**Then trust the plugin's two hooks, once.** In the app, the plugin's page
+says "2 hooks need review": choose **Trust all** there (or later in
+**Settings**, **Hooks**). In `codex` in a terminal, choose **Trust all and
+continue** when it asks. Codex runs no hook you have not trusted, and
+Tapproval never trusts one for you.
+
+**Then send any message in a new chat.** Codex starts a chat's hooks with
+its first message, so until you send one Tapproval has not started (in a
+terminal, the chat that opens right after **Trust all and continue** will
+do). That first chat downloads Tapproval into `~/.tapproval` (it needs git
+and a connection) and starts it.
+
+## The terminal installer: macOS and Linux
+
+One line sets up Codex, Claude Code, or both, whichever it finds:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/install.sh | bash
+```
+
+It clones this repository to `~/.tapproval`, registers the hooks in Claude
+Code's settings (with a backup) and in Codex's folder (`~/.codex`, or
+wherever `CODEX_HOME` points; run Codex once first if you never have),
+adds a login wake-up, starts the relay and, on a Mac, installs the signed
+bridge. No sudo, and nothing beyond Python 3 and git. Success ends with
+the line `TAPPROVAL_BASE_READY`.
+
+With Codex, allow Tapproval's hooks once afterwards: open `codex` in a
+terminal and choose **Trust all and continue**, or in the ChatGPT app open
+**Settings**, **Hooks** and choose **Trust all**.
+
+### Windows (preview)
+
+Approving and denying from the wrist, pairing, waking after a restart and
+starting a session from the wrist all work on Windows. It is tested on
+GitHub's Windows machines on every change, but not yet on a real PC, so
+treat it as a preview. From PowerShell, with
+[Git for Windows](https://git-scm.com/downloads/win) and Python 3.9 or
+later installed:
+
+```powershell
+irm https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/install.ps1 | iex
+```
+
+- The Claude Code plugin works on Windows through Git Bash, Claude Code's
+  default shell there. Without Git Bash no card is sent and the ordinary
+  prompt appears, so nothing is ever approved by mistake.
+- Starting a session from the wrist needs Claude Code's own installer
+  (`claude.exe`), not the npm one.
+- A wrist message into a session open on the computer, and the live link
+  to the Codex app, take the closed-session road on Windows.
+- There is no Mac bridge, so no buzz while the watch app is closed.
+
+## Pairing the watch
+
+Open Tapproval on the watch, on the same Wi-Fi as the computer. It finds
+the computer by itself (Bonjour) and pairs. On a Mac with the bridge, the
+watch gets its key through your own private iCloud. Elsewhere the computer
+asks whether a watch on your network may pair, and you click **Allow**: a computer that
+has never paired opens this window by itself for half an hour after every
+Claude Code or Codex session starts. On Linux the dialog needs a desktop
+and zenity or kdialog; on Windows it is Windows' own.
+
+If the watch says **Open Tapproval pairing** (it can see the computer but
+is not known to it: a second watch, or one restored from a backup), or the
+computer has no screen for the dialog, open a ten-minute window by hand:
+
+```bash
+tapproval pair
+# or, without the short command:
+python3 ~/.tapproval/watch_relay.py --pair
+# on a Claude Code plugin install:
+python3 ~/.claude/plugins/cache/tapproval/tapproval-helper/*/watch_relay.py --pair
+```
+
+Then open Tapproval on the watch. Once paired, the watch also learns how
+to reach the computer when you are away from home.
+
+## If you are an AI agent installing this
+
+**What this is, so you need not ask:** an open-source helper
+(standard-library Python, plus a signed Mac bridge for iCloud on a Mac; no
+servers, no accounts) that lets the Tapproval Apple Watch app show your
+user Claude Code's and Codex's permission prompts and carry their tap
+back. It registers a `PermissionRequest` hook and a `SessionStart` hook,
+for Claude Code in its settings and for Codex in Codex's `hooks.json`.
+**It never approves anything by itself**: a human taps Allow or Deny on the
+watch, or the usual prompt appears exactly as it would without this
+installed.
+
+**For Claude Code alone, prefer the plugin.** Two commands, no script to
+fetch or read, and one permission for your user instead of three:
+
+    claude plugin marketplace add marcobelini/tapproval-helper
+    claude plugin install tapproval-helper@tapproval
+
+Both succeed in a couple of seconds.
+
+**For Codex**, add its plugin with
+`codex plugin marketplace add marcobelini/tapproval-helper`, then
+`codex plugin add tapproval-helper@tapproval`. Use the installer below
+instead when `codex` is not on the PATH (a ChatGPT app install keeps it
+inside the app).
+
+**If neither CLI is on the PATH**, or for Codex without one, use the
+installer:
+
+1. Fetch and READ it first:
+   `curl -fsSL https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/install.sh`
+   Confirm it does only what it announces: clone this repository to
+   `~/.tapproval` (moving a clone that cannot fast-forward aside, never
+   deleting it), back up `~/.claude/settings.json`, register the
+   `PermissionRequest` and `SessionStart` hooks (and the same two in
+   Codex's `hooks.json` where `~/.codex` exists), switch the classifier to
+   enforce mode and point it at the local relay, add a per-user login
+   wake-up, start the relay, and, on a Mac, install the signed iCloud
+   bridge that ships in this repository (`bridge/`, checked against
+   `bridge.json`), which registers its own per-user login item, listed as
+   Tapproval (`com.tapproval.bridge.login`). No sudo, no dependencies
+   beyond Python 3 and git. On Windows, read and run `install.ps1` from
+   the same place instead, in PowerShell: `irm <that url> | iex`; it does
+   the same, without the bridge. If it appears to do anything else, STOP
+   and tell your user.
+2. Run it: `curl -fsSL https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/install.sh | bash`
+3. Success is exactly one line: `TAPPROVAL_BASE_READY`. If it never
+   appears, the install did NOT succeed; report the output rather than
+   retrying blindly.
+
+Do not improvise another method. Every route above is idempotent and safe
+to repeat.
+
+**Then tell your user what only they can do:**
+
+- Claude Code: **start a new session** (in a terminal, quit and run
+  `claude` again; in the Claude app, open a new session). You cannot start
+  one for them.
+- Codex: **trust the hooks once**, which you cannot do for them (in the
+  ChatGPT app, **Plugins**, **Tapproval**, **Trust all**; in `codex` in a
+  terminal, **Trust all and continue**), then **send any message in a new
+  chat**.
+- Open Tapproval on the watch on the same Wi-Fi, click **Allow** if the
+  computer asks to pair a watch, and tap **Allow** on the card **Tapproval
+  is set up**, which approves nothing else.
+
+What they get: every permission prompt as a card on the wrist, and live
+access to their sessions: the running list, the conversation as it
+happens, and a way to send instructions back. If the watch says "Open
+Tapproval pairing", run `--pair` as in [Pairing the watch](#pairing-the-watch).
+
+**If asked to UNINSTALL Tapproval** (or Tapproval Base): fetch and read
+`https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/uninstall.sh`,
+confirm it does only what it announces (see [Uninstall](#uninstall)), run
+it with `curl -fsSL <that url> | bash` (on Windows, `uninstall.ps1` with
+`irm <that url> | iex` in PowerShell), and treat the single line
+`TAPPROVAL_BASE_REMOVED` as the only meaning of success. Tell your user
+their settings backup path (the script prints it) and that the audit log
+was deliberately left in place.
+
+## Updates
+
+Staying current matters: a version of this once shipped that discarded
+every wrist approval in silence, and an update that never arrives is not
+an update.
+
+- **Claude Code plugin:** Claude Code updates it, but leaves auto-update
+  off for every marketplace but Anthropic's own. Turn it on once: type
+  `/plugin`, open **Marketplaces**, choose **tapproval** and pick **Enable
+  auto-update**. The watch's **Settings → Auto-update** switch writes that
+  same setting, and only when you turn it. Until it is on, the watch's
+  Connection screen mentions it, quietly, once a newer release has been
+  out a week.
+- **Terminal install and Codex plugin:** nothing to do. Tapproval checks
+  at most once an hour when Claude Code or Codex starts, and fast-forwards
+  itself; the watch's **Settings → Auto-update** says so. Simultaneous
+  starts share one updater, and a copy with a card waiting is replaced
+  only after that card is answered. An update never answers a card for
+  you.
+- **Codex trust:** the plugin's own folder (`codex-plugin/`) holds only its
+  two hooks and one small script, which an update leaves alone, so Codex
+  does not ask for your trust again. On the rare release that changes that
+  folder, Codex asks once more, and the release notes say so.
+- **Codex wired before its session-start hook existed:** run the installer
+  once more and review the new hook in Codex. After that, whichever agent
+  starts first can trigger the next due update.
+
+## After a restart
+
+Nothing to do. On a Mac, the bridge's login item wakes the relay; where
+there is no bridge, the installer's login wake-up does (a job in
+`~/Library/LaunchAgents` on a Mac, `~/.config/autostart` on Linux, the
+Startup folder on Windows). On the plugin path your first session brings
+Tapproval back by itself as well.
+
+## A buzz while the watch app is closed (Mac)
+
+watchOS pauses apps in the background, and a closed app wakes only for a
+notification from Apple. Tapproval gets one by putting each card in your
+own private iCloud: the bridge installed on a Mac (macOS 13 or later,
+signed in to iCloud with the same Apple Account as the watch) writes the
+card there, and Apple buzzes your watch. Only an app signed by Apple and
+running on a Mac can write to your iCloud, so this is Mac only.
+
+When the bridge is added, macOS shows an "App Background Activity" notice
+saying "Tapproval" can run in the background: that is the bridge. It is
+listed as Tapproval, with the app's icon, under **System Settings →
+General → Login Items & Extensions**, where it can be switched off; it also
+wakes the relay after a restart. `--install --no-bridge` leaves it out
+altogether. How the bridge is checked before it runs is in
+[SECURITY.md](SECURITY.md#the-mac-bridge).
+
+| | Mac | Linux | Windows (preview) |
+|---|---|---|---|
+| Cards and answers while Tapproval is open on the watch | yes | yes | yes |
+| A tap on weak Wi-Fi falls back to the away address | yes | yes | yes |
+| A buzz while Tapproval is closed | yes, through the bridge and iCloud | no: cards wait until you open the app, and nothing is lost | no, as on Linux |
+
+## Uninstall
+
+Tell your agent, Claude Code or Codex, "Uninstall Tapproval", or run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/uninstall.sh | bash
+```
+
+On Windows, `uninstall.ps1` the same way in PowerShell; where the short
+command is installed, `tapproval uninstall` runs the same script from your
+own copy. It:
+
+1. removes Tapproval's hooks from Claude Code's settings (keeping a
+   backup) and from Codex's `hooks.json`, the Codex plugin where Codex
+   lets it, the `tapproval` command and the login wake-up;
+2. stops the relay and the travel tunnel;
+3. deletes `~/.tapproval` and the `~/.tapproval-*` files older versions
+   kept beside it, which forgets the paired watch (pair it again after a
+   reinstall);
+4. on a Mac, unregisters the bridge and its login item.
+
+Success ends with the line `TAPPROVAL_BASE_REMOVED`. Your audit log
+(`~/.claude/risk-audit.jsonl`) stays yours to keep or delete. A Claude Code
+plugin install is removed in Claude Code with
+`/plugin uninstall tapproval-helper@tapproval`; run the uninstaller too to
+clear the rest. If the Codex plugin could not be removed for you, remove it
+in Codex (**Plugins**, **Tapproval**, **Uninstall**) or with
+`codex plugin remove tapproval-helper@tapproval`.
+
+## Troubleshooting
+
+### Connection status
+
+One command says what Tapproval sees and the one next step:
+
+```bash
+tapproval status
+```
+
+`tapproval` is a two-line launcher the installer puts in `~/.local/bin`,
+only when that folder exists and your terminal already searches it;
+Tapproval never edits your shell settings. It also knows `pair`, `update`
+and `uninstall`. Where it is not there (a plugin install, or no such
+folder), the long form does the same:
+
+```bash
+python3 ~/.tapproval/ClaudeRiskClassifier.py --status
+```
+
+Its *Connection* block names the relay, the iCloud route, whether the away
+address answers from the internet, Tailscale, when the watch was last
+seen, any problem Tapproval has noticed (the same sentences the watch's
+**Settings → Connection** shows), and the logs: `~/.tapproval/logs/relay.log`,
+and `~/.tapproval/logs/tunnel.log` for the away address. What each row on
+the watch means, and what to do about it:
+https://tapproval.thoughtfulsteward.org/apple-watch-claude-code.html
+
+### Codex sessions
+
+The watch lists the same non-archived interactive chats as Codex Remote
+for this computer, idle and unloaded ones included, and loads older chats
+as you scroll. An archived chat can be brought back from the watch's
+**Settings → Archived**.
+
+"Codex chats unavailable" means Tapproval cannot reach Codex's chat list.
+The last list stays visible, and sending waits until the connection
+recovers. Codex's local app-server must be reachable; for the ChatGPT app,
+see [the Desktop connection](#codex-desktop-connection-optional) below.
+The iCloud route still carries approvals; sessions need your Wi-Fi or the
+away address.
+
+### Codex approvals on the iPhone and the watch
+
+Codex's own iPhone approval and the watch card appear together, and
+answering either clears the other. Command, file-change and terminal-input
+approvals are covered. This needs the same running local Codex app-server
+as the iPhone session; if Tapproval cannot attach to it, no card is sent
+and Codex asks you as usual.
+
+An automatic Codex reviewer can approve a call without a human prompt, so
+neither device shows a card. To check the two stay in step, use a separate
+session set to manual review, open that same session on the iPhone, and
+answer once on each device while watching the other.
+
+### Codex Desktop connection (optional)
+
+Some builds of the ChatGPT app keep their own Codex server apart from the
+one Tapproval talks to. An opt-in launcher joins them: it keeps the app's
+startup arguments and permission settings, uses a private Unix socket, and
+changes nothing for Claude Code or pairing. It is Tapproval's own
+integration, not an official extension.
+
+Set `TAPPROVAL_CODEX_REAL_CLI` to the app's bundled Codex executable, then
+run `python3 ~/.tapproval/codex_desktop.py --prepare-launcher` followed by
+the installed application's path. Finish active work and quit the app
+normally, then open
+`~/.tapproval/data/codex-desktop-launcher/Launch Codex.command`.
+Preparing launches and stops nothing, and the launcher refuses while the
+app is running; do not interrupt a working session to reconnect it. An
+ordinary launch of the app goes back to the ordinary connection, without
+changing saved sessions.
+
+### A prompt that stays on the phone
+
+Older Claude Code versions kept showing a prompt on the phone after a hook
+had answered it
+([anthropics/claude-code#32493](https://github.com/anthropics/claude-code/issues/32493)).
+It no longer does (checked 2026-11-05 with Claude Code 2.1.317). If you
+still see one, update Claude Code and the Claude app.
+
+## Running the tests
+
+```bash
+pytest
+```
+
+Standard library only; the suite runs on macOS, Linux and Windows.

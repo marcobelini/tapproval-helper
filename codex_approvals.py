@@ -21,6 +21,9 @@ from collections import OrderedDict
 
 
 MAX_MESSAGE = 2 * 1024 * 1024
+# A message the approval watcher throws away rather than keep: large is a
+# long command's output; past this it is no longer a message at all.
+SKIP_CEILING = 256 * 1024 * 1024
 APPROVAL_METHODS = {
     "item/commandExecution/requestApproval",
     "item/fileChange/requestApproval",
@@ -32,8 +35,14 @@ APPROVAL_METHODS = {
 class LocalWebSocket:
     """A bounded RFC 6455 client for Codex's user-private Unix socket."""
 
-    def __init__(self, path, timeout=3, max_message=MAX_MESSAGE):
+    def __init__(self, path, timeout=3, max_message=MAX_MESSAGE, skip_oversized=False):
         self.max_message = max_message
+        # The approval watcher's link reads past one message too large to
+        # keep instead of closing (2026-12-02 review): closing withdrew
+        # every Codex card waiting on this computer, and the next attach
+        # met the same message again.
+        self.skip_oversized = skip_oversized
+        self.skipped = 0
         if not hasattr(socket, "AF_UNIX"):
             raise OSError("this computer's Python has no Unix sockets")
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -96,6 +105,15 @@ class LocalWebSocket:
         data, self._buffer = self._buffer[:size], self._buffer[size:]
         return data
 
+    def _discard(self, size):
+        """Read ``size`` bytes and keep none of them."""
+        while size:
+            if not self._buffer:
+                self._buffer = self._read()
+            step = min(size, len(self._buffer))
+            self._buffer = self._buffer[step:]
+            size -= step
+
     def _send(self, payload, opcode=1):
         if len(payload) > self.max_message:
             raise ValueError("oversized WebSocket message")
@@ -115,6 +133,7 @@ class LocalWebSocket:
     def receive(self):
         fragments = bytearray()
         started = False
+        thrown = 0      # bytes of a message too large to keep, read past
         while True:
             if (self._receive_deadline is not None
                     and time.monotonic() >= self._receive_deadline):
@@ -128,10 +147,22 @@ class LocalWebSocket:
                 length = struct.unpack("!H", self._take(2))[0]
             elif length == 127:
                 length = struct.unpack("!Q", self._take(8))[0]
-            if length + len(fragments) > self.max_message:
-                raise ValueError("oversized WebSocket message")
             if opcode >= 8 and (not final or length > 125):
                 raise ValueError("invalid WebSocket control frame")
+            if opcode < 8 and (thrown or length + len(fragments) > self.max_message):
+                thrown += len(fragments) + length
+                fragments = bytearray()
+                if not self.skip_oversized or thrown > SKIP_CEILING:
+                    raise ValueError("oversized WebSocket message")
+                if opcode == 1 and not started:
+                    started = True
+                elif opcode != 0 or not started:
+                    raise ValueError("unexpected WebSocket opcode")
+                self._discard(length)
+                if final:
+                    self.skipped += 1
+                    started, thrown = False, 0
+                continue
             payload = self._take(length)
             if opcode == 8:
                 raise EOFError("Codex closed WebSocket")
@@ -218,7 +249,7 @@ def file_hook_input(params, event):
             call = row.get("payload") or {}
             if (row.get("type") != shape("record.item") or call.get("name") != "apply_patch"
                     or call.get("call_id") != params["itemId"]
-                    or (call.get("internal_chat_message_metadata_passthrough") or {}).get(
+                    or (call.get(shape("call.metadata")) or {}).get(
                         "turn_id") != params["turnId"]):
                 continue
             patch = call.get("input") if call.get("type") == shape("item.custom_call") else None
@@ -567,7 +598,7 @@ class ApprovalSync:
             from codex_sessions import control_socket
             socket_path = control_socket()
         self.socket_path = socket_path
-        self.connect = connect or (lambda: LocalWebSocket(self.socket_path))
+        self.connect = connect or (lambda: LocalWebSocket(self.socket_path, skip_oversized=True))
         self._custom_connect = connect is not None
         self.card_title = card_title or (lambda card: card)
         self.status = status or (lambda error: None)

@@ -155,3 +155,30 @@ class CodexPastedPicturesTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CodexThreadBadLineTests(unittest.TestCase):
+    def test_one_bad_reply_does_not_stop_the_chat_from_loading(self):
+        """Whole-repo review, 2026-12-02 (D3): a NUL in a picture's path made
+        `realpath` raise outside the `try` (Python 3.10+). `thread_info`
+        raised on every poll, never moved past that line, and the chat's
+        thread never loaded on the wrist."""
+        with tempfile.TemporaryDirectory() as directory:
+            rollout = Path(directory) / 'rollout-bad.jsonl'
+            rows = [
+                {'type': 'session_meta', 'payload': {'id': 'bad-line', 'cwd': directory}},
+                {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant',
+                 'content': [{'type': 'output_text', 'text': 'Look ![x](a\u0000.png)'}]}},
+                {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant',
+                 'content': [{'type': 'output_text', 'text': 'The second reply'}]}},
+            ]
+            rollout.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            first = codex_sessions.thread_info(str(rollout))
+            texts = [t.get('text', '') for t in first['turns']]
+            self.assertTrue(any('The second reply' in t for t in texts), texts)
+            again = codex_sessions.thread_info(str(rollout))
+            self.assertEqual(len(again['turns']), len(first['turns']), 'read once, not again')
+
+    def test_a_picture_path_with_a_nul_is_simply_not_attached(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(codex_sessions._reply_images('![x](a\u0000.png)', directory), [])

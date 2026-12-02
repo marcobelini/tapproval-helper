@@ -1808,3 +1808,59 @@ def test_a_reply_cut_short_leaves_the_question_with_codex(monkeypatch):
     assert classifier.prepare_codex_sync(
         {"session_id": "s1", "tool_name": "shell"},
         {"relay": "http://127.0.0.1:9"}) is False
+
+
+import struct  # noqa: E402
+
+
+def _frame(payload, opcode=1, final=True):
+    head = bytes([(128 if final else 0) | opcode])
+    length = len(payload)
+    if length < 126:
+        head += bytes([length])
+    elif length <= 65535:
+        head += bytes([126]) + struct.pack("!H", length)
+    else:
+        head += bytes([127]) + struct.pack("!Q", length)
+    return head + payload
+
+
+def test_one_oversized_message_is_skipped_and_the_link_stays(monkeypatch):
+    """Whole-repo review, 2026-12-02: a message over the limit (a long
+    command's output, a page of a long turn) was a broken connection, and
+    closing it withdrew every Codex card waiting on that computer. The
+    approval watcher now throws that one message away and reads on."""
+    big = json.dumps({"method": "item/completed", "params": {"pad": "x" * 64}}).encode()
+    frames = (_frame(big[:20], final=False) + _frame(b"", opcode=9)
+              + _frame(big[20:], opcode=0) + _frame(b'{"id":1,"result":{}}'))
+    fake = HandshakeSocket(frames, False)
+    monkeypatch.setattr("codex_approvals.socket.socket", lambda *a: fake)
+    monkeypatch.setattr("codex_approvals.socket.AF_UNIX", 1, raising=False)
+    conn = LocalWebSocket("/test/socket", max_message=40, skip_oversized=True)
+    assert conn.receive() == {"id": 1, "result": {}}
+    assert conn.skipped == 1
+    assert fake.writes[-1][0] == 138, "a ping inside the skipped message is still answered"
+    conn.close()
+
+
+def test_a_message_past_any_sense_still_closes_the_link(monkeypatch):
+    # Skipping is for a large message, not an endless one.
+    conn, _fake = websocket(monkeypatch, b"\x81\x7f" + struct.pack("!Q", 1 << 40))
+    conn.skip_oversized = True
+    with pytest.raises(ValueError, match="oversized"):
+        conn.receive()
+    conn.close()
+
+
+def test_the_approval_watcher_opens_its_link_skipping_oversized_messages(monkeypatch):
+    opened = []
+
+    class Recorder:
+        def __init__(self, path, **options):
+            opened.append((path, options))
+
+    monkeypatch.setattr("codex_approvals.LocalWebSocket", Recorder)
+    adapter = ApprovalSync(CardQueue(), socket_path="/test/codex.sock")
+    adapter.connect()
+    assert opened == [("/test/codex.sock", {"skip_oversized": True})]
+
