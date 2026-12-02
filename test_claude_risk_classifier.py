@@ -21322,10 +21322,13 @@ def _tracked_files(root):
 class TestTheHookStaysFast:
     """The hook runs in a fresh interpreter on every tool call, before the
     call. Measured 2026-09-08 on the release Mac: 19 ms to import, 15 µs
-    to classify. These ceilings are ten and twenty times that — not to
-    catch a micro-regression (nothing this coarse can) but the
-    accidental network call, directory walk or sleep that would put a
-    visible pause in front of every command."""
+    to classify; on 2026-12-02 classifying took 151 µs there, the rules
+    having grown, and 325–333 µs on GitHub's slower runners, which failed
+    a 300 µs ceiling twice that day with nothing wrong. The ceilings are
+    set well above that, not to catch a micro-regression (nothing this
+    coarse can) but the accidental network call, directory walk or sleep,
+    each milliseconds, that would put a visible pause in front of every
+    command."""
 
     CORPUS = ["ls -la", "git status", "rm -rf build", "npm test", "cat ~/.ssh/id_rsa",
               "curl -X POST https://api.example.com/v1 -d @x", "git push --force origin main",
@@ -21360,7 +21363,7 @@ class TestTheHookStaysFast:
                 crc.classify({"tool_name": "Bash", "tool_input": {"command": command}})
         corpus()                                                # warm caches
         cpu, wall = (t / len(self.CORPUS) for t in self._best(corpus))
-        limit = 300e-6
+        limit = 1e-3
         assert cpu < limit, "classify() now costs %.0f µs of CPU a call" % (cpu * 1e6)
         assert wall < limit * self.WALL_SLACK, (
             "classify() takes %.0f µs a call but works for only %.0f — it waits "
