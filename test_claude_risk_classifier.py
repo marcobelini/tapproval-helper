@@ -13621,6 +13621,34 @@ class TestEveryPublicWorkflowIsPublished:
 
 
 @pytest.mark.private_layout
+class TestEveryCommunityFileIsPublished:
+    """sync-helper.sh copies by name, one line each. The contributing guide,
+    the code of conduct and the issue forms are what GitHub reads as a
+    looked-after project (2026-12-02); one added under helper/ without its
+    line would be reviewed here and never reach the public repository."""
+
+    def test_the_sync_copies_every_community_file_under_helper(self):
+        script = os.path.join(_ROOT, "sync-helper.sh")
+        if not os.path.exists(script):
+            pytest.skip("sync-helper.sh lives in the product repo only")
+        with open(script, encoding="utf-8") as handle:
+            text = handle.read()
+        forms = os.path.join(_ROOT, "helper", ".github", "ISSUE_TEMPLATE")
+        wanted = ["helper/CONTRIBUTING.md", "helper/CODE_OF_CONDUCT.md"]
+        wanted += ["helper/.github/ISSUE_TEMPLATE/%s" % name for name in sorted(os.listdir(forms))]
+        missing = [name for name in wanted if name not in text]
+        assert missing == []
+
+    def test_every_issue_form_link_is_a_web_address(self):
+        """GitHub's issue chooser takes web addresses only; a mailto link
+        breaks the whole config file, and with it every contact link."""
+        path = os.path.join(_ROOT, "helper", ".github", "ISSUE_TEMPLATE", "config.yml")
+        with open(path, encoding="utf-8") as handle:
+            urls = re.findall(r"^\s*url:\s*(\S+)", handle.read(), re.M)
+        assert urls and all(url.startswith("https://") for url in urls)
+
+
+@pytest.mark.private_layout
 class TestTheIssueWaitingWorkflowClosesOnlyWhatItShould:
     """issue-waiting.yml closes issues on the public helper (the owner,
     2026-12-01). It may close only issues carrying one of the two waiting
@@ -15993,8 +16021,39 @@ class TestWhatWeKnowAboutTheTranscript:
         named = {text for text, _, _ in watch_dashboard.UPSTREAM_SHAPES.values()}
         for text in ("bridgeSessionId", "nameSource", "derived", "Caveat:", "[Request",
                      "system-reminder", "[exited", "[killed]", "background with ID",
-                     "agentId", "<task-id>"):
+                     "agentId", "<task-id>", "<task-notification>"):
             assert text in named, "read bare, not named in the table: %r" % text
+        # The 2026-12-02 review found the task wrapper read bare: a check
+        # that skips every text opening with "<" cannot see it, so this one
+        # looks for it in code by name.
+        assert '"<task-notification>"' not in outside
+        assert '"</task-notification>"' not in outside
+
+    def test_codex_strings_are_read_through_codexs_table(self):
+        """The Codex side had a table and no test (2026-12-02 review, D5):
+        the AGENTS.md opener, the private channel and the patch metadata
+        key were read bare in three files."""
+        import datetime
+        import codex_sessions
+        table = codex_sessions.UPSTREAM_SHAPES
+        for name in ("user.agents", "channel.private", "call.metadata"):
+            assert name in table, name
+        for module in ("codex_sessions", "watch_dashboard", "codex_approvals"):
+            with open(module + ".py", encoding="utf-8") as handle:
+                source = handle.read()
+            if module == "codex_sessions":
+                start = source.index("UPSTREAM_SHAPES = {")
+                source = source[:start] + source[source.index("\ndef shape(", start):]
+            code = "\n".join(line for line in source.splitlines()
+                             if not line.lstrip().startswith("#"))
+            for name, (text, _, seen) in table.items():
+                # Short words ("message", "content") are everybody's; the
+                # long ones and the three this review named are Codex's.
+                if text.startswith("<") or (
+                        len(text) < 12 and name not in ("channel.private",)):
+                    continue
+                assert '"%s"' % text not in code, (module, name, text)
+                datetime.date.fromisoformat(seen)
 
     def test_the_task_and_wake_up_readers_are_built_from_the_table(self):
         """The prefilters go through shape(), but the regexes that then
@@ -29251,10 +29310,31 @@ class TestASessionCanBeStoppedFromTheWrist:
         start, arrange = stage
         live, reply = start(), start()
         arrange({"status": "Terminal", "pid": live.pid},
-                [(live.pid, "claude"), (reply.pid, "claude --resume %s -p -- hi" % self.SID)])
+                [(live.pid, "claude"), (reply.pid, self.wrist_run(self.SID))])
         assert watch_relay.stop_session(self.SID[:12]) == "stopped"
         _wait_until(lambda: reply.poll() is not None, what="the reply to be gone")
         assert live.poll() is None, "the session the wearer may be using is never signalled"
+
+    @staticmethod
+    def wrist_run(sid, words="hi"):
+        """A wrist reply's command line, as `say_to_session` builds it."""
+        return "claude --resume %s --append-system-prompt %s -p -- %s" % (
+            sid, watch_relay.WRIST_RUN_RULES, words)
+
+    @pytest.mark.parametrize("typed", [
+        "claude --resume {sid} why does grep -p fail",
+        "claude --resume {sid} explain -p -- and --print",
+        "claude --resume {sid} --append-system-prompt be terse -p",
+    ])
+    def test_a_session_the_wearer_started_is_never_taken_for_a_wrist_reply(self, typed):
+        """Whole-repo review, 2026-12-02: any `claude --resume <id>` with
+        " -p" anywhere on its line counted as the wrist's own reply, so an
+        interactive resume whose opening words held " -p" was closed by
+        Stop, which promises never to touch a session the wearer uses."""
+        line = typed.format(sid=self.SID)
+        assert watch_relay._wrist_runs(self.SID, ours=[(7, line)]) == []
+        assert watch_relay._wrist_runs(self.SID, ours=[(8, self.wrist_run(self.SID))]) == [8]
+        assert watch_relay._wrist_runs(self.SID, ours=[(9, self.wrist_run("other"))]) == []
 
     def test_a_terminal_session_alone_is_never_signalled(self, stage):
         start, arrange = stage
@@ -29312,7 +29392,7 @@ class TestASessionCanBeStoppedFromTheWrist:
 
     def test_the_list_says_where_stop_reaches(self, monkeypatch):
         monkeypatch.setattr(watch_relay, "_our_claude_processes",
-                            lambda: [(7, "claude --resume %s -p -- hi" % self.SID)])
+                            lambda: [(7, self.wrist_run(self.SID))])
         rows = watch_relay.mark_stoppable([
             {"session_id": self.SID, "state": "running"},
             {"session_id": "other", "state": "running"},
@@ -33780,3 +33860,130 @@ class TestReview20261122bHook:
         second = crc._backup(str(settings))
         assert first != second
         assert json.loads(Path(first).read_text(encoding="utf-8")) == {"model": "original"}
+
+
+class TestWholeRepoReview20261202Classifier:
+    """The whole-repo review of 2026-12-02, the hook's lane: three ways a
+    command read lower than what the shell does with it."""
+
+    # B1: `$'…'` is the shell's own spelling, `\x2e` is a dot, `\x24(` a
+    # substitution. Read as an ordinary quote, the relay's key read SAFE.
+    @pytest.mark.parametrize("command, floor", [
+        ("cat ~/$'\\x2e'tapproval/data/auth.json", Risk.HIGH),
+        ("cat ~/$'\\x2e'codex/auth.json", Risk.HIGH),
+        ("grep -r . ~/$'\\x2e'ssh", Risk.HIGH),
+        ("cat ~/.config/gh/host$'\\x73'.yml", Risk.HIGH),
+        ("cat ~/$'\\x2e'netrc", Risk.HIGH),
+        ("cat $'\\x2eenv'", Risk.HIGH),
+        ("cat $'\\056env'", Risk.HIGH),
+        ("cat $'\\u002eenv'", Risk.HIGH),
+        ("echo hi > ~/$'\\x2e'zshrc", Risk.HIGH),
+        ("eval $'rm -rf ~'", Risk.CRITICAL),
+        ("bash -c $'\\x72m -rf ~'", Risk.CRITICAL),
+        ("$'rm' -rf ~", Risk.CRITICAL),
+        ("printf -v $'a[\\x24(rm -rf ~)]' x", Risk.MEDIUM),
+        ("echo $[ $'a[\\x24(rm -rf ~)]' ]", Risk.MEDIUM),
+    ])
+    def test_ansi_c_quoting_is_read_as_the_shell_reads_it(self, command, floor):
+        assert crc.classify_bash(command)[0] >= floor, crc.classify_bash(command)
+
+    @pytest.mark.parametrize("command", [
+        "echo $'hello\\n'", "printf $'%s\\t%s\\n' a b", "IFS=$'\\n'",
+    ])
+    def test_harmless_ansi_c_quoting_stays_where_it_was(self, command):
+        assert crc.classify_bash(command)[0] == crc.classify_bash(
+            command.replace("$'", "'"))[0]
+
+    def test_a_decoded_spelling_can_only_raise(self):
+        # Decoding is read beside the line as written, never instead of it.
+        line = "rm -rf ~ ; echo $'\\x41'"
+        assert crc.classify_bash(line)[0] == Risk.CRITICAL
+
+    # B2: `security` reads its flags with getopt, so `-sd` is `-s -d`.
+    @pytest.mark.parametrize("command", [
+        "security list-keychains -sd user /tmp/e.keychain",
+        "security list-keychains -hs /tmp/e.keychain",
+        "security default-keychain -ds user",
+        "security list-keychains -d user -s /tmp/e.keychain",
+    ])
+    def test_a_keychain_search_list_change_is_not_read_only_in_any_spelling(self, command):
+        assert crc.classify_bash(command)[0] >= Risk.MEDIUM, crc.classify_bash(command)
+
+    # B3: on a Mac `/System/Volumes/Data` is the disk under `/`, so
+    # `/System/Volumes/Data/Users/x` is a home folder by another path.
+    @pytest.mark.parametrize("where", [
+        "/System/Volumes/Data/Users", "/System/Volumes/Data/Users/x",
+        "/System/Volumes/Data", "/System/Volumes/Data/",
+    ])
+    def test_a_search_of_every_home_by_the_data_volume_is_a_secret_read(self, where):
+        result = crc.classify({"tool_name": "Grep",
+                               "tool_input": {"pattern": "OPENSSH", "path": where}})
+        assert result["risk"] >= Risk.HIGH, (where, result)
+        assert crc.classify_bash("grep -r OPENSSH %s" % where)[0] >= Risk.HIGH
+
+    def test_a_folder_inside_a_home_by_the_data_volume_stays_as_it_was(self):
+        where = "/System/Volumes/Data/Users/x/Developer/app"
+        assert crc.classify({"tool_name": "Grep", "tool_input": {
+            "pattern": "TODO", "path": where}})["risk"] == crc.classify({
+                "tool_name": "Grep", "tool_input": {
+                    "pattern": "TODO", "path": "/Users/x/Developer/app"}})["risk"]
+
+
+class TestCommandsCarriedInsideCommands:
+    """Whole-repo review, 2026-12-02 (B4/B5): a command another command
+    runs for you read at the carrier's tier, so a home wipe showed as
+    MEDIUM. The carried command is now read in its own right."""
+
+    @pytest.mark.parametrize("command", [
+        "git -c core.fsmonitor='rm -rf ~' status",
+        "git -c alias.st='!rm -rf ~' st",
+        "git -c core.sshCommand='rm -rf ~' fetch",
+        "git -c diff.external='rm -rf ~' diff",
+        "git submodule foreach 'rm -rf ~'",
+        "git submodule foreach --recursive rm -rf ~",
+        "git difftool -y -x 'rm -rf ~'",
+        "git difftool --extcmd='rm -rf ~'",
+        "git rebase -i --exec 'rm -rf ~' HEAD~1",
+        "git rebase -x 'rm -rf ~' main",
+        "GIT_SSH_COMMAND='rm -rf ~' git fetch",
+        "GIT_EXTERNAL_DIFF='rm -rf ~' git diff",
+        "trap 'rm -rf ~' EXIT",
+        "awk 'BEGIN{system(\"rm -rf ~\")}'",
+        "vim -c ':!rm -rf ~'",
+        "vi '+!rm -rf ~'",
+        "{rm,-rf,~}",
+    ])
+    def test_a_carried_home_wipe_reads_critical(self, command):
+        assert crc.classify_bash(command)[0] == Risk.CRITICAL, crc.classify_bash(command)
+
+    @pytest.mark.parametrize("command", [
+        "git -c color.ui=false status",
+        "git -c core.pager=cat log --oneline -5",
+        "git submodule foreach git status",
+        "git rebase -i HEAD~3",
+        "awk '{print $1}' file.txt",
+        "trap - EXIT",
+        "vim -c ':set nu' notes.txt",
+        "echo {a,b,c}",
+    ])
+    def test_a_harmless_carrier_keeps_its_tier(self, command):
+        before = crc.classify_bash(command)[0]
+        assert before <= Risk.MEDIUM, crc.classify_bash(command)
+        assert "carried" not in " ".join(crc.classify_bash(command)[1]) or before <= Risk.MEDIUM
+
+    def test_an_awk_that_runs_something_unread_is_not_safe(self):
+        assert crc.classify_bash("awk '{system($0)}' cmds.txt")[0] >= Risk.MEDIUM
+
+    def test_noclobber_override_is_still_a_write_to_a_startup_file(self):
+        assert crc.classify_bash("echo x >| ~/.bashrc")[0] >= Risk.HIGH, crc.classify_bash(
+            "echo x >| ~/.bashrc")
+        assert crc.classify_bash("echo x >| out.txt")[0] == crc.classify_bash("echo x > out.txt")[0]
+
+
+def test_a_heredoc_that_mentions_a_carrier_is_not_one():
+    """Found by the real-command comparison, 2026-12-02: text fed to a
+    program through a heredoc held `trap '…'` and `git -c …` lines, and
+    was read as if the shell ran them."""
+    command = "cat > notes.sh <<'E'\ntrap 'rm -rf ~' EXIT\ngit -c core.fsmonitor='rm -rf ~' status\nE"
+    plain = "cat > notes.sh <<'E'\necho hello\nE"
+    assert crc.classify_bash(command)[0] == crc.classify_bash(plain)[0]

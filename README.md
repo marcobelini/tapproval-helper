@@ -37,7 +37,9 @@ or Windows computer running Claude Code or Codex.
 On the App Store: free for 2 weeks or 100 answers, whichever lasts longer, then one purchase per agent (Claude Code, Codex). No subscription.
 In the TestFlight beta the unlock is free.
 
-Privacy policy: https://tapproval.thoughtfulsteward.org/privacy.html · Support: tapproval@thoughtfulsteward.org
+Privacy policy: https://tapproval.thoughtfulsteward.org/privacy.html · Support: tapproval@thoughtfulsteward.org,
+or [open an issue](https://github.com/marcobelini/tapproval-helper/issues/new/choose).
+If Tapproval helps you, a ⭐ on this repository helps others find it.
 
 When Claude Code or Codex works on your computer, it stops and asks before
 doing anything that needs permission. The Tapproval watch app puts those
@@ -609,3 +611,6 @@ half is in this repository.
 If it earns its place in your setup, the useful thing is to tell one
 other person who leaves Claude Code or Codex running unattended:
 https://tapproval.thoughtfulsteward.org
+
+A star on this repository helps too: GitHub shows starred tools to
+more of the people searching for one.

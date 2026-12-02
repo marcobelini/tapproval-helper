@@ -2825,8 +2825,18 @@ def _wrist_runs(session_id, ours=None):
     (`claude --resume <id> -p`): never the session's own interactive
     process, which the registry names and the wearer may be using."""
     ours = _our_claude_processes() if ours is None else ours
-    return [pid for pid, command in ours
-            if "--resume " + session_id in command and " -p" in " " + command]
+    return [pid for pid, command in ours if _is_wrist_run(session_id, command)]
+
+
+def _is_wrist_run(session_id, command):
+    """Whether a command line is a reply `say_to_session` started: the
+    session, the wrist's own rules and its `-p --`, in that order. " -p"
+    anywhere on the line was enough before, and an interactive resume whose
+    opening words held " -p" was taken for one (2026-12-02 review)."""
+    resume = command.find("--resume " + session_id)
+    rules = command.find("--append-system-prompt " + WRIST_RUN_RULES[:60])
+    ask = command.find(" -p -- ", max(rules, 0))
+    return 0 <= resume < rules < ask
 
 
 def stop_session(prefix, agent=None):

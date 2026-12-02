@@ -397,13 +397,13 @@ def _conversation_file(path, agent, fallback_id, now):
             is_message = (row.get("type") == codex.shape("record.item")
                           and payload.get("type") == codex.shape("item.message")
                           and payload.get("role") in ("user", "assistant")
-                          and payload.get("channel") != "analysis")
+                          and payload.get("channel") != codex.shape("channel.private"))
             content = payload.get("content")
             text = "\n".join(part.get("text", "") for part in content
                              if isinstance(part, dict) and isinstance(part.get("text"), str)
                              ) if isinstance(content, list) else ""
             if payload.get("role") == "user" and text.startswith((
-                    codex.shape("user.environment"), "# AGENTS.md instructions for ")):
+                    codex.shape("user.environment"), codex.shape("user.agents"))):
                 is_message = False
             is_message = is_message and bool(text.strip())
             if (row.get("type") == codex.shape("record.event")
@@ -1044,6 +1044,9 @@ def transcripts_newest_first(projects_dir=None, only=None):
 # Seen means seen: each date is a transcript on this machine that contained
 # it, not a date from documentation.
 UPSTREAM_SHAPES = {
+    "tag.task_notification":
+        ("<task-notification>", "The wrapper around a background task's news "
+         "in the transcript; its </…> closes it.", "2026-12-02"),
     "record.request_copy":
         ("api-request-blob", "A copy of what was sent to the model, from "
          "Claude Code 2.1.301: its message repeats a turn already in the "
@@ -2450,8 +2453,9 @@ def _tasks_ended(line):
     <task-id> and no status, and reading every <task-id> as an ending
     retired a live monitor at its first event (2026-10-01)."""
     ended = set()
-    for block in line.split("<task-notification>")[1:]:
-        block = block.split("</task-notification>")[0]
+    opening = shape("tag.task_notification")
+    for block in line.split(opening)[1:]:
+        block = block.split("</" + opening[1:])[0]
         if shape("tag.task_status") in block:
             ended.update(_TASK_DONE.findall(block))
     return ended

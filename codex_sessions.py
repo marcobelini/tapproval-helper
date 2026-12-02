@@ -52,6 +52,13 @@ UPSTREAM_SHAPES = {
     "origin.cli": ("codex-tui", "Terminal session", "2026-10-14"),
     "origin.desktop": ("Codex Desktop", "ChatGPT desktop session", "2026-10-14"),
     "user.environment": ("<environment_context>", "Harness context, not a user message", "2026-10-14"),
+    "user.agents": ("# AGENTS.md instructions for ", "The project's AGENTS.md, sent as a "
+                    "user message: harness context, not the person", "2026-11-29"),
+    "channel.private": ("analysis", "A message's private channel: the model's own notes, "
+                        "never shown; read since M3, not seen in a rollout here since",
+                        "2026-10-27"),
+    "call.metadata": ("internal_chat_message_metadata_passthrough", "Where an apply_patch "
+                      "call keeps its turn_id", "2026-11-29"),
 }
 
 
@@ -832,8 +839,11 @@ def _reply_images(markdown, cwd):
         if (re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*:', target)
                 and not os.path.splitdrive(target)[0]):
             continue
-        path = os.path.realpath(os.path.join(root, target))
         try:
+            # Inside the `try`: a NUL in the path makes realpath raise on
+            # Python 3.10+, and outside it that stopped the whole thread
+            # from loading, every poll (2026-12-02 review).
+            path = os.path.realpath(os.path.join(root, target))
             if os.path.commonpath([root, path]) != root:
                 continue
             # Nonblocking open also refuses a FIFO/device without hanging.
@@ -952,7 +962,7 @@ def _fold(state, row, number):
     if kind != shape("item.message"):
         return                         # includes private reasoning records
     role = payload.get("role")
-    if role not in ("user", "assistant") or payload.get("channel") == "analysis":
+    if role not in ("user", "assistant") or payload.get("channel") == shape("channel.private"):
         return
     content = payload.get("content")
     if not isinstance(content, list):
@@ -961,8 +971,7 @@ def _fold(state, row, number):
              and part.get("type") in (shape("part.input"), shape("part.output"))
              and isinstance(part.get("text"), str)]
     raw = "\n".join(parts).strip()
-    if role == "user" and raw.startswith((shape("user.environment"),
-                                           "# AGENTS.md instructions for ")):
+    if role == "user" and raw.startswith((shape("user.environment"), shape("user.agents"))):
         return
     if role == "user":
         decoder = getattr(wire, "codex_wrist_words", None)
@@ -1045,7 +1054,13 @@ def thread_info(path, mark=None, limit=14, card_waiting=False, caller="", use_ca
         for index, line in enumerate(lines):
             row = _json_object(line)
             if row:
-                _fold(state, row, starts[index])
+                try:
+                    _fold(state, row, starts[index])
+                except (ValueError, TypeError, KeyError, AttributeError, OSError):
+                    # One line Codex wrote in a shape this cannot read is
+                    # skipped, not read again on every poll while the rest
+                    # of the chat never loads (2026-12-02 review).
+                    continue
             if len(state["turns"]) > THREAD_TURNS_HELD:
                 state["turns"] = state["turns"][-THREAD_TURNS_KEPT:]
                 state["floor"] = state["turns"][0]["n"]
