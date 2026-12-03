@@ -15316,6 +15316,45 @@ class TestReview20261122bRelay:
         assert receipts.read("k") is None, "a row from before the column is old"
 
 
+def _wcag_ratio(a, b):
+    """WCAG 2 contrast between two sRGB colours (0–1), as Apple's label measures it."""
+    def lum(rgb):
+        lin = [v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+    la, lb = lum(a), lum(b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
+class TestTheAnswerButtonsWordsRead:
+    """Apple's Sufficient Contrast label asks 4.5:1 for text (2026-12-02):
+    white Deny on the kit's #ff453a was 3.4:1, so Deny went a shade deeper.
+    Reads the colours where they live, in Theme.swift."""
+
+    @staticmethod
+    def _colour(name):
+        path = os.path.join(_ROOT, "WatchApp", "Tapproval", "Theme.swift")
+        if not os.path.isfile(path):
+            pytest.skip("the watch app's source lives in the product repo")
+        with open(path, encoding="utf-8") as handle:
+            source = handle.read()
+        found = re.search(r"static let %s = Color\(red: ([\d.]+), green: ([\d.]+), blue: ([\d.]+)\)"
+                          % re.escape(name), source)
+        assert found, "%s is not a plain colour in Theme.swift" % name
+        return tuple(float(v) for v in found.groups())
+
+    def test_the_measure_is_apples(self):
+        assert round(_wcag_ratio((1, 1, 1), (0, 0, 0)), 1) == 21.0
+        assert round(_wcag_ratio((1, 1, 1), (1.0, 0.271, 0.227)), 1) == 3.4, "the old Deny"
+
+    @pytest.mark.private_layout
+    @pytest.mark.parametrize("fill, ink", [("wtDeny", None), ("wtAllow", "wtAllowInk")])
+    def test_every_answer_buttons_word_reads(self, fill, ink):
+        words = (1.0, 1.0, 1.0) if ink is None else self._colour(ink)
+        got = _wcag_ratio(self._colour(fill), words)
+        assert got >= 4.5, "%s's word reads at %.1f:1, under Apple's 4.5:1" % (fill, got)
+
+
+
 class TestPicturesReachTheWrist:
     """A screenshot pasted into Claude Code is an image part, and every
     screen here used to drop it: a turn that was only a picture arrived
@@ -17946,8 +17985,10 @@ class TestNewSessionFromTheWatch:
         calls, lines = [], {}
         def fake_run(cmd, **kw):
             calls.append(cmd[0])
+            if cmd[0] in ("open", "osascript"):
+                lines.setdefault("env", {})[cmd[0]] = kw.get("env")
             if cmd[0] == "open":
-                command_file = cmd[1]
+                command_file = cmd[-1]
                 assert command_file.endswith(".command")
                 lines["mode"] = oct(os.stat(command_file).st_mode & 0o777)
                 with open(command_file) as handle:
@@ -17975,8 +18016,8 @@ class TestNewSessionFromTheWatch:
 
     def _expected_line(self, tmp_path, text="Fix CI; it's red"):
         import shlex
-        return "unset %s; cd %s && claude --settings %s -- %s" % (
-            " ".join(watch_relay.HOST_SESSION_MARKERS),
+        return "%s; cd %s && claude --settings %s -- %s" % (
+            watch_relay.host_session_scrub(),
             shlex.quote(str(tmp_path / "acme")),
             shlex.quote(watch_relay.BRIEF_REPLY_SETTINGS), shlex.quote(text))
 
@@ -18070,19 +18111,63 @@ class TestNewSessionFromTheWatch:
         inherited = dict(os.environ, PATH="%s:/usr/bin:/bin" % fake_bin,
                          CLAUDE_CODE_CHILD_SESSION="1", CLAUDECODE="1",
                          CLAUDE_CODE_SESSION_ID="parent",
+                         CLAUDE_CODE_HARBOR_KITE="0",
+                         CLAUDE_CODE_HOST_SHORT_TEMP_DIRS="1",
+                         CLAUDE_CODE_ACCOUNT_UUID="00000000-0000-0000-0000-000000000000",
                          CLAUDE_RISK_RELAY="http://127.0.0.1:8977",
                          CLAUDE_CODE_USE_BEDROCK="1")
         def child_env(line):
             out = real_run(["/bin/sh", "-c", line], env=inherited,
                          capture_output=True, text=True, check=True).stdout
             return dict(row.split("=", 1) for row in out.splitlines() if "=" in row)
-        before = child_env(shell_line.split("; ", 1)[1])
+        before = child_env(shell_line[shell_line.index("cd "):])
         assert before.get("CLAUDE_CODE_CHILD_SESSION") == "1", "the harness must reproduce the fault"
+        assert before.get("CLAUDE_CODE_HARBOR_KITE") == "0", "the harness must reproduce #1672"
         after = child_env(shell_line)
-        for marker in ("CLAUDE_CODE_CHILD_SESSION", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID"):
+        # #1672: CLAUDE_CODE_HARBOR_KITE=0 is the Claude app's switch that
+        # turns cross-session messaging off. Kept, a session started from the
+        # wrist had no inbox and the watch said "Ask beside".
+        for marker in ("CLAUDE_CODE_CHILD_SESSION", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID",
+                       "CLAUDE_CODE_HARBOR_KITE", "CLAUDE_CODE_HOST_SHORT_TEMP_DIRS",
+                       "CLAUDE_CODE_ACCOUNT_UUID"):
             assert marker not in after, marker
         assert after.get("CLAUDE_RISK_RELAY") == "http://127.0.0.1:8977", "ours must survive"
         assert after.get("CLAUDE_CODE_USE_BEDROCK") == "1", "a user's own setting must survive"
+
+    def test_the_relay_forgets_the_claude_apps_settings_by_family(self):
+        """#1672: the Claude app sets more than the names listed, and one
+        of them, CLAUDE_CODE_HARBOR_KITE=0, turns off the inbox a wrist
+        message goes into. Whole families go, a person's own settings stay."""
+        env = {"CLAUDE_CODE_HARBOR_KITE": "0", "CLAUDE_CODE_HARBOR_KITE_V2": "0",
+               "CLAUDE_CODE_HOST_SHORT_TEMP_DIRS": "1", "CLAUDE_CODE_SIMPLE": "1",
+               "CLAUDE_CODE_USER_EMAIL": "someone@example.com",
+               "CLAUDE_RISK_MODE": "enforce", "CLAUDE_CODE_USE_BEDROCK": "1",
+               "ANTHROPIC_MODEL": "x", "HOME": "/home/someone"}
+        removed = watch_relay.forget_host_session(env)
+        assert set(removed) == {"CLAUDE_CODE_HARBOR_KITE", "CLAUDE_CODE_HARBOR_KITE_V2",
+                                "CLAUDE_CODE_HOST_SHORT_TEMP_DIRS", "CLAUDE_CODE_SIMPLE",
+                                "CLAUDE_CODE_USER_EMAIL"}
+        assert env == {"CLAUDE_RISK_MODE": "enforce", "CLAUDE_CODE_USE_BEDROCK": "1",
+                       "ANTHROPIC_MODEL": "x", "HOME": "/home/someone"}
+
+    def test_terminal_is_opened_without_the_claude_apps_settings(self, tmp_path, monkeypatch):
+        """#1672: when the relay's `open` is what starts Terminal, Terminal
+        and every window it opens after inherit the relay's environment. So
+        `open` itself is given one without a host session's settings, and
+        so is the AppleScript route."""
+        for name, value in (("CLAUDE_CODE_HARBOR_KITE", "0"), ("CLAUDECODE", "1"),
+                            ("CLAUDE_CODE_HOST_SESSION_ID", "h"),
+                            ("CLAUDE_RISK_RELAY", "http://127.0.0.1:8977")):
+            monkeypatch.setenv(name, value)
+        _, calls, _, lines = self._start(tmp_path, monkeypatch, text="go", open_ok=False)
+        assert calls == ["open", "osascript"]
+        for program in ("open", "osascript"):
+            env = lines["env"][program]
+            assert env is not None, program
+            assert not [n for n in env if n.startswith(("CLAUDE_CODE_HARBOR_KITE",
+                                                         "CLAUDE_CODE_HOST_"))], program
+            assert "CLAUDECODE" not in env, program
+            assert env.get("CLAUDE_RISK_RELAY") == "http://127.0.0.1:8977", program
 
     def test_the_relay_forgets_the_session_that_started_it(self):
         env = {"CLAUDE_CODE_CHILD_SESSION": "1", "CLAUDECODE": "1",
@@ -20453,6 +20538,48 @@ class TestTheSiteHasOnePageFrame:
 
 
 @pytest.mark.private_layout
+class TestTheThreadsHintsRead:
+    """watchOS's tertiary grey read at about 2.2:1 on a card's panel, under
+    the 4.5:1 Apple's Sufficient Contrast label asks (2026-12-02). The
+    hints wear `Color.wtHint` now, and none goes back to `.tertiary`."""
+
+    PANEL = (0.11, 0.11, 0.12)  # wtSurface, the lightest ground a hint sits on
+
+    @staticmethod
+    def _app():
+        folder = os.path.join(_ROOT, "WatchApp", "Tapproval")
+        if not os.path.isdir(folder):
+            pytest.skip("the watch app's source lives in the product repo")
+        return folder
+
+    @staticmethod
+    def _ratio(a, b):
+        def lum(rgb):
+            lin = [v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb]
+            return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+        la, lb = lum(a), lum(b)
+        return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+    @pytest.mark.private_layout
+    def test_the_hint_grey_reads_on_a_panel(self):
+        with open(os.path.join(self._app(), "Theme.swift"), encoding="utf-8") as handle:
+            found = re.search(r"static let wtHint = Color\(white: ([\d.]+)\)", handle.read())
+        assert found, "wtHint is not a plain grey in Theme.swift"
+        got = self._ratio((float(found.group(1)),) * 3, self.PANEL)
+        assert got >= 4.5, "the hint grey reads at %.1f:1, under Apple's 4.5:1" % got
+
+    @pytest.mark.private_layout
+    def test_no_hint_goes_back_to_the_tertiary_grey(self):
+        found = []
+        for path in sorted(glob.glob(os.path.join(self._app(), "*.swift"))):
+            with open(path, encoding="utf-8") as handle:
+                for number, line in enumerate(handle, 1):
+                    if ".tertiary" in line and "foregroundStyle" in line:
+                        found.append("%s:%d" % (os.path.basename(path), number))
+        assert not found, "faint grey text or icons: " + ", ".join(found)
+
+
+
 class TestTheChangelogSaysItsStandingWordsOnce:
     """Every release opens with what Tapproval on the computer is and how
     it updates. Repeated under each of 85 releases that was about 4,000 of
@@ -21324,7 +21451,8 @@ class TestTheHookStaysFast:
     call. Measured 2026-09-08 on the release Mac: 19 ms to import, 15 µs
     to classify; on 2026-12-02 classifying took 151 µs there, the rules
     having grown, and 325–333 µs on GitHub's slower runners, which failed
-    a 300 µs ceiling twice that day with nothing wrong. The ceilings are
+    a 300 µs ceiling twice that day with nothing wrong; skipping words
+    that cannot name a place took that to about 100 µs (#1676). The ceilings are
     set well above that, not to catch a micro-regression (nothing this
     coarse can) but the accidental network call, directory walk or sleep,
     each milliseconds, that would put a visible pause in front of every
@@ -21377,6 +21505,44 @@ class TestTheHookStaysFast:
         assert wall < limit * self.WALL_SLACK, (
             "importing ClaudeRiskClassifier takes %.0f ms but works for only %.0f — "
             "it waits on something" % (wall * 1e3, cpu * 1e3))
+
+    # Words a command carries, path or not. The home folder goes in as this
+    # machine writes it (`C:\Users\you` on Windows), with and without
+    # quotes, and the hook's own corpus adds every word it splits into.
+    PLACES_AND_NOT = ["-rf", "build", "5", "*", "''", '""', "status", ".", "..", "./x",
+                      "foo/..", "x/../..", "C:\\", "C:\\Windows", "\\\\server\\share",
+                      "~", "~/", "~/.", "~root", "$HOME", "${HOME}", "${HOME:?}", "$HOME/..",
+                      "/", "//", "/*", "/./", "/tmp/..", "/etc", "/usr/local", "/Users",
+                      "/home", "'/etc'", '"/"', "%USERPROFILE%", "$(pwd)"]
+
+    def _words(self):
+        import shlex
+        home = os.path.expanduser("~")
+        words = list(self.PLACES_AND_NOT) + [home, home + os.sep, "'%s'" % home]
+        for command in self.CORPUS[:15]:
+            words += shlex.split(command)
+        return words
+
+    def test_the_path_shortcut_gives_the_long_routes_answer(self):
+        """#1676: `_root_reach` and `_is_home` skip a word that cannot name
+        a place, which cut a third of the classifier's work. For every such
+        word the long route must say the same: nothing reached, not home."""
+        for word in self._words():
+            if crc._may_name_a_place(word):
+                continue
+            assert crc._root_reach_by_its_path(word) is None, word
+            assert crc._is_home_by_its_path(word) is False, word
+            assert crc._root_reach(word) is None and crc._is_home(word) is False, word
+
+    def test_the_path_shortcut_still_lets_every_place_through(self):
+        for word in self._words():
+            assert crc._root_reach(word) == crc._root_reach_by_its_path(word), word
+            assert crc._is_home(word) == crc._is_home_by_its_path(word), word
+        assert crc._root_reach("/") == crc.Reach.SYSTEM
+        assert crc._root_reach("/etc") == crc.Reach.SYSTEM
+        assert crc._root_reach("/Users") == crc.Reach.MACHINE
+        assert crc._is_home("~") and crc._is_home("$HOME")
+        assert crc._is_home(os.path.expanduser("~"))
 
     def test_importing_the_hook_opens_no_connection_and_starts_no_process(self):
         """The clock-free half of the same promise. The hook imports its
@@ -32284,6 +32450,17 @@ class TestEveryHostHasItsOwnWindows:
             "'--settings' %s '--' 'it''s a&calc $(x)'" % (
                 tapproval_host.powershell_literal(str(tmp_path / "acme")),
                 tapproval_host.powershell_literal(watch_relay.BRIEF_REPLY_SETTINGS)))
+
+    def test_windows_sheds_the_claude_apps_settings_by_family(self, tmp_path, monkeypatch):
+        """#1672 on Windows: the new window drops whole families of the
+        Claude app's settings, the messaging switch among them, as well as
+        the names listed."""
+        status, opened = self._session(tmp_path, monkeypatch, r"C:\Users\x\claude.exe")
+        assert status == "started"
+        head = opened[0].split("Set-Location", 1)[0]
+        for family in ("CLAUDE_CODE_HARBOR_KITE*", "CLAUDE_CODE_HOST_*"):
+            assert "Remove-Item -ErrorAction SilentlyContinue Env:%s;" % family in head
+        assert "Env:CLAUDECODE;" in head
 
     def test_a_powershell_literal_comes_back_as_it_went_in(self, tmp_path):
         """Run where PowerShell is (Windows; pwsh on other runners): the

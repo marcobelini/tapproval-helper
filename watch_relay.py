@@ -2520,7 +2520,27 @@ HOST_SESSION_MARKERS = (
     "CLAUDE_CODE_ENABLE_ASK_USER_QUESTION_TOOL",
     "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING",
     "CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "CLAUDE_CODE_DISABLE_CRON",
+    # Seen in the Claude app's sessions on 2026-12-02 (#1672): its own
+    # settings for the session it hosts, and who is signed in there.
+    "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_SIMPLE",
+    "CLAUDE_CODE_TERMINAL_MCP_TOOLS", "CLAUDE_CODE_STARTUP_FAILURE_RESULTS",
+    "CLAUDE_CODE_EMIT_STARTUP_TIMING", "CLAUDE_CODE_DISABLE_FILE_MENTIONS",
+    "CLAUDE_AGENT_SDK_MCP_NO_PREFIX", "CLAUDE_ENV_FILE", "CLAUDE_PROJECT_DIR",
+    "CLAUDE_CODE_ACCOUNT_UUID", "CLAUDE_CODE_ORGANIZATION_UUID",
+    "CLAUDE_CODE_USER_EMAIL",
 )
+# Whole families, by the start of the name, because the Claude app adds
+# to them without notice. CLAUDE_CODE_HARBOR_KITE=0 is its switch for
+# messages between sessions: a session started from the wrist that kept
+# it had no inbox, so the watch said "Ask beside" and a message from the
+# wrist ran beside the session instead of in it (#1672, 2026-12-02).
+HOST_SESSION_FAMILIES = ("CLAUDE_CODE_HARBOR_KITE", "CLAUDE_CODE_HOST_")
+
+
+def is_host_setting(name):
+    """Whether ``name`` belongs to the Claude Code session that hosted this
+    process, rather than to the person (CLAUDE_CODE_USE_BEDROCK) or to us."""
+    return name in HOST_SESSION_MARKERS or name.startswith(HOST_SESSION_FAMILIES)
 
 
 def forget_host_session(environ=None):
@@ -2528,8 +2548,29 @@ def forget_host_session(environ=None):
     process, so nothing the relay spawns mistakes itself for that
     session's child. Returns the names removed."""
     env = os.environ if environ is None else environ
-    return [name for name in HOST_SESSION_MARKERS
-            if env.pop(name, None) is not None]
+    removed = [name for name in list(env) if is_host_setting(name)]
+    for name in removed:
+        env.pop(name, None)
+    return removed
+
+
+def without_host_session(environ=None):
+    """A copy of the environment with no host session's settings, for a
+    program the relay starts that may outlive the call: Terminal above all,
+    which hands its environment to every window it opens after."""
+    env = dict(os.environ if environ is None else environ)
+    forget_host_session(env)
+    return env
+
+
+def host_session_scrub():
+    """The shell words that shed a host session's settings, for a Terminal
+    that already carries them: one launched before the relay was scrubbed
+    passes them to every new window. Families are found at run time, by
+    name only, in bash and zsh alike."""
+    families = "|".join(HOST_SESSION_FAMILIES)
+    return ("unset %s; for name in $(env | cut -d= -f1 | grep -E '^(%s)'); "
+            'do unset "$name"; done' % (" ".join(HOST_SESSION_MARKERS), families))
 
 
 def ensure_claude_on_path(environ=None, homes=None):
@@ -2594,8 +2635,9 @@ def too_long(text):
 def _run_osascript(script, timeout=4):
     """(ok, stdout or the reason it failed). Never raises."""
     try:
+        # Scripting Terminal may be what starts it: no host settings (#1672).
         done = subprocess.run(["osascript", "-e", script], capture_output=True,
-                              text=True, timeout=timeout)
+                              text=True, timeout=timeout, env=without_host_session())
     except (OSError, subprocess.SubprocessError) as error:
         return False, str(error)
     if done.returncode == 0:
@@ -4127,9 +4169,7 @@ def claude_session_models(binary, home=None, environ=None, exchange=None):
     starts nothing of the person's (Tapproval's own hooks included), and
     `--no-session-persistence` leaves no session behind. Auth and model
     selection work as usual, so the list is the one this account gets."""
-    env = dict(os.environ if environ is None else environ)
-    for name in HOST_SESSION_MARKERS:
-        env.pop(name, None)
+    env = without_host_session(environ)
     for name in [n for n in env if n.startswith("CLAUDE_RISK_")]:
         env.pop(name)
     home = home or os.path.expanduser("~")
@@ -4437,8 +4477,8 @@ def start_session(path, text, projects_dir=None, platform=None, agent=None,
             keep = ["-c", "model=" + json.dumps(model)] if model is not None else []
             words = ([program, "resume", "--remote", "unix://" + shared_socket()]
                      + attach_flags() + keep + [thread])
-    script = 'unset %s; cd %s && %s' % (
-        " ".join(HOST_SESSION_MARKERS), shlex.quote(path), shlex.join(words))
+    script = '%s; cd %s && %s' % (
+        host_session_scrub(), shlex.quote(path), shlex.join(words))
     if thread and not window:
         print("relay: new session: Codex started with no window, as asked",
               file=sys.stderr)
@@ -4472,7 +4512,8 @@ def _open_session_window(path, script, words, on_mac, minimized=False):
         # bash script. Every word is a literal, the binary's included.
         windows = "%s; Set-Location -LiteralPath %s -ErrorAction Stop; & %s" % (
             "; ".join("Remove-Item -ErrorAction SilentlyContinue Env:%s" % name
-                      for name in HOST_SESSION_MARKERS),
+                      for name in HOST_SESSION_MARKERS
+                      + tuple(family + "*" for family in HOST_SESSION_FAMILIES)),
             _host.powershell_literal(path),
             " ".join(_host.powershell_literal(word) for word in words))
         ok, why = _host.open_terminal(script, windows)
@@ -4503,8 +4544,11 @@ def _open_session_window(path, script, words, on_mac, minimized=False):
         with os.fdopen(handle, "w") as out:
             out.write('#!/bin/bash\nrm -f -- "$0"\n%s\n' % script)
         os.chmod(command_file, 0o700)
+        # Without the host's settings: if this `open` is what starts
+        # Terminal, every window Terminal opens after inherits them (#1672).
         opened = subprocess.run(["open"] + (["-g"] if minimized else []) + [command_file],
-                                capture_output=True, text=True, timeout=8)
+                                capture_output=True, text=True, timeout=8,
+                                env=without_host_session())
         if opened.returncode == 0:
             return None
         also = (opened.stderr or opened.stdout or "").strip().splitlines()

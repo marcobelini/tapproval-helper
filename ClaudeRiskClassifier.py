@@ -741,6 +741,18 @@ def _names_a_secret(word):
 # value: the same folder when the command runs (2026-11-14 review).
 _HOME_VARIABLE = r"\$(?:HOME|\{HOME(?::?\?[^}]*)?\})"
 _HOME_ITSELF = re.compile(r"^(~|%s)/?\*?$" % _HOME_VARIABLE)
+_HOME_AT_START = re.compile(r"^(?:~|%s)(?=/|$)" % _HOME_VARIABLE)
+_NAMED_HOME_AT_START = re.compile(r"^~([A-Za-z0-9_][\w.-]*)(?=/|$)")
+
+
+def _may_name_a_place(word):
+    """Whether a word could be the root, a system folder or a home folder:
+    only one that starts with `/`, `~`, `$` or `\\`, or a drive (`C:`, for
+    a Windows home), once its quotes are off. The rest (`status`, `-rf`,
+    `build`, `5`) reach none of them by any route below, and skipping them
+    cut a third of the classifier's work (#1676)."""
+    path = word.strip("'\"")
+    return bool(path) and (path[0] in "/~$\\" or path[1:2] == ":")
 
 
 def _reached_path(word):
@@ -752,8 +764,8 @@ def _reached_path(word):
     path = word.strip("'\"")
     home = os.path.expanduser("~")
     if len(home) > 1:
-        path = re.sub(r"^(?:~|%s)(?=/|$)" % _HOME_VARIABLE, lambda _: home, path)
-    named = re.match(r"^~([A-Za-z0-9_][\w.-]*)(?=/|$)", path)
+        path = _HOME_AT_START.sub(lambda _: home, path)
+    named = _NAMED_HOME_AT_START.match(path)
     if named:
         other = os.path.expanduser("~" + named.group(1))
         if not other.startswith("~"):
@@ -768,6 +780,10 @@ def _is_home(word):
     without a trailing `/` or `/*`. The hook runs as that user, so the path
     is known: `rm -rf /Users/<you>` read HIGH beside `rm -rf ~`'s CRITICAL
     (2026-10-25 review)."""
+    return _may_name_a_place(word) and _is_home_by_its_path(word)
+
+
+def _is_home_by_its_path(word):
     path = word.strip("'\"")
     if _HOME_ITSELF.match(path):
         return True
@@ -790,6 +806,10 @@ MACHINE_ROOTS = ("/Users", "/home")
 def _root_reach(word):
     """How far a path argument reaches: SYSTEM for the root or anything in
     a system folder, MACHINE for the folder of every home, else None."""
+    return _root_reach_by_its_path(word) if _may_name_a_place(word) else None
+
+
+def _root_reach_by_its_path(word):
     path = word.strip("'\"")
     if path in ("/", "//", "/*"):
         return Reach.SYSTEM
