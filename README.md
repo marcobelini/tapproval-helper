@@ -7,7 +7,7 @@ risk, and by default nothing is approved unless you tap. This repository
 is Tapproval's computer side: the free, open-source part that runs where
 your agent runs.
 
-[![Get it on the App Store](https://img.shields.io/badge/App%20Store-Get%20Tapproval-d97757?logo=apple&logoColor=white&style=for-the-badge)](https://apps.apple.com/app/tapproval/id6805869018?ct=github-readme)
+[![Get it on the App Store](https://img.shields.io/badge/App%20Store-Get%20Tapproval-d97757?logo=apple&logoColor=white&style=for-the-badge)](https://apps.apple.com/app/tapproval/id6805869018?pt=129269857&ct=github-readme&mt=8)
 [![Or try the beta on TestFlight](https://img.shields.io/badge/TestFlight-Beta-555555?logo=apple&logoColor=white&style=for-the-badge)](https://testflight.apple.com/join/q512M3Qp)
 [![Website](https://img.shields.io/badge/Website-tapproval.thoughtfulsteward.org-2f7f56?style=for-the-badge)](https://tapproval.thoughtfulsteward.org)
 
@@ -18,11 +18,6 @@ helps other developers find Tapproval.
 
 <img src="img/app-store-qr.svg" width="120" height="120"
      alt="QR code that opens Tapproval in the App Store on an iPhone">
-<!-- TODO(owner): add pt=<provider token> to the App Store links here and
-     in step 1, and to the QR code (helper/docs/img/app-store-qr.svg).
-     The token is in App Store Connect > Analytics > Campaigns
-     (https://appstoreconnect.apple.com/analytics). Apple counts ct= per
-     campaign only when pt= is present. -->
 
 <p align="center">
   <img src="img/tapproval-demo.gif" width="560"
@@ -50,7 +45,7 @@ until you open the app.
 ## Install, in three steps
 
 **1. On your iPhone, get the watch app** from the
-[App Store](https://apps.apple.com/app/tapproval/id6805869018?ct=github-readme). Not on
+[App Store](https://apps.apple.com/app/tapproval/id6805869018?pt=129269857&ct=github-readme&mt=8). Not on
 the watch? Open the Watch app on the iPhone and tap **Install** under
 **Available Apps**.
 
