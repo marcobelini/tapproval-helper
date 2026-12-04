@@ -314,6 +314,67 @@ def command_of(pid):
         return ""
 
 
+def split_command_line(line, windows):
+    """The words of one command line, as the program it starts reads them.
+
+    ``windows``: by the rules a Windows program's C runtime splits its own
+    command line with (CommandLineToArgvW's), which is the form Windows
+    keeps for a process: Popen joined the words with
+    `subprocess.list2cmdline`, quoting any with a space. Otherwise as a
+    POSIX shell reads a line (`shlex.split`, which raises ValueError on an
+    unclosed quote). Note that `ps` shows neither: it joins the words with
+    spaces and quotes nothing, so its lines are matched as they stand.
+    The rules are a parameter, not the host, so each is tested on every
+    host. Pure."""
+    if not windows:
+        import shlex
+        return shlex.split(line)
+    words, i, n = [], 0, len(line)
+    # The program: to the closing quote if it opens with one, else to the
+    # first space or tab; a backslash is only a backslash here.
+    if line.startswith('"'):
+        end = line.find('"', 1)
+        end = n if end < 0 else end
+        words.append(line[1:end])
+        i = end + 1
+    else:
+        while i < n and line[i] not in " \t":
+            i += 1
+        words.append(line[:i])
+    while True:
+        while i < n and line[i] in " \t":
+            i += 1
+        if i >= n:
+            return words
+        word, quoted = [], False
+        while i < n and (quoted or line[i] not in " \t"):
+            if line[i] == "\\":
+                end = i
+                while end < n and line[end] == "\\":
+                    end += 1
+                if end < n and line[end] == '"':
+                    # 2n backslashes and a quote: n of them, and the quote
+                    # opens or closes; 2n + 1: n of them and a real quote.
+                    word.append("\\" * ((end - i) // 2))
+                    if (end - i) % 2:
+                        word.append('"')
+                        end += 1
+                else:
+                    word.append(line[i:end])
+                i = end
+            elif line[i] == '"':
+                if quoted and line[i + 1:i + 2] == '"':
+                    word.append('"')                    # "" inside quotes
+                    i += 2
+                else:
+                    quoted = not quoted
+                    i += 1
+            else:
+                word.append(line[i])
+                i += 1
+        words.append("".join(word))
+
+
 def pids_running(needle):
     """Pids of this user's processes whose command line contains
     ``needle``, as ``pgrep -f`` finds them. Never raises."""
@@ -749,6 +810,46 @@ def powershell_literal(text):
     for quote in "'‘’‚‛":
         text = text.replace(quote, quote * 2)
     return "'%s'" % text
+
+
+def windows_argument(text):
+    """``text`` as one word of a Windows command line, which the program's
+    C runtime reads back whole (`split_command_line`): a word with white
+    space or a quote in it, or none at all, goes inside quotes, a quote in
+    it is written \\", and the backslashes before a quote, its closing one
+    included, are doubled. Any other word is written as it is."""
+    text = str(text)
+    if text and not any(char == '"' or char.isspace() for char in text):
+        return text
+    out, backslashes = ['"'], 0
+    for char in text:
+        if char == "\\":
+            backslashes += 1
+            continue
+        if char == '"':
+            out.append("\\" * (2 * backslashes + 1) + '"')
+        else:
+            out.append("\\" * backslashes + char)
+        backslashes = 0
+    out.append("\\" * (2 * backslashes) + '"')
+    return "".join(out)
+
+
+def powershell_call(words):
+    """PowerShell that runs the program ``words[0]`` with the rest as its
+    arguments, each reaching the program exactly as it is here.
+
+    Windows PowerShell 5.1 builds a program's command line by putting a
+    pair of quotes round a word with a space and escaping nothing inside
+    it (PowerShell issue #1995), so `{"outputStyle": "Concise"}` arrived
+    as `{outputStyle: Concise}` and every " the wearer said was lost. Each
+    word is therefore written for the program's own reading first
+    (`windows_argument`): whole in quotes, which 5.1 then passes on
+    untouched. PowerShell 7.3 and later escape by themselves unless told
+    'Legacy', so they are told, and both read the words the same way."""
+    return "$PSNativeCommandArgumentPassing = 'Legacy'; & %s" % " ".join(
+        [powershell_literal(words[0])]
+        + [powershell_literal(windows_argument(word)) for word in words[1:]])
 
 
 _TERMINALS = (                              # (program, what goes before the command)
