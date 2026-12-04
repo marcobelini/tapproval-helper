@@ -502,20 +502,36 @@ def wrist_words(content, trailer=None, code=None, sealed=None):
 # "⌚ words" should be there).
 #
 # So the proof is kept beside the message, not in it. Before the relay posts
-# a message it writes it down: WRIST_SENT_DIR/<session>/<sha256 of the exact
-# text>, holding the time. The gate (Claude Code's UserPromptSubmit hook,
-# which a message from another session runs too: seen 2026-12-02, 2.1.333)
-# finds that entry before Claude reads the message, moves it to checked/ so
-# it passes once, and stops any message marked as the wearer's that has
-# none. Other words, another session or an entry older than WRIST_SENT_LIFE
-# find nothing. Anything that could write this folder could already read the
-# relay's key, so this is no weaker than a seal in the text was.
+# a message it writes a ticket for it: WRIST_SENT_DIR/<session>/<sha256 of
+# the exact text>.<unique>, holding the time and the hash. The gate (Claude
+# Code's UserPromptSubmit hook, which a message from another session runs
+# too: seen 2026-12-02, 2.1.333) takes the oldest fresh ticket for those
+# words before Claude reads the message, moving it to checked/ so it admits
+# one message once, and stops any message marked as the wearer's that has
+# none. One ticket per post, not per text: the same words sent twice (Proceed
+# tapped again while the first still waits) are let in twice (2026-12-03
+# review). Other words, another session or a ticket older than
+# WRIST_SENT_LIFE find nothing. Anything that could write this folder could
+# already read the relay's key, so this is no weaker than a seal in the text
+# was.
+#
+# Tickets go after a day. What the wrist's thread needs is longer: which
+# words the relay ever sent this session, to show them as the wearer's
+# bubbles. That is a separate small record, known/<sha256>, kept as long as
+# the session's briefing (2026-12-03 review: the thread lost the wearer's
+# own bubbles a day after they were sent).
 #
 # In plain words: a guest list the doorman keeps out of sight, in place of
-# a password the guest says out loud.
+# a password the guest says out loud; one ticket per guest, and a separate
+# visitors' book that remembers who came.
 
-WRIST_SENT_LIFE = 600       # seconds: an entry admits its message this long
-_WRIST_SENT_KEEP = 86400    # seconds: entries, checked or not, then go
+WRIST_SENT_LIFE = 600       # seconds: a ticket admits its message this long
+_WRIST_SENT_KEEP = 86400    # seconds: tickets, checked or not, then go
+# The record of what was ever sent is kept as long as the session's briefing
+# (watch_relay.WRIST_BRIEFED_KEEP; a test holds the two equal), and at most
+# this many messages per session, the newest.
+WRIST_KNOWN_KEEP = 2592000     # seconds: 30 days
+_WRIST_KNOWN_MOST = 500
 _SESSION_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{7,63}$")
 
 # What the gate tells Claude beside a message on the list, and what it
@@ -528,7 +544,8 @@ WRIST_GATE_REFUSAL = ("Tapproval stopped this message: it is marked as coming "
 
 
 def wrist_sent_name(body):
-    """The entry's name for one message: the SHA-256 of its exact text."""
+    """The SHA-256 of one message's exact text: what its ticket and its
+    record are named by."""
     return hashlib.sha256(str(body).encode("utf-8")).hexdigest()
 
 
@@ -538,21 +555,33 @@ def _sent_folder(folder, session_id):
     return os.path.join(folder, session_id)
 
 
+def _write_new(path, text, exclusive=True):
+    """Write a small private file; never follows or reuses another file
+    when ``exclusive``. Raises OSError."""
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_EXCL if exclusive else os.O_TRUNC)
+    handle = os.open(path, flags, 0o600)
+    with os.fdopen(handle, "w", encoding="utf-8") as out:
+        out.write(text)
+
+
 def wrist_sent_note(folder, session_id, body, now=None):
-    """Write down one message the relay is about to post to a session, and
-    clear entries older than a day. True when it is written; never raises."""
+    """Write down one message the relay is about to post to a session: a
+    ticket the gate takes once, and the record the thread reads. Clears
+    tickets older than a day and records older than WRIST_KNOWN_KEEP. True
+    when both are written; never raises."""
     import time
     now = time.time() if now is None else now
     place = _sent_folder(folder, session_id)
     if place is None:
         return False
+    name = wrist_sent_name(body)
     try:
         os.makedirs(os.path.join(place, "checked"), mode=0o700, exist_ok=True)
+        os.makedirs(os.path.join(place, "known"), mode=0o700, exist_ok=True)
         os.chmod(folder, 0o700)
-        path = os.path.join(place, wrist_sent_name(body))
-        handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(handle, "w", encoding="utf-8") as out:
-            out.write("%d\n" % int(now))
+        _write_new(os.path.join(place, "known", name), "%d\n" % int(now), exclusive=False)
+        ticket = "%s.%d-%s" % (name, time.time_ns(), os.urandom(4).hex())
+        _write_new(os.path.join(place, ticket), "%d\n%s\n" % (int(now), name))
     except (OSError, ValueError):
         return False
     _forget_old_sent(folder, time.time())     # the files' own clock, not ``now``
@@ -561,78 +590,139 @@ def wrist_sent_note(folder, session_id, body, now=None):
 
 def _forget_old_sent(folder, now):
     try:
-        for session in os.listdir(folder):
-            for sub in (os.path.join(folder, session), os.path.join(folder, session, "checked")):
+        sessions = os.listdir(folder)
+    except OSError:
+        return
+    for session in sessions:
+        base = os.path.join(folder, session)
+        for sub, keep, most in ((base, _WRIST_SENT_KEEP, None),
+                                (os.path.join(base, "checked"), _WRIST_SENT_KEEP, None),
+                                (os.path.join(base, "known"), WRIST_KNOWN_KEEP,
+                                 _WRIST_KNOWN_MOST)):
+            try:
+                names = os.listdir(sub)
+            except OSError:
+                continue
+            kept = []
+            for name in names:
+                path = os.path.join(sub, name)
                 try:
-                    names = os.listdir(sub)
+                    if not os.path.isfile(path):
+                        continue
+                    written = os.path.getmtime(path)
+                    if now - written > keep:
+                        os.remove(path)
+                    else:
+                        kept.append((written, path))
                 except OSError:
-                    continue
-                for name in names:
-                    path = os.path.join(sub, name)
+                    pass
+            if most is not None and len(kept) > most:
+                kept.sort()
+                for _, path in kept[:len(kept) - most]:
                     try:
-                        if os.path.isfile(path) and now - os.path.getmtime(path) > _WRIST_SENT_KEEP:
-                            os.remove(path)
+                        os.remove(path)
                     except OSError:
                         pass
+
+
+def _tickets(place, name):
+    """This text's tickets in one session's folder, oldest first, as
+    (written, file name). A relay from before tickets named its entry by
+    the hash alone and wrote only the time; it is read the same way."""
+    found = []
+    try:
+        names = os.listdir(place)
     except OSError:
-        pass
+        return found
+    for entry in names:
+        if entry != name and not entry.startswith(name + "."):
+            continue
+        try:
+            with open(os.path.join(place, entry), encoding="utf-8") as handle:
+                lines = handle.read(128).split("\n")
+            written = int(lines[0].strip())
+            if entry != name and lines[1].strip() != name:
+                continue
+        except (OSError, ValueError, IndexError):
+            continue
+        found.append((written, entry))
+    return sorted(found)
 
 
 def wrist_sent_take(folder, session_id, body, now=None, life=WRIST_SENT_LIFE):
-    """"good" when the relay wrote this exact message down for this session
-    within ``life`` seconds (the entry then moves to checked/, so it admits
-    the message once), else "stale" or "none". Never raises."""
+    """"good" when the relay wrote down this exact message for this session
+    within ``life`` seconds and its ticket is still unused (the oldest such
+    ticket then moves to checked/, so each post admits one message), else
+    "stale" or "none". Never raises."""
     import time
     now = time.time() if now is None else now
     place = _sent_folder(folder, session_id)
     if place is None or not isinstance(body, str):
         return "none"
-    path = os.path.join(place, wrist_sent_name(body))
-    try:
-        with open(path, encoding="utf-8") as handle:
-            written = int(handle.read(32).strip())
+    found = "none"
+    for written, entry in _tickets(place, wrist_sent_name(body)):
         if not -60 <= now - written <= life:
-            return "stale"
-        os.replace(path, os.path.join(place, "checked", wrist_sent_name(body)))
-    except (OSError, ValueError):
-        return "none"   # not written, unreadable, or another check took it first
-    return "good"
+            found = "stale"
+            continue
+        try:
+            os.replace(os.path.join(place, entry), os.path.join(place, "checked", entry))
+        except OSError:
+            continue    # another check took it first
+        return "good"
+    return found
 
 
 def wrist_sent_known(folder, session_id, body):
     """Did the relay send this exact message to this session, whenever,
     checked or not? (The thread on the wrist, which shows messages long
-    after they came.) Never raises."""
+    after they came; kept WRIST_KNOWN_KEEP.) Never raises."""
     place = _sent_folder(folder, session_id)
     if place is None or not isinstance(body, str):
         return False
     name = wrist_sent_name(body)
-    return (os.path.isfile(os.path.join(place, "checked", name))
-            or os.path.isfile(os.path.join(place, name)))
+    # known/ since 2026-12-03; an older relay's entry and its checked copy
+    # were named by the hash alone.
+    return any(os.path.isfile(os.path.join(place, *parts))
+               for parts in (("known", name), ("checked", name), (name,)))
+
+
+def _wrist_piece(content):
+    """The message marked as the wearer's within ``content``, from its mark
+    on, or None: the sign or the long form's opener, after any leading
+    space, on the first line or the one after it (Claude Code may put one
+    line of its own above a message from another session). The one
+    definition the gate and the thread share (2026-12-03 review: the gate
+    looked only at the very start, the thread also after a line)."""
+    if not isinstance(content, str):
+        return None
+    text = content.lstrip()
+    pieces = [text]
+    if "\n" in text:
+        pieces.append(text[text.index("\n") + 1:].lstrip())
+    for piece in pieces:
+        if piece.startswith(WRIST_SIGN) or piece.startswith(WRIST_INBOX_OPENER):
+            return piece
+    return None
 
 
 def looks_like_wrist(content):
-    """Is this message marked as coming from the wrist, in either form?"""
-    return isinstance(content, str) and (
-        content.startswith(WRIST_SIGN) or content.startswith(WRIST_INBOX_OPENER))
+    """Is this message marked as coming from the wrist, in either form?
+    Only the relay's own message may be (the gate checks it). Tapproval's
+    sentences quoted further in are not a mark: Claude reads a message as
+    the wearer's only by how it opens, and the owner pastes those sentences
+    while working on Tapproval itself."""
+    return _wrist_piece(content) is not None
 
 
 def _delivered(content, trailer):
     """The message as it was posted, out of the transcript's copy: Claude
     Code may put one line of its own above it and its own words under it."""
-    if not isinstance(content, str):
-        return None
-    pieces = [content]
-    if "\n" in content:
-        pieces.append(content[content.index("\n") + 1:])
-    for piece in pieces:
-        if looks_like_wrist(piece):
-            if trailer:
-                end = piece.rfind("\n\n" + trailer)
-                if end >= 0:
-                    piece = piece[:end]
-            return piece
-    return None
+    piece = _wrist_piece(content)
+    if piece is not None and trailer:
+        end = piece.rfind("\n\n" + trailer)
+        if end >= 0:
+            piece = piece[:end]
+    return piece
 
 
 # The one line WRIST_INBOX_NOTE asks Claude to open with — "*⌚ What's
