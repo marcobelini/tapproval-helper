@@ -258,3 +258,104 @@ def test_one_far_future_line_does_not_freeze_the_rest(tmp_path):
             "id": "now", "role": "assistant", "content": "Done",
             "usage": {"output_tokens": 7}}}) + "\n")
     assert dashboard.conversation_activity(now=NOW)["sessions"] == 1
+
+
+def _history(tmp_path, step):
+    """Three Claude sessions and two Codex rollouts, written in two steps:
+    streaming snapshots, cumulative counters, yesterday's and the window's
+    usage, a harness line, a blank line and a half-written last line."""
+    def assistant(mid, stamp, output, sid=None):
+        row = {"type": "assistant", "timestamp": stamp,
+               "message": {"id": mid, "role": "assistant", "content": "Done",
+                           "usage": {"output_tokens": output}}}
+        if sid:
+            row["sessionId"] = sid
+        return json.dumps(row) + "\n"
+
+    def usage(stamp, output):
+        return json.dumps({"type": "event_msg", "timestamp": stamp, "payload": {
+            "type": "token_count", "info": {"total_token_usage": {"output_tokens": output}}}}) + "\n"
+
+    def said(stamp, text, role="user"):
+        return json.dumps({"type": "response_item", "timestamp": stamp, "payload": {
+            "type": "message", "role": role,
+            "content": [{"type": "input_text", "text": text}]}}) + "\n"
+    projects = tmp_path / "projects" / "-garden"
+    rollouts = tmp_path / "codex" / "sessions" / "2026" / "10" / "27"
+    projects.mkdir(parents=True, exist_ok=True)
+    rollouts.mkdir(parents=True, exist_ok=True)
+    first = {
+        projects / "a.jsonl": assistant("a1", "2026-10-27T05:00:00Z", 100, "sid-a")
+        + assistant("a1", "2026-10-27T05:00:01Z", 140) + "\n"
+        + assistant("a2", "2026-10-26T08:00:00Z", 999),
+        projects / "b.jsonl": assistant("b1", "2026-10-25T09:00:00Z", 50, "sid-b"),
+        projects / "c.jsonl": assistant("c1", "2026-10-27T11:30:00Z", 30, "sid-c")
+        + '{"type": "assistant", "timest',
+        rollouts / "rollout-x.jsonl": json.dumps({"type": "session_meta", "payload": {"id": "x"}})
+        + "\n" + said("2026-10-27T03:00:00Z", "Check garden") + usage("2026-10-27T03:00:00Z", 20)
+        + usage("2026-10-27T03:05:00Z", 20) + usage("2026-10-27T11:00:00Z", 55),
+        rollouts / "rollout-y.jsonl": json.dumps({"type": "session_meta", "payload": {"id": "y"}})
+        + "\n" + said("2026-10-26T07:00:00Z", "<environment_context>setup")
+        + said("2026-10-26T07:01:00Z", "Water roses") + usage("2026-10-26T07:02:00Z", 70),
+    }
+    second = {
+        projects / "a.jsonl": assistant("a3", "2026-10-27T11:59:00Z", 7),
+        projects / "c.jsonl": 'amp": "2026-10-27T11:40:00Z", "message": {"id": "c2", '
+        '"role": "assistant", "content": "Done", "usage": {"output_tokens": 4}}}\n',
+        rollouts / "rollout-x.jsonl": usage("2026-10-27T11:50:00Z", 80),
+        rollouts / "rollout-y.jsonl": said("2026-10-27T09:00:00Z", "And the tulips")
+        + usage("2026-10-27T09:01:00Z", 90),
+    }
+    for path, text in (first if step == 1 else second).items():
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(text)
+
+
+def test_the_totals_of_a_history_read_in_two_steps(tmp_path):
+    """The counts and usage the wrist shows, held exactly while how the
+    lines are read changes (2026-12-03 review)."""
+    _history(tmp_path, 1)
+    facts = dashboard.conversation_activity(now=NOW)
+    assert facts == {
+        "sessions": 3, "agents": [{"agent": "codex", "sessions": 1},
+                                  {"agent": "claude", "sessions": 2}],
+        "all_sessions": 5, "all_agents": [{"agent": "codex", "sessions": 2},
+                                          {"agent": "claude", "sessions": 3}],
+        "first_day": "2026-10-25",
+        "usage": [{"agent": "codex", "measured": True, "window_output": 35,
+                   "today_output": 55},
+                  {"agent": "claude", "measured": True, "window_output": 30,
+                   "today_output": 170}]}
+    _history(tmp_path, 2)
+    facts = dashboard.conversation_activity(now=NOW)
+    assert facts == {
+        "sessions": 4, "agents": [{"agent": "codex", "sessions": 2},
+                                  {"agent": "claude", "sessions": 2}],
+        "all_sessions": 5, "all_agents": [{"agent": "codex", "sessions": 2},
+                                          {"agent": "claude", "sessions": 3}],
+        "first_day": "2026-10-25",
+        "usage": [{"agent": "codex", "measured": True, "window_output": 80,
+                   "today_output": 100},
+                  {"agent": "claude", "measured": True, "window_output": 41,
+                   "today_output": 181}]}
+
+
+def test_the_history_is_read_a_line_at_a_time(tmp_path):
+    """A relay start reads every transcript from its first byte; holding
+    each one's lines in a list put the largest file in memory whole (363 MB
+    on a real Mac, 2026-12-03 review)."""
+    import tracemalloc
+    path = tmp_path / "projects" / "-garden" / "big.jsonl"
+    path.parent.mkdir(parents=True)
+    row = json.dumps({"type": "user", "timestamp": STAMP,
+                      "message": {"role": "user", "content": "x" * 2000}}) + "\n"
+    path.write_text(row * 3000)
+    tracemalloc.start()
+    try:
+        facts = dashboard.conversation_activity(now=NOW)
+        _now, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert facts["all_sessions"] == 1
+    assert peak < 1024 * 1024, "peak %d bytes for a %d-byte transcript" % (
+        peak, path.stat().st_size)

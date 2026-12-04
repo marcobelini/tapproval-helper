@@ -34,12 +34,20 @@ from collections import OrderedDict
 import tapproval_host as _host
 import tapproval_wire as wire
 
-def _read_appended(path, offset, limit=None, starts=None):
+def _read_appended(path, offset, limit=None, starts=None, each=None):
     """Lines appended since ``offset`` -> (lines, new_offset, shrunk).
     At most ``limit`` lines when given; the offset stops after the last.
     ``starts``, a list when given, receives each line's byte offset, in
     step with ``lines``: where a line begins is its name for as long as
     the file is only appended to.
+
+    ``each``, when given, is called as ``each(line, start)`` for every
+    line as it is read, and ``lines`` stays empty, so a whole history is
+    read in the memory of one line (the activity count read every
+    transcript whole into a list after each relay start, the largest
+    363 MB, 2026-12-03 review). It returns False to stop before that
+    line, which is then left for the next call. Lines it has been given
+    are consumed even if a later read fails.
 
     The one owner of the append-follow rules every transcript follower
     needs: only whole lines are consumed (a mid-append partial tail waits
@@ -65,13 +73,21 @@ def _read_appended(path, offset, limit=None, starts=None):
             for raw in handle:
                 if not raw.endswith(b"\n"):
                     break                      # a line still being written
+                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                if each is not None:
+                    if each(line, offset + read) is False:
+                        break
+                    read += len(raw)
+                    continue
                 if starts is not None:
                     starts.append(offset + read)
                 read += len(raw)
-                lines.append(raw.decode("utf-8", "replace").rstrip("\r\n"))
+                lines.append(line)
                 if limit is not None and len(lines) >= limit:
                     break
     except OSError:
+        if each is not None:
+            return [], offset + read, shrunk
         return [], offset, shrunk
     return lines, offset + read, shrunk
 
@@ -367,29 +383,27 @@ def _conversation_file(path, agent, fallback_id, now):
         state = {"identity": identity, "mtime": stat.st_mtime_ns, "offset": 0,
                  "id": fallback_id, "days": set(), "usage": {}, "previous": 0,
                  "measured": False}
-    starts = []
-    lines, offset, _shrunk = _read_appended(path, state["offset"], starts=starts)
-    for index, line in enumerate(lines):
-        start = starts[index]
+
+    def fold(line, start):
+        """One complete line into the state; False leaves it for later."""
         row = _json_object(line)
         if not row:
-            continue
+            return True
         stamp = _parse_stamp(row.get("timestamp"))
         if stamp is not None and stamp > now + FUTURE_WAIT_SECONDS:
             # Far ahead of this clock: a wrong stamp, not a line written a
             # moment early. Waiting for it held every later line back until
             # that day came (2026-11-21 review); it is read past, uncounted.
-            continue
+            return True
         if stamp is not None and stamp > now:
             # Leave a future/just-appended record for the next clock tick,
             # rather than consuming it without ever counting its message.
-            offset = start
-            break
+            return False
         if agent == "codex":
             import codex_sessions as codex
             payload = row.get("payload")
             if not isinstance(payload, dict):
-                continue
+                return True
             if row.get("type") == codex.shape("record.meta"):
                 sid = payload.get("id") or payload.get("session_id")
                 if isinstance(sid, str) and sid:
@@ -438,6 +452,9 @@ def _conversation_file(path, agent, fallback_id, now):
                     state["usage"][key] = (stamp, max(output, old[1]))
         if is_message and stamp is not None and stamp <= now:
             state["days"].add(time.strftime("%Y-%m-%d", time.localtime(stamp)))
+        return True
+
+    _lines, offset, _shrunk = _read_appended(path, state["offset"], each=fold)
     state["offset"], state["mtime"] = offset, stat.st_mtime_ns
     state["usage"] = {key: value for key, value in state["usage"].items()
                       if value[0] >= now - 86400}
@@ -763,6 +780,46 @@ def permission_mode(path, tail=_MODE_TAIL_BYTES):
         return ""
 
 
+# Only a turn the person typed records its mode, so a session driven from
+# the wrist and by other sessions' messages can go a long way without one:
+# this one's last was 815 KB from the end (2026-11-24). A tap on Archive is
+# rare, so it reads further back than a poll does; a live session's mode
+# is searched this deep once, then followed (session_mode).
+ARCHIVE_MODE_TAIL_BYTES = 8 * 1024 * 1024
+
+_MODE_WORD = re.compile(r"[A-Za-z]+")
+
+
+def session_mode(path):
+    """The permission mode of a live session's latest typed turn, kept in
+    its thread state; "" when it cannot be told. Never raises.
+
+    Only a typed turn records the mode, so a session driven from the
+    wrist can go far without one: a 256 KB tail read every poll lost a
+    bypass session's mode, and its next wrist message went into an inbox
+    Claude Code holds for a click (2026-12-03 review). The thread state
+    follows each appended line; the first time a session is asked, a
+    tail as deep as an archive tap's is searched once, up to where the
+    thread has read."""
+    if not path:
+        return ""
+    try:
+        with _thread_lock(path):
+            _parse_thread_locked(path, THREAD_TURN_LIMIT)
+            state = _thread_state_for(path)
+            if state.get("mode") is None:
+                end = state["offset"]
+                with open(path, "rb") as handle:
+                    handle.seek(max(0, end - ARCHIVE_MODE_TAIL_BYTES))
+                    text = handle.read(min(end, ARCHIVE_MODE_TAIL_BYTES))
+                found = re.findall(r'"%s"\s*:\s*"([A-Za-z]+)"' % shape("key.permission_mode"),
+                                   text.decode("utf-8", "replace"))
+                state["mode"] = found[-1] if found else ""
+            return state["mode"]
+    except Exception:  # noqa: BLE001 — a mode not told is "", as before
+        return ""
+
+
 def side_reason(entry, transcript):
     """Why a wrist message cannot go into this live session's own inbox,
     or "" when it can: "no_inbox" (it has none), or "plan" or "bypass", the
@@ -771,19 +828,13 @@ def side_reason(entry, transcript):
     new reason is a new word here and a general line there."""
     if not (entry or {}).get("socket"):
         return "no_inbox"
-    mode = permission_mode(transcript)
+    mode = session_mode(transcript)
     if mode == shape("mode.plan"):
         return "plan"
     if mode == shape("mode.bypass"):
         return "bypass"
     return ""
 
-
-# Only a turn the person typed records its mode, so a session driven from
-# the wrist and by other sessions' messages can go a long way without one:
-# this one's last was 815 KB from the end (2026-11-24). A tap on Archive is
-# rare, so it reads further back than a poll does.
-ARCHIVE_MODE_TAIL_BYTES = 8 * 1024 * 1024
 
 # The Claude app's tool a session archives itself with, and the server it
 # belongs to: an allow rule may name either (Claude Code's rule syntax).
@@ -2568,6 +2619,10 @@ def _fresh_thread_state():
             "turn_over": None,
             "descriptions": OrderedDict(), "task_labels": {}, "running_label": None,
             "wake_at": None,
+            # The permission mode of the latest typed turn: None until
+            # looked for (side_reason fills it once from a deep tail),
+            # then followed line by line.
+            "mode": None,
             "github": None,
             "last_said": None, "floor": 0, "merged": [],
             "result": None, "result_at": 0.0, "limit": None,
@@ -2961,6 +3016,9 @@ def _thread_line(state, line, limit):
     entry = _json_object(line)
     if entry is None:
         return
+    mode = entry.get(shape("key.permission_mode"))
+    if isinstance(mode, str) and _MODE_WORD.fullmatch(mode):
+        state["mode"] = mode
     message = _message_of(entry)
     role = message.get("role")
     _fold_turn(state, entry, message)

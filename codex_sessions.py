@@ -115,28 +115,63 @@ def _index_titles(path):
     return titles
 
 
-def _rollout_meta(path):
-    """The durable identity fields from a rollout's session_meta record."""
+# A rollout's identity, per file: every catalog row asks for it every 4 s,
+# and Codex writes the session_meta record once, at the top. Keyed by the
+# file itself (real path, device, inode), so a file replaced is read again;
+# the byte its record ends at guards one cut short and written anew. Only a
+# found identity is kept: a file Codex has only just created has none yet.
+_META_CACHE = OrderedDict()   # (real, dev, ino) -> (end, meta)
+_META_CACHE_MAX = 8192        # above the catalog's 6,400-row bound
+_META_LOCK = threading.Lock()
+
+
+def _read_rollout_meta(path):
+    """(meta, the byte its record ends at), or (None, 0)."""
+    end = 0
     try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                row = _json_object(line)
+        with open(path, "rb") as handle:
+            for raw in handle:
+                end += len(raw)
+                row = _json_object(raw.decode("utf-8", "replace"))
                 if not row or row.get("type") != shape("record.meta"):
                     continue
                 payload = row.get("payload")
                 if not isinstance(payload, dict):
-                    return None
+                    return None, 0
                 session_id = str(payload.get("id") or payload.get("session_id") or "").strip()
                 if not session_id:
-                    return None
+                    return None, 0
                 return {
                     "session_id": session_id,
                     "cwd": str(payload.get("cwd") or "").strip(),
                     "originator": str(payload.get("originator") or "").strip(),
-                }
+                }, end
     except OSError:
         pass
-    return None
+    return None, 0
+
+
+def _rollout_meta(path):
+    """The durable identity fields from a rollout's session_meta record."""
+    try:
+        real = os.path.realpath(path)
+        status = os.stat(real)
+    except OSError:
+        return None
+    key = (real, status.st_dev, status.st_ino)
+    with _META_LOCK:
+        kept = _META_CACHE.get(key)
+        if kept is not None and status.st_size >= kept[0]:
+            _META_CACHE.move_to_end(key)
+            return dict(kept[1])
+    meta, end = _read_rollout_meta(real)
+    if meta is not None:
+        with _META_LOCK:
+            _META_CACHE[key] = (end, dict(meta))
+            _META_CACHE.move_to_end(key)
+            while len(_META_CACHE) > _META_CACHE_MAX:
+                _META_CACHE.popitem(last=False)
+    return meta
 
 
 def _lsof_query(paths):
@@ -483,11 +518,10 @@ def _catalog_runtime(path):
     with _CATALOG.lock:
         if _CATALOG.status != "ready":
             return None
-        for row in _CATALOG.rows:
-            catalog_path = _CATALOG.paths.get(row["session_id"])
-            if catalog_path and os.path.realpath(catalog_path) == os.path.realpath(path):
-                return {key: row.get(key) for key in (
-                    "state", "state_reason", "running_tasks", "running_label", "running_tool")}
+        row = _CATALOG.row_at(os.path.realpath(path))
+        if row is not None:
+            return {key: row.get(key) for key in (
+                "state", "state_reason", "running_tasks", "running_label", "running_tool")}
     return None
 
 
@@ -649,6 +683,23 @@ class SessionCatalog:
         self.rows, self.paths = [], {}
         self.status, self.checked, self.busy = "loading", None, False
         self.forgotten = {}
+        self._by_real = None   # real path -> row, made once per snapshot
+
+    def row_at(self, real):
+        """The snapshot's row whose transcript is ``real`` (a real path),
+        the first in list order; called under the lock. The map is made
+        once per snapshot, not two real paths per row on every poll."""
+        if self._by_real is None:
+            by_real = {}
+            for row in self.rows:
+                path = self.paths.get(row["session_id"])
+                if path:
+                    try:
+                        by_real.setdefault(os.path.realpath(path), row)
+                    except (OSError, ValueError):
+                        continue
+            self._by_real = by_real
+        return self._by_real.get(real)
 
     def forget(self, session_id):
         """Codex said archived: off the snapshot now, not after the next
@@ -658,6 +709,7 @@ class SessionCatalog:
             self.forgotten[session_id] = time.monotonic()
             self.rows = [row for row in self.rows if row.get("session_id") != session_id]
             self.paths.pop(session_id, None)
+            self._by_real = None
 
     def recall(self, session_id):
         """Codex said restored: its own list decides again, read at once."""
@@ -674,7 +726,7 @@ class SessionCatalog:
                                   if now - at < FORGET_SECONDS}
                 rows = [row for row in rows if row.get("session_id") not in self.forgotten]
                 paths = {sid: path for sid, path in paths.items() if sid not in self.forgotten}
-                self.rows, self.paths = rows, paths
+                self.rows, self.paths, self._by_real = rows, paths, None
                 self._status("ready")
         except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError):
             with self.lock:

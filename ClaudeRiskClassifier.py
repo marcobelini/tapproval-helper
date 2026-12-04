@@ -113,7 +113,7 @@ class Risk(IntEnum):
 # One number the whole install can be identified by. Surfaced by --status
 # and by the relay's /health, so a support question ("what are you
 # running?") has an answer that does not depend on the user knowing.
-__version__ = "1.1.152"
+__version__ = "1.1.153"
 
 # The project's own public page. Not a deployment hostname — those belong
 # in site-rules.json — but a constant of the project itself, the same way
@@ -340,19 +340,24 @@ _QUOTED = re.compile(r"'([^']*)'|\"((?:\\.|[^\"\\])*)\"")
 _HEREDOC = re.compile(r"<<(-?)[ \t]*(['\"]?)([\w.@:+-]+)\2")
 
 
-def _without_heredoc_bodies(text):
+def _without_heredoc_bodies(text, quoted_only=False):
     """``text`` with each heredoc's body left out: it is a program's input,
     and the shell expands no wildcard in it (`python3 - <<'EOF'` with a
-    `.env*` in its code read HIGH, 2026-10-28)."""
+    `.env*` in its code read HIGH, 2026-10-28). With ``quoted_only``, only
+    the bodies whose delimiter is quoted: the shell expands variables in
+    the others."""
     kept, pending = [], []
     for line in text.split("\n"):
         if pending:
-            delimiter, tabs = pending[0]
+            delimiter, tabs, drop = pending[0]
             if (line.lstrip("\t") if tabs else line) == delimiter:
                 pending.pop(0)
+            elif not drop:
+                kept.append(line)
             continue
         kept.append(line)
-        pending = [(m.group(3), bool(m.group(1))) for m in _HEREDOC.finditer(line)]
+        pending = [(m.group(3), bool(m.group(1)), bool(m.group(2)) or not quoted_only)
+                   for m in _HEREDOC.finditer(line)]
     return "\n".join(kept)
 
 
@@ -737,12 +742,92 @@ def _names_a_secret(word):
     return _words_name_a_secret([p for p in _SECRET_JOINERS.split(bare.lower()) if p])
 
 
+# Short words that name a credential only as the last part of a variable's
+# name, joined by `_`: `$OPENAI_KEY`, `$DB_PASS`, `$GH_PAT` read SAFE
+# (2026-12-03 review). The joiner is required, so `$MONKEY`, `$BYPASS`,
+# `$COMPASS` and `$PATH` stay what they are. Read only where the shell puts
+# the value into the command (_reveals_a_keyed_variable): a source constant
+# such as `PREF_KEY`, grepped for or written in a quoted heredoc, is no
+# credential, and neither is a test of whether one is set.
+_JOINED_SECRET_SUFFIXES = ("_key", "_pass", "_pat")
+# `$NAME`, or `${…}` with what stands before and after the name in it.
+_EXPANSION = re.compile(r"\$(?:\{(#?)([A-Za-z_]\w*)([^}]*)\}|([A-Za-z_]\w*))")
+# Commands whose arguments the shell expands only to compare: `[ -n "$X" ]`.
+_TESTS = frozenset(("[", "[[", "test"))
+
+
+def _keyed(name):
+    return name.isupper() and name.lower().endswith(_JOINED_SECRET_SUFFIXES)
+
+
+def _outside_single_quotes(segment):
+    """``segment`` with what single quotes hold blanked out: the shell puts
+    no variable's value there. Inside double quotes a `'` is a character."""
+    out, quote = [], None
+    for c in segment:
+        if quote == "'":
+            if c == "'":
+                quote = None
+            out.append(" ")
+            continue
+        if c == '"':
+            quote = None if quote == '"' else '"'
+        elif c == "'" and quote is None:
+            quote = "'"
+            out.append(" ")
+            continue
+        out.append(c)
+    return "".join(out)
+
+
+def _reveals_a_keyed_variable(segment):
+    """Whether the shell puts the value of a variable named for a key, a
+    password or a personal access token into this command: `$OPENAI_KEY`,
+    `${DB_PASS}`, `${GH_PAT:-x}`, printenv's own argument. Not its length
+    (`${#X_KEY}`), not the words `${X_KEY:+…}` stands for in its place, and
+    not a test's comparison (`[ -n "$X_KEY" ]`)."""
+    try:
+        words = shlex.split(segment)
+    except ValueError:
+        words = segment.split()
+    while words and words[0] in _SHELL_KEYWORDS:
+        words = words[1:]
+    lead = os.path.basename(words[0]) if words else ""
+    if lead in _TESTS:
+        return False
+    if lead == "printenv" and any(_keyed(w) for w in words[1:] if not w.startswith("-")):
+        return True
+    for length, braced, operation, plain in _EXPANSION.findall(_outside_single_quotes(segment)):
+        name = braced or plain
+        if not _keyed(name) or length or operation.lstrip(":").startswith("+"):
+            continue
+        return True
+    return False
+
+
 # `${HOME:?}` and `${HOME?words}` are $HOME with a guard against an unset
-# value: the same folder when the command runs (2026-11-14 review).
-_HOME_VARIABLE = r"\$(?:HOME|\{HOME(?::?\?[^}]*)?\})"
+# value: the same folder when the command runs (2026-11-14 review). So are
+# `${HOME:-…}` and `${HOME:=…}`, whose words stand in only for a HOME that
+# is not set, and it always is (2026-12-03 review).
+_HOME_VARIABLE = r"\$(?:HOME|\{HOME(?::?[-=?][^}]*)?\})"
 _HOME_ITSELF = re.compile(r"^(~|%s)/?\*?$" % _HOME_VARIABLE)
 _HOME_AT_START = re.compile(r"^(?:~|%s)(?=/|$)" % _HOME_VARIABLE)
 _NAMED_HOME_AT_START = re.compile(r"^~([A-Za-z0-9_][\w.-]*)(?=/|$)")
+
+
+def _unquoted(word):
+    """``word`` with every quote taken out wherever it stands, as the shell
+    takes them out: `"$HOME"/` is `$HOME/`, `~"/"` is `~/`. Stripping them
+    from the ends only left `"$HOME"/*` looking like no home at all, and
+    `rm -rf "$HOME"/*` read HIGH (2026-12-03 review). A quote inside the
+    other kind (`"'/'"`) is a character to the shell, but it goes too:
+    stripping the ends read that word as `/`, and this reading must not be
+    milder than the one it replaced. Backslashes stay: on Windows they are
+    the path's own separators. A home in single quotes still reads as the
+    home, as it did."""
+    if "'" not in word and '"' not in word:
+        return word
+    return word.replace("'", "").replace('"', "")
 
 
 def _may_name_a_place(word):
@@ -751,7 +836,7 @@ def _may_name_a_place(word):
     a Windows home), once its quotes are off. The rest (`status`, `-rf`,
     `build`, `5`) reach none of them by any route below, and skipping them
     cut a third of the classifier's work (#1676)."""
-    path = word.strip("'\"")
+    path = _unquoted(word)
     return bool(path) and (path[0] in "/~$\\" or path[1:2] == ":")
 
 
@@ -761,7 +846,7 @@ def _reached_path(word):
     `~you` and `/Users/.` named the folder of every home, or the home
     folder, and were not seen as either (2026-11-21 review). A relative
     path comes back as written, without its quotes."""
-    path = word.strip("'\"")
+    path = _unquoted(word)
     home = os.path.expanduser("~")
     if len(home) > 1:
         path = _HOME_AT_START.sub(lambda _: home, path)
@@ -784,7 +869,7 @@ def _is_home(word):
 
 
 def _is_home_by_its_path(word):
-    path = word.strip("'\"")
+    path = _unquoted(word)
     if _HOME_ITSELF.match(path):
         return True
     home = os.path.expanduser("~")
@@ -810,7 +895,7 @@ def _root_reach(word):
 
 
 def _root_reach_by_its_path(word):
-    path = word.strip("'\"")
+    path = _unquoted(word)
     if path in ("/", "//", "/*"):
         return Reach.SYSTEM
     # Folded, so `/./`, `/tmp/..` and `$HOME/..` are what they reach. A
@@ -850,7 +935,7 @@ _DATA_VOLUME = re.compile(r"^/+System/+Volumes/+Data(?=/|$)")
 def _off_the_data_volume(word):
     """`/System/Volumes/Data/Users/x` as `/Users/x`: the same folder, by
     the Mac's firmlink. Anything else as it was."""
-    path = word.strip("'\"")
+    path = _unquoted(word)
     found = _DATA_VOLUME.match(path)
     if not found:
         return word
@@ -865,7 +950,7 @@ def _is_everything(word):
     by another name (2026-12-02 review)."""
     word = _off_the_data_volume(word)
     if (_is_home(word) or _root_reach(word) == Reach.MACHINE
-            or word.strip("'\"") in ("/", "//", "/*")):
+            or _unquoted(word) in ("/", "//", "/*")):
         return True
     place = _whole_place(word)
     return place is not None and (
@@ -882,7 +967,7 @@ _ANY_HOME = "/Users/~"
 def _whole_place(word):
     """``word`` as an absolute, normalised path, `~` and `~user` read as
     homes; None for a relative one."""
-    path = word.strip("'\"")
+    path = _unquoted(word)
     if not path:
         return None  # a quote alone, not the root
     path = path.rstrip("*") or "/"
@@ -894,6 +979,10 @@ def _whole_place(word):
 
 
 def _searches_every_file(token, segment, folder=None):
+    # Only a search tool or diff can search every file: asked first, so the
+    # path reading below is not done for every segment of every command.
+    if token not in _GREPS and token not in _HIDDEN_ON_REQUEST and token != "diff":
+        return False
     words = _tokens(segment)[1:]
     places = [w for w in words if not w.startswith("-")]
     if folder:
@@ -1618,7 +1707,7 @@ def _rm_risk(segment):
     for target in targets.split():
         if target.startswith("-"):
             continue
-        if (CATASTROPHIC_TARGETS.match(target.strip("'\""))
+        if (CATASTROPHIC_TARGETS.match(_unquoted(target))
                 or CATASTROPHIC_TARGETS.match(_reached_path(target).rstrip("/") or "/")
                 or _is_home(target)):
             return ("rm-catastrophic", Risk.CRITICAL)
@@ -1808,7 +1897,61 @@ def _git_discards_work(sub, rest):
 
 # Commands that run the command after them. `env rm -rf ~` is `rm -rf ~`;
 # judged by its lead word it read HIGH instead of CRITICAL (2026-09-25).
-_PASS_THROUGH = frozenset("env command builtin nice nohup exec time timeout sudo doas".split())
+_PASS_THROUGH = frozenset(
+    "env command builtin nice nohup exec time timeout sudo doas ionice".split())
+# Each wrapper's own options that take a value: the short letters, then the
+# long names (a long one also takes `--name=value`). One list shared by
+# every wrapper read sudo's `-n`, `-k` and `-s`, which take none, as
+# timeout's and nice's, and skipped the command as their value:
+# `sudo -n rm -rf /` read HIGH (2026-12-03 review). From each manual:
+# macOS's sudo(8) (with Linux sudo's -a, -c, -r and -t), timeout(1),
+# nice(1), env(1) and time(1); GNU coreutils' and GNU time's long forms;
+# OpenBSD's doas(1); util-linux's ionice(1); bash's `exec -a`. A letter is
+# listed only if, wherever it exists, it takes a value: a letter a wrapper
+# does not know stops it, and nothing runs. env's -S is not here: its
+# value is the command itself.
+_WRAPPER_VALUE_OPTIONS = {
+    "sudo": ("aCcDghpRrTtUu", frozenset((
+        "--auth-type", "--close-from", "--login-class", "--chdir", "--group", "--host",
+        "--prompt", "--role", "--chroot", "--type", "--command-timeout", "--other-user",
+        "--user"))),
+    "doas": ("aCu", frozenset()),
+    "timeout": ("ks", frozenset(("--kill-after", "--signal"))),
+    "nice": ("n", frozenset(("--adjustment",))),
+    "ionice": ("cnpPu", frozenset(("--class", "--classdata", "--pid", "--pgid", "--uid"))),
+    "env": ("uCPa", frozenset(("--unset", "--chdir", "--argv0"))),
+    "time": ("fo", frozenset(("--format", "--output"))),
+    "exec": ("a", frozenset()),
+}
+
+
+def _after_wrapper_options(lead, rest):
+    """The words after a wrapper's own options and arguments, read as
+    getopt reads them: a short cluster's first value-taking letter takes
+    the rest of the cluster, or the next word when it ends the cluster
+    (`-nu bob`, `-ubob`); `--` ends them; `NAME=value` and env's lone `-`
+    are the wrapper's too. timeout's duration is its one operand."""
+    letters, longs = _WRAPPER_VALUE_OPTIONS.get(lead, ("", frozenset()))
+    i = 0
+    while i < len(rest):
+        word = rest[i]
+        if word == "--":
+            i += 1
+            break
+        if word.startswith("--"):
+            i += 2 if word in longs else 1
+        elif word.startswith("-") and len(word) > 1:
+            cluster = word[1:]
+            taking = next((n for n, c in enumerate(cluster) if c in letters), None)
+            i += 2 if taking == len(cluster) - 1 else 1
+        elif word == "-" or "=" in word:
+            i += 1
+        else:
+            break
+    rest = rest[i:]
+    if lead == "timeout" and rest:
+        rest = rest[1:]
+    return rest
 # `if true; then rm -rf ~; fi` splits into segments led by these words.
 _SHELL_KEYWORDS = frozenset("if then else elif do while until !".split())
 _SHELLS = frozenset("sh bash zsh dash ksh fish".split())
@@ -1828,7 +1971,25 @@ _GIT_COMMAND_ENV = frozenset((
 _AWKS = frozenset(("awk", "gawk", "mawk", "nawk"))
 _VIMS = frozenset(("vim", "vi", "nvim", "view", "ex", "vimdiff"))
 _AWK_SYSTEM = re.compile(r"\bsystem\s*\(\s*(?:\"((?:[^\"\\\\]|\\\\.)*)\")?")
-_BRACES = re.compile(r"^\{([^{}\s]*,[^{}\s]*)\}")
+# The lead words _carried reads a carried command for.
+_CARRIERS = frozenset(("git", "trap")) | _AWKS | _VIMS
+# shlex's whitespace, narrower than str.split()'s.
+_SHLEX_SPACE = re.compile(r"[ \t\r\n]")
+
+
+def _may_carry(text):
+    """Whether _carried could find anything in ``text``: its first word,
+    as shlex reads it or as the fallback reads it when shlex cannot, is a
+    carrier or a variable's setting. A first word with a quote or a
+    backslash in it is not judged here (the shell may join it to the next
+    word), so it always may. Asked first because shlex is slow and almost
+    no command is a carrier."""
+    for first in (_SHLEX_SPACE.split(text, 1)[0], (text.split(None, 1) or [""])[0]):
+        if any(c in first for c in "'\"\\") or ENV_ASSIGN.match(first + " "):
+            return True
+        if os.path.basename(first).lower() in _CARRIERS:
+            return True
+    return False
 
 
 def _carried(segment):
@@ -1843,6 +2004,8 @@ def _carried(segment):
     braced = _BRACES.match(text)
     if braced:
         return [" ".join(braced.group(1).split(",")) + text[braced.end():]]
+    if not _may_carry(text):
+        return []
     try:
         words = shlex.split(text)
     except ValueError:
@@ -1970,15 +2133,9 @@ def _unwrapped(segment):
             rest = rest[2:] if takes_value else rest[1:]
         return " ".join(rest) or None
     if lead in _PASS_THROUGH:
-        rest = words[1:]
         # Skip the wrapper's own options and arguments: `nice -n 5`,
         # `timeout -s KILL 5`, `env -i A=b`.
-        while rest and (rest[0].startswith("-") or "=" in rest[0]
-                        or (lead in ("timeout", "nice") and rest[0][:1].isdigit())):
-            takes_value = rest[0] in ("-n", "-s", "-k", "-u", "--signal", "--kill-after") or (
-                lead == "sudo" and rest[0] in ("-g", "-h", "-p", "-C", "-D", "-r", "-t", "-U"))
-            rest = rest[2:] if takes_value else rest[1:]
-        return " ".join(rest) or None
+        return " ".join(_after_wrapper_options(lead, words[1:])) or None
     return None
 
 
@@ -2361,6 +2518,12 @@ def _secret_by_another_spelling(command):
                     return True
             elif any(SECRET_PATH.search(_plain_path(s) + "/") for s in spellings):
                 return True
+    # Only a word that, with its quotes gone, ends in `cd` or `pushd` sets
+    # the folder below, and every such word is a piece of `bare`: with
+    # neither in it, nothing can be read here, so skip the walk.
+    lowered = bare.lower()
+    if "cd" not in lowered and "pushd" not in lowered:
+        return False
     folder = None
     for segment in _segments(command):
         words = _plain_words(segment)
@@ -2493,8 +2656,7 @@ def _commands_in_inline_code(command):
 # Reads that put a live credential into the transcript, by a spelling the
 # ontology cannot see: a one-letter flag, a BSD ps option, a keychain dump.
 CREDENTIAL_READS = re.compile(
-    r"\bgh\s+auth\s+status\b[^|;&]*(\s-t\b|--show-token)"
-    r"|\bsecurity\s+(find-(generic|internet)-password\b[^|;&]*\s-[a-z]*[wg][a-z]*\b"
+    r"\bsecurity\s+(find-(generic|internet)-password\b[^|;&]*\s-[a-z]*[wg][a-z]*\b"
     r"|dump-keychain\b|export\b)"
     r"|\bps\b(\s+-\S+)*(\s+-[a-zA-Z]*E[a-zA-Z]*|\s+[acehjlmrSTuvwxX]*e[acehjlmrSTuvwxX]*)(?=\s|$)"
     # jq's `env` and awk's `ENVIRON` are the whole environment too; a field
@@ -2503,6 +2665,41 @@ CREDENTIAL_READS = re.compile(
     r"|\b[gnm]?awk\b[^|;&]*\bENVIRON\b"
     # yq's `env(NAME)` and `strenv(NAME)`, as jq's `env` (2026-11-22b review).
     r"|\byq\b[^|;&]*\b(?:str)?env\s*\(")
+
+
+def _gh_shows_token(segment):
+    """Whether `gh auth status` here prints the live token. gh reads its
+    short flags as getopt clusters, so `-th host` is `-t -h host` and
+    `-at` is `-a -t`; only a separate `-t` was seen, and gh is a lead the
+    phone itself answers without a prompt (2026-12-03 review). `-h` is
+    the one short flag that takes a value: the rest of its cluster, or
+    the next word."""
+    words = _tokens(segment)
+    for i in range(len(words) - 2):
+        if (os.path.basename(words[i]).lower() == "gh"
+                and words[i + 1:i + 3] == ["auth", "status"]):
+            break
+    else:
+        return False
+    rest = words[i + 3:]
+    j = 0
+    while j < len(rest):
+        word = rest[j]
+        j += 1
+        if word == "--":
+            return False
+        if word.startswith("--"):
+            # `--show-token=false` too: a value is no reason to look away.
+            if word.split("=", 1)[0] == "--show-token":
+                return True
+        elif word.startswith("-"):
+            for k, letter in enumerate(word[1:]):
+                if letter == "t":
+                    return True
+                if letter == "h":
+                    j += 1 if k == len(word) - 2 else 0
+                    break
+    return False
 
 
 _QUOTING = re.compile(r"['\"\\]")
@@ -2655,6 +2852,11 @@ def _classify_bash(command, _depth, fragment=False):
                 sub_risk, sub_rules, _ = _classify_bash(carried, _depth + 1, fragment=True)
                 bump("carried:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
 
+    # Segments that put a keyed variable's value into a command, read with a
+    # quoted heredoc's body left out: the shell expands nothing there.
+    if any(("$" in segment or "printenv" in segment) and _reveals_a_keyed_variable(segment)
+           for segment in _segments(_without_heredoc_bodies(command, quoted_only=True))):
+        bump("secret-variable", Risk.HIGH)
     folder = None
     for segment in _segments(command):
         if segment.strip() in ("}", ")"):
@@ -2706,15 +2908,18 @@ def _classify_bash(command, _depth, fragment=False):
                for name in _assigned_names(segment)):
             bump("env-prefix", Risk.MEDIUM)
 
-        if CREDENTIAL_READS.search(segment):
+        if CREDENTIAL_READS.search(segment) or _gh_shows_token(segment):
             bump("credential-read", Risk.HIGH)
         if (token in _FOLDER_READERS and token not in _NAME_LISTERS
                 and TRANSCRIPT_PATH.search(segment)):
             bump("transcript-read", Risk.MEDIUM)
         if _searches_every_file(token, segment, folder):
             bump("home-wide-search", Risk.HIGH)
-        if any(_HOME_DOT_TARGET.match(target) or _HOME_DOT_TARGET.match(_collapsed(target))
-               for target in _write_targets(token, segment)):
+        # As written and with its quotes out: `"$HOME"/.zshrc` closes its
+        # quote before the slash (2026-12-03 review).
+        if any(_HOME_DOT_TARGET.match(spelling) or _HOME_DOT_TARGET.match(_collapsed(spelling))
+               for target in _write_targets(token, segment)
+               for spelling in (target, _unquoted(target))):
             bump("writes-home-dotfile", Risk.HIGH)
         # kubectl's `kind/name` and `kind,kind`: the word `secret` joined to
         # a neighbour the word list never splits on.

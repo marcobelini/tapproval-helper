@@ -2870,11 +2870,19 @@ def _wrist_runs(session_id, ours=None):
     return [pid for pid, command in ours if _is_wrist_run(session_id, command)]
 
 
-def _is_wrist_run(session_id, command):
+def _is_wrist_run(session_id, command, windows=None):
     """Whether a command line is a reply `say_to_session` started: the
     session, the wrist's own rules and its `-p --`, in that order. " -p"
     anywhere on the line was enough before, and an interactive resume whose
-    opening words held " -p" was taken for one (2026-12-02 review)."""
+    opening words held " -p" was taken for one (2026-12-02 review).
+
+    ``windows`` says the line is Windows' (where `_host.processes` read it
+    unless told). Windows keeps the quotes Popen put round every word with
+    a space, so the rules read `--append-system-prompt "This run…` and no
+    reply was ever found there (2026-12-03 review): its words are read
+    back and joined with spaces, which is how `ps` shows a command."""
+    if _host.native_windows() if windows is None else windows:
+        command = " ".join(_host.split_command_line(command, windows=True))
     resume = command.find("--resume " + session_id)
     rules = command.find("--append-system-prompt " + WRIST_RUN_RULES[:60])
     ask = command.find(" -p -- ", max(rules, 0))
@@ -3260,7 +3268,11 @@ class _StampedStream:
 
     The relay log had no times at all, so a slow send could not be timed
     from tap to transcript, nor a failure placed next to anything else
-    (2026-09-30). Wraps the stream; never raises past it."""
+    (2026-09-30). Wraps the stream; never raises past it: a line that
+    cannot be written (a full disk, a closed file) is dropped, because a
+    log line must never decide whether a thread lives. On 2026-12-04 a
+    full disk turned one log line into the death of the Codex Desktop
+    watcher, for the rest of the relay's life."""
 
     def __init__(self, stream, clock=None):
         self._stream = stream
@@ -3276,11 +3288,17 @@ class _StampedStream:
                     out.append(self._clock() + " ")
                 out.append(piece)
                 self._at_start = piece.endswith("\n")
-            self._stream.write("".join(out))
+            try:
+                self._stream.write("".join(out))
+            except (OSError, ValueError):
+                pass
         return len(text)
 
     def flush(self):
-        self._stream.flush()
+        try:
+            self._stream.flush()
+        except (OSError, ValueError):
+            pass
 
     def __getattr__(self, name):
         return getattr(self._stream, name)
@@ -4509,13 +4527,14 @@ def _open_session_window(path, script, words, on_mac, minimized=False):
         script = "printf '\\033[2t'; " + script
     if not on_mac:
         # The same session in PowerShell words for Windows; Linux runs the
-        # bash script. Every word is a literal, the binary's included.
-        windows = "%s; Set-Location -LiteralPath %s -ErrorAction Stop; & %s" % (
+        # bash script. Every word is a literal, the binary's included, and
+        # reaches the program whole (`_host.powershell_call`).
+        windows = "%s; Set-Location -LiteralPath %s -ErrorAction Stop; %s" % (
             "; ".join("Remove-Item -ErrorAction SilentlyContinue Env:%s" % name
                       for name in HOST_SESSION_MARKERS
                       + tuple(family + "*" for family in HOST_SESSION_FAMILIES)),
             _host.powershell_literal(path),
-            " ".join(_host.powershell_literal(word) for word in words))
+            _host.powershell_call(words))
         ok, why = _host.open_terminal(script, windows)
         return None if ok else "could not open a terminal: %s" % why
     # json.dumps is the right escaper for the quotes and backslashes an

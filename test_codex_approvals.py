@@ -1017,6 +1017,30 @@ def test_file_hook_never_borrows_another_edit(tmp_path, mismatch):
     assert approval_card(message, hook_event=event) is None
 
 
+@pytest.mark.parametrize("tail", ['{"type": "event_msg", "payl', "\n", "not json\n", "[1]\n"])
+def test_a_file_card_keeps_its_file_while_codex_is_still_writing(tmp_path, tail):
+    """One unreadable record in the read window (a half-written last line,
+    a blank line) used to drop the file details, and the wrist got the
+    generic hand-off card instead (2026-12-03 review)."""
+    event = file_hook(tmp_path)
+    with open(event["transcript_path"], "a") as handle:
+        handle.write(tail)
+    message = request()
+    message["method"] = "item/fileChange/requestApproval"
+    card = approval_card(message, hook_event=event)
+    assert card is not None and "app.py" in card["headline"]
+
+
+def test_a_call_still_being_written_is_not_taken_as_the_edit(tmp_path):
+    """A record without its newline may yet change: it is never evidence."""
+    event = file_hook(tmp_path)
+    path = tmp_path / "rollout.jsonl"
+    path.write_text(path.read_text().rstrip("\n"))
+    message = request()
+    message["method"] = "item/fileChange/requestApproval"
+    assert approval_card(message, hook_event=event) is None
+
+
 def test_native_attach_route_requires_local_bootstrap_proof():
     from watch_relay import RelayHandler
     _handler, rules = RelayHandler.ROUTES["POST"]["/codex/attach"]

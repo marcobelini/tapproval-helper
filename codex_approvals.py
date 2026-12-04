@@ -242,11 +242,20 @@ def file_hook_input(params, event):
             source.seek(start)
             if start:
                 source.readline()  # discard the incomplete leading record
-            records = source.read(MAX_MESSAGE).splitlines()
+            # Only whole records: the last piece has no newline yet when
+            # Codex is still writing it, and is dropped with the rest.
+            records = source.read(MAX_MESSAGE).split(b"\n")[:-1]
         matches = []
         for raw in records:
-            row = json.loads(raw)
-            call = row.get("payload") or {}
+            # One unreadable record (half-written, blank) is skipped, not
+            # the end of the file card (2026-12-03 review).
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                continue
+            call = row.get("payload") if isinstance(row, dict) else None
+            if not isinstance(call, dict):
+                continue
             if (row.get("type") != shape("record.item") or call.get("name") != "apply_patch"
                     or call.get("call_id") != params["itemId"]
                     or (call.get(shape("call.metadata")) or {}).get(
