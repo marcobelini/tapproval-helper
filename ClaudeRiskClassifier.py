@@ -113,7 +113,7 @@ class Risk(IntEnum):
 # One number the whole install can be identified by. Surfaced by --status
 # and by the relay's /health, so a support question ("what are you
 # running?") has an answer that does not depend on the user knowing.
-__version__ = "1.1.153"
+__version__ = "1.1.154"
 
 # The project's own public page. Not a deployment hostname — those belong
 # in site-rules.json — but a constant of the project itself, the same way
@@ -359,6 +359,25 @@ def _without_heredoc_bodies(text, quoted_only=False):
         pending = [(m.group(3), bool(m.group(1)), bool(m.group(2)) or not quoted_only)
                    for m in _HEREDOC.finditer(line)]
     return "\n".join(kept)
+
+
+def _one_line_strings(text):
+    """``text`` with each line break inside quotes made a space: a quoted
+    string that runs over lines is one word to the shell."""
+    out, quote, escaped = [], None, False
+    for c in text:
+        if escaped:
+            escaped = False
+        elif c == "\\" and quote != "'":
+            escaped = True
+        elif quote is None and c in "'\"":
+            quote = c
+        elif c == quote:
+            quote = None
+        elif c == "\n" and quote is not None:
+            c = " "
+        out.append(c)
+    return "".join(out)
 
 
 class _SecretGlob:
@@ -668,6 +687,8 @@ TOOL_EFFECT_WORDS["launchctl"] = {"load": Effect.EXECUTE, "bootstrap": Effect.EX
 # are disks wiped, as mkfs is. Each read MEDIUM beside its synonym's
 # CRITICAL (2026-10-25 review).
 TOOL_EFFECT_WORDS["helm"]["uninstall"] = Effect.DESTROY
+# `heroku pg:reset` empties the database, as a drop does (2026-12-03 review).
+TOOL_EFFECT_WORDS["heroku"] = {"reset": Effect.DESTROY}
 TOOL_EFFECT_WORDS["diskutil"] = {
     "erasedisk": Effect.DESTROY, "erasevolume": Effect.DESTROY,
     "zerodisk": Effect.DESTROY, "randomdisk": Effect.DESTROY,
@@ -1012,31 +1033,102 @@ def _searches_every_file(token, segment, folder=None):
     return False
 
 
-def _joined_verb(word, own):
+def _joined_verb(word, own, colons=True):
     """The effect of a verb joined to its object: AWS spells every action
     `terminate-instances`, `delete-stack`, so none of them matched the
     one-word vocabulary and a production stack deletion read MEDIUM
-    (2026-10-25 review). Only a bare word is split — not a flag, a path or
-    a file name — so `cat delete-me.txt` names nothing."""
-    if word.startswith("-") or "-" not in word or any(c in word for c in "./\\=:"):
+    (2026-10-25 review). Heroku and Netlify write topic, then verb:
+    `apps:destroy`, `sites:delete`, `pg:backups:delete`, and read MEDIUM
+    (2026-12-03 review); the verb is the last part. Only a bare word is
+    split — not a flag, a path or a file name — so `cat delete-me.txt`
+    names nothing. A topic:verb is read only as the whole word, in lower
+    case, and not when ``colons`` is off: in a heredoc's body, a commit
+    message or a request for help."""
+    if word.startswith("-") or any(c in word for c in "./\\="):
         return None
-    verb = word.split("-", 1)[0].lower()
+    if ":" in word:
+        if not colons or not _TOPIC_VERB.fullmatch(word):
+            return None
+        verb = word.rsplit(":", 1)[-1].split("-", 1)[0]
+    elif "-" in word:
+        verb = word.split("-", 1)[0].lower()
+    else:
+        return None
     return own.get(verb) or EFFECT_WORDS.get(verb)
 
 
-def _ontology_risk(segment):
+_TOPIC_VERB = re.compile(r"[a-z][a-z0-9-]*(?::[a-z][a-z0-9-]*)+")
+# A verb word joined with `-` or `:`, whole: not `'x-api-key:` (a header in
+# a quoted request) or `secrets:` (a word in prose).
+_JOINED_WORD = re.compile(r"[a-z0-9]+(?:[-:][a-z0-9]+)+", re.I)
+
+
+def _joined_words_name_a_secret(word):
+    """Whether a bare word joined with `-` or `:` names a credential in one
+    of its parts: `print-access-token`, `get-login-password`, `auth:token`.
+    Read only for the tools in TOOL_REACH, whose verbs are spelled so; a
+    plain lowercase name elsewhere (`token-bucket.js`, a `fix-token-expiry`
+    branch) is not split (2026-12-03 review)."""
+    if not _JOINED_WORD.fullmatch(word):
+        return False
+    return _words_name_a_secret([p for p in re.split(r"[-:]", word.lower()) if p])
+
+
+# A tool's own spelling for printing a credential, which no word in
+# SECRET_WORDS names: SSM's `--with-decryption`, kubectl's `config view
+# --raw` (the client keys and tokens, unredacted), 1Password's `op read`,
+# and npm's registry login read back by its key. Each read MEDIUM beside
+# `gh auth token`'s HIGH (2026-12-03 review).
+_NPM_LOGIN_KEY = re.compile(r"(?:^|[:/])_(?:authtoken|auth|password)$", re.I)
+
+
+def _spelling_words(args):
+    """The words a command is spelled with: not options, and not the word
+    an option takes (`-n token-service` names a namespace, not a verb)."""
+    kept, after_option = [], False
+    for word in args:
+        if word.startswith("-"):
+            after_option = "=" not in word
+            continue
+        if not after_option:
+            kept.append(word)
+        after_option = False
+    return kept
+
+
+def _prints_a_credential(tool, words):
+    args = words[1:]
+    if tool == "aws":
+        return any(w.split("=", 1)[0] == "--with-decryption" for w in args)
+    if tool in ("kubectl", "oc"):
+        return any(args[i:i + 2] == ["config", "view"] for i in range(len(args))) and any(
+            w == "--raw" or w.startswith("--raw=") for w in args)
+    if tool == "op":
+        verbs = [w for w in args if not w.startswith("-")]
+        return verbs[:1] == ["read"]
+    if tool in ("npm", "pnpm", "yarn"):
+        return any(args[i:i + 2] == ["config", "get"] for i in range(len(args))) and any(
+            _NPM_LOGIN_KEY.search(_QUOTING.sub("", w)) for w in args)
+    return False
+
+
+def _ontology_risk(segment, verbs_in_words=True):
     """The effect this segment names, or None when it names none.
 
     Judged by vocabulary and reach, never by whether the binary is
     recognised — an unknown tool with a known verb is exactly the case the
     recognition tables cannot reach (`terraform destroy`, `rclone sync`).
     Returns ``(rule_id, Risk)`` for classify_bash to bump, so it can only
-    push a tier up.
+    push a tier up. ``verbs_in_words`` off reads no topic:verb and no
+    credential printed by a tool's verb: for a line in a heredoc's body or
+    a commit message, which is text, not a command.
     """
     words = _tokens(segment)
     if not words:
         return None
     tool = os.path.basename(words[0]).lower()
+    # `eas env:delete --help` deletes nothing.
+    colons = verbs_in_words and not any(w in ("--help", "-h", "help") for w in words[1:])
     reach = TOOL_REACH.get(tool, Reach.PROJECT)
     # An absolute root argument means the blast radius is the machine, not
     # the project — `find / -delete` is not `find . -delete`.
@@ -1054,14 +1146,24 @@ def _ontology_risk(segment):
     for word in words[1:]:
         named = own.get(word.lower()) or EFFECT_WORDS.get(word.lower()) or EFFECT_FLAGS.get(word)
         if named is None:
-            named = _joined_verb(word, own)
+            named = _joined_verb(word, own, colons)
         if isinstance(named, tuple):
             named, further = named
             reach = max(reach, further)
         if named is not None:
             effect = named if effect is None else max(effect, named)
 
-    secret = any(_names_a_secret(w) for w in words[1:])
+    secret = (any(_names_a_secret(w) for w in words[1:])
+              # `security` has its own reading, by the flags that print
+              # the secret (CREDENTIAL_READS): `find-identity` and
+              # `list-keychains` print none.
+              # A joined verb is a word the command is spelled with
+              # (`gcloud auth print-access-token`), never an option's value,
+              # which is often a name (`-n token-service`).
+              or (verbs_in_words and tool in TOOL_REACH and tool != "security"
+                  and any(_joined_words_name_a_secret(w)
+                          for w in _spelling_words(words[1:])))
+              or (verbs_in_words and _prints_a_credential(tool, words)))
     if effect is None and not secret:
         return None
     if effect is None:
@@ -1704,13 +1806,24 @@ def _rm_risk(segment):
         return None
     flags, targets = match.group(1) or "", match.group(2) or ""
     recursive = bool(RM_RECURSIVE.search(flags))
-    for target in targets.split():
-        if target.startswith("-"):
+    for written in targets.split():
+        if written.startswith("-"):
             continue
-        if (CATASTROPHIC_TARGETS.match(_unquoted(target))
-                or CATASTROPHIC_TARGETS.match(_reached_path(target).rstrip("/") or "/")
-                or _is_home(target)):
-            return ("rm-catastrophic", Risk.CRITICAL)
+        # The words the shell makes of a brace: `{~,/x}` is `~ /x`, and
+        # `~/{a,..}` names the folder of every home (2026-12-03 review).
+        # More than anyone would read, from home or the root, is unread.
+        spellings = [written]
+        if "{" in written and "," in written:
+            spellings = _brace_spellings(written)
+            if spellings is None:
+                if written.lstrip("'\"").startswith(("~", "$", "/", "{")):
+                    return ("rm-catastrophic", Risk.CRITICAL)
+                spellings = [written]
+        for target in spellings:
+            if (CATASTROPHIC_TARGETS.match(_unquoted(target))
+                    or CATASTROPHIC_TARGETS.match(_reached_path(target).rstrip("/") or "/")
+                    or _is_home(target)):
+                return ("rm-catastrophic", Risk.CRITICAL)
     if recursive:
         return ("rm-recursive", Risk.HIGH)
     return ("rm-file", Risk.MEDIUM)
@@ -1719,12 +1832,17 @@ def _rm_risk(segment):
 # Config keys whose value is a program git runs later.
 _GIT_CONFIG_RUNS = re.compile(
     r"(^|\s)(core\.(pager|fsmonitor|sshcommand|hookspath|editor|askpass|gitproxy)"
-    r"|pager\.\S+|(diff|merge)\.\S+\.(command|cmd|textconv|driver)"
+    r"|pager\.\S+|(diff|merge)\.\S+\.(command|cmd|textconv|driver)|diff\.external"
+    r"|(diff|merge)tool\.\S+\.cmd"
     r"|filter\.\S+\.(clean|smudge|process)|sequence\.editor|credential\.helper"
     r"|gpg\.(\S+\.)?program|uploadpack\.packobjectshook"
     # Another config file, with any of the above in it, read from then on
     # (2026-11-21 review: MEDIUM beside core.hooksPath's HIGH).
     r"|include\.path|includeif\.\S+\.path)(\s|$)", re.I)
+# Of those, the ones whose value is a place programs come from, not a
+# command line to read: a folder of hooks, another config file.
+_GIT_CONFIG_PROGRAM_PLACES = re.compile(
+    r"^(core\.hookspath|include\.path|includeif\.\S+\.path)$", re.I)
 # A long option of git's that names a program it runs, by any start git
 # takes for it: `--upl=/tmp/x.sh` is `--upload-pack` (2026-11-21 review).
 _GIT_RUNS_OPTIONS = ("upload-pack", "receive-pack", "exec", "ext-diff")
@@ -1754,8 +1872,39 @@ def _is_scratch_folder(folder):
     return bool(TEMP_ROOT.match(plain) or SCRATCH_PATH.search("/" + plain.lstrip("./") + "/"))
 
 
+def _outside_the_repository(value):
+    """Whether a hooks folder or config file a setting names lies outside
+    the repository. One inside it (`.husky`, as husky sets it) holds the
+    repository's own hooks, which its own scripts run anyway; /dev/null
+    (NUL on Windows) is no folder, and turns hooks off."""
+    place = value.strip("'\"")
+    if not place or place in ("/dev/null", "NUL"):
+        return False
+    relative = not (place[:1] in "/~$\\" or place[1:2] == ":")
+    return not (relative and ".." not in place.replace("\\", "/").split("/"))
+
+
 def _git_risk(segment):
-    """Classify a ``git`` invocation by subcommand."""
+    """Classify a ``git`` invocation by subcommand, and by the settings it
+    gives for this one run: one that names a place programs come from (a
+    hooks folder, another config file) is HIGH, as `git config` storing it
+    is. `git -c core.hooksPath=/tmp/h commit` read MEDIUM (2026-12-03
+    review); a setting that is a command line is read in its own right
+    (_carried)."""
+    found = _git_risk_by_subcommand(segment)
+    if found is None or found[1] >= Risk.HIGH:
+        return found
+    try:
+        words = shlex.split(segment)
+    except ValueError:
+        words = [w.strip("'\"") for w in segment.split()]
+    if any(_GIT_CONFIG_PROGRAM_PLACES.match(key) and _outside_the_repository(value)
+           for key, value in _git_settings(words)):
+        return ("git-config-names-a-program", Risk.HIGH)
+    return found
+
+
+def _git_risk_by_subcommand(segment):
     match = GIT_RE.search(segment)
     if not match:
         return None
@@ -1959,20 +2108,18 @@ _IFS = re.compile(r"\$\{?IFS\}?")
 _XARGS_VALUE_FLAGS = frozenset("-n -I -L -P -d -E -s -a".split())
 
 
-# Git settings whose value is a command git runs: `git -c core.fsmonitor=…
-# status` runs it (2026-12-02 review). An alias or a credential helper
-# runs only when its value starts with `!`.
-_GIT_COMMAND_SETTINGS = frozenset((
-    "core.fsmonitor", "core.sshcommand", "core.pager", "core.editor",
-    "diff.external", "sequence.editor", "gpg.program", "core.askpass"))
+# Git settings whose value is a command git runs are those of
+# _GIT_CONFIG_RUNS, one list for `git config` and for a setting given for
+# one run: `git -c core.fsmonitor=… status` runs it (2026-12-02 review),
+# and so do `diff.x.textconv` and `merge.x.driver`, which a list of its
+# own here did not have (2026-12-03 review). An alias or a credential
+# helper runs only when its value starts with `!`.
 _GIT_COMMAND_ENV = frozenset((
     "GIT_SSH_COMMAND", "GIT_SSH", "GIT_EXTERNAL_DIFF", "GIT_PAGER",
     "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_ASKPASS"))
 _AWKS = frozenset(("awk", "gawk", "mawk", "nawk"))
 _VIMS = frozenset(("vim", "vi", "nvim", "view", "ex", "vimdiff"))
 _AWK_SYSTEM = re.compile(r"\bsystem\s*\(\s*(?:\"((?:[^\"\\\\]|\\\\.)*)\")?")
-# The lead words _carried reads a carried command for.
-_CARRIERS = frozenset(("git", "trap")) | _AWKS | _VIMS
 # shlex's whitespace, narrower than str.split()'s.
 _SHLEX_SPACE = re.compile(r"[ \t\r\n]")
 
@@ -1990,6 +2137,173 @@ def _may_carry(text):
         if os.path.basename(first).lower() in _CARRIERS:
             return True
     return False
+
+
+def _git_settings(words):
+    """Every setting a git line gives for this one run, as (key, value):
+    `-c key=value` before the subcommand, and the environment's
+    GIT_CONFIG_COUNT pairs (GIT_CONFIG_KEY_n with GIT_CONFIG_VALUE_n) and
+    GIT_CONFIG_PARAMETERS, which git reads the same way. Only `-c` was
+    read, so `GIT_CONFIG_KEY_0=alias.zz GIT_CONFIG_VALUE_0='!rm -rf ~'
+    git zz` read MEDIUM (2026-12-03 review). ``words`` are shell words,
+    the line's assignments first."""
+    env, i = {}, 0
+    while i < len(words) and ENV_ASSIGN.match(words[i] + " "):
+        name, _, value = words[i].partition("=")
+        env[name] = value
+        i += 1
+    settings = []
+    for name, key in env.items():
+        number = name[len("GIT_CONFIG_KEY_"):] if name.startswith("GIT_CONFIG_KEY_") else ""
+        if number.isdigit():
+            settings.append((key, env.get("GIT_CONFIG_VALUE_" + number, "")))
+    if env.get("GIT_CONFIG_PARAMETERS"):
+        try:
+            given = shlex.split(env["GIT_CONFIG_PARAMETERS"])
+        except ValueError:
+            given = env["GIT_CONFIG_PARAMETERS"].replace("'", "").split()
+        settings += [tuple(item.partition("=")[::2]) for item in given]
+    rest = words[i:]
+    if rest and os.path.basename(rest[0]).lower() == "git":
+        j = 1
+        while j < len(rest) and rest[j].startswith("-"):
+            if rest[j] == "-c" and j + 1 < len(rest):
+                settings.append(tuple(rest[j + 1].partition("=")[::2]))
+                j += 2
+                continue
+            j += 2 if rest[j] in ("-C", "--git-dir", "--work-tree", "--namespace") else 1
+    return settings
+
+
+def _git_setting_runs(key, value):
+    """The command a git setting runs, or None: a `!` alias or credential
+    helper, or any key of _GIT_CONFIG_RUNS whose value is a command line."""
+    key = key.lower()
+    if not value:
+        return None
+    if key.startswith(("alias.", "credential")):
+        return value[1:] if value.startswith("!") else None
+    if _GIT_CONFIG_RUNS.search(key) and not _GIT_CONFIG_PROGRAM_PLACES.match(key):
+        return value
+    return None
+
+
+def _ext_command(url):
+    """The command git's `ext::` transport runs for ``url``: words split at
+    a bare space, `% ` a space inside one, `%%` a percent sign. `git
+    ls-remote 'ext::sh -c rm% -rf% ~'` runs `sh -c 'rm -rf ~'`, and read
+    MEDIUM (2026-12-03 review)."""
+    body, args, word, i = url[len("ext::"):], [], "", 0
+    while i < len(body):
+        c = body[i]
+        if c == "%" and i + 1 < len(body):
+            following = body[i + 1]
+            word += {" ": " ", "%": "%"}.get(following, c + following)
+            i += 2
+            continue
+        if c == " ":
+            if word:
+                args.append(word)
+            word = ""
+        else:
+            word += c
+        i += 1
+    if word:
+        args.append(word)
+    return " ".join(shlex.quote(a) for a in args)
+
+
+# git grep's short options that take a value, the rest of their cluster or
+# the next word; `-O` takes its pager only attached.
+_GIT_GREP_VALUE_LETTERS = frozenset("ABCefm")
+
+
+def _git_grep_pager(args):
+    """The pager `git grep -O<pager>` or `--open-files-in-pager=<pager>`
+    opens each file with: a command (2026-12-03 review)."""
+    found, j = [], 0
+    while j < len(args):
+        arg = args[j]
+        j += 1
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            name, equals, value = arg[2:].partition("=")
+            if name and equals and "open-files-in-pager".startswith(name) and value:
+                found.append(value)
+        elif arg.startswith("-") and len(arg) > 1:
+            letters = arg[1:]
+            for k, letter in enumerate(letters):
+                if letter == "O":
+                    if letters[k + 1:]:
+                        found.append(letters[k + 1:])
+                    break
+                if letter in _GIT_GREP_VALUE_LETTERS:
+                    j += 1 if k == len(letters) - 1 else 0
+                    break
+    return found
+
+
+# ssh's settings whose value is a command run here, on this machine. A
+# LocalCommand needs PermitLocalCommand, which the same line can give.
+_SSH_LOCAL_COMMANDS = frozenset(("proxycommand", "localcommand", "knownhostscommand"))
+_SSH_SETTING = re.compile(r"\s*([A-Za-z]+)\s*(?:=\s*|\s+)(.*)", re.S)
+# The short options of ssh, scp and sftp that take a value; scp's and
+# sftp's -S names a program that stands in for ssh.
+_SSH_LIKE_VALUE_LETTERS = {"ssh": "bcDEeFIiJLlmOopQRSWwB", "scp": "cDFiJloPSX",
+                           "sftp": "BbcDFiJloPRSsX"}
+# man's options that take a value; -P is its pager, run through the shell.
+_MAN_VALUE_LETTERS = "MPSmp"
+# The lead words _carried reads a carried command for.
+_CARRIERS = (frozenset(("git", "trap", "man")) | _AWKS | _VIMS
+             | frozenset(_SSH_LIKE_VALUE_LETTERS))
+
+
+def _option_values(args, letters, wanted):
+    """The values a getopt line gives the short options in ``wanted``: a
+    cluster's first value-taking letter takes the rest of it, or the next
+    word."""
+    found, j = [], 0
+    while j < len(args):
+        arg = args[j]
+        j += 1
+        if arg == "--":
+            break
+        # ssh reads options after the host as well, so a word that is not
+        # one does not end them.
+        if not arg.startswith("-") or arg.startswith("--") or len(arg) < 2:
+            continue
+        cluster = arg[1:]
+        taking = next((n for n, c in enumerate(cluster) if c in letters), None)
+        if taking is None:
+            continue
+        value = cluster[taking + 1:]
+        if not value and j < len(args):
+            value = args[j]
+            j += 1
+        if cluster[taking] in wanted and value:
+            found.append((cluster[taking], value))
+    return found
+
+
+def _ssh_runs_here(lead, args):
+    """The commands an ssh, scp or sftp line runs on this machine: its
+    ProxyCommand, LocalCommand or KnownHostsCommand, and scp's and sftp's
+    `-S` program. `ssh -o ProxyCommand='rm -rf ~' host` read MEDIUM
+    (2026-12-03 review)."""
+    out = []
+    for letter, value in _option_values(args, _SSH_LIKE_VALUE_LETTERS[lead], "oS"):
+        if letter == "S":
+            if lead != "ssh":
+                out.append(value)
+            continue
+        # `Key=value`, `Key value` and `Key = value`, as ssh_config takes them.
+        setting = _SSH_SETTING.match(value)
+        if setting and setting.group(1).lower() in _SSH_LOCAL_COMMANDS:
+            command = setting.group(2).strip()
+            if command and command.lower() != "none":
+                out.append(command)
+    return out
 
 
 def _carried(segment):
@@ -2011,29 +2325,41 @@ def _carried(segment):
     except ValueError:
         words = [w.strip("'\"") for w in text.split()]
     out = []
+    for key, value in _git_settings(words):
+        command = _git_setting_runs(key, value)
+        if command:
+            out.append(command)
+        if value.startswith("ext::"):
+            out.append(_ext_command(value))
+    pagers = {}
     while words and ENV_ASSIGN.match(words[0] + " "):
         name, _, value = words.pop(0).partition("=")
         if name in _GIT_COMMAND_ENV and value:
             out.append(value)
+        if name in ("MANPAGER", "PAGER") and value:
+            pagers[name] = value
     if not words:
         return out
     lead = os.path.basename(words[0]).lower()
     rest = words[1:]
+    # man runs its pager through the shell, and git runs $PAGER as its own.
+    if lead == "man":
+        out += list(pagers.values())
+        out += [value for _, value in _option_values(rest, _MAN_VALUE_LETTERS, "P")]
+        out += [w.split("=", 1)[1] for w in rest if w.startswith("--pager=")]
+        out += [rest[j + 1] for j in range(len(rest) - 1) if rest[j] == "--pager"]
+    elif lead == "git" and "PAGER" in pagers:
+        out.append(pagers["PAGER"])
+    if lead in _SSH_LIKE_VALUE_LETTERS:
+        out += _ssh_runs_here(lead, rest)
     if lead == "git":
         i = 0
         while i < len(rest) and rest[i].startswith("-"):
-            flag = rest[i]
-            if flag == "-c" and i + 1 < len(rest):
-                key, _, value = rest[i + 1].partition("=")
-                key = key.lower()
-                if key in _GIT_COMMAND_SETTINGS and value:
-                    out.append(value)
-                elif (key.startswith("alias.") or key.startswith("credential")) and value.startswith("!"):
-                    out.append(value[1:])
-                i += 2
-                continue
-            i += 2 if flag in ("-C", "--git-dir", "--work-tree", "--namespace") else 1
+            i += 2 if rest[i] in ("-c", "-C", "--git-dir", "--work-tree", "--namespace") else 1
         sub, args = (rest[i], rest[i + 1:]) if i < len(rest) else ("", [])
+        out += [_ext_command(arg) for arg in args if arg.startswith("ext::")]
+        if sub == "grep":
+            out += _git_grep_pager(args)
         if sub == "submodule" and args[:1] == ["foreach"]:
             command = [a for a in args[1:] if a not in ("--recursive", "-q", "--quiet")]
             if command:
@@ -2101,6 +2427,10 @@ def _unwrapped(segment):
     lead = os.path.basename(words[0]).lower()
     if lead == "eval":
         return " ".join(words[1:]).strip("'\"") or None
+    if lead == "env":
+        split = _env_split_string(text)
+        if split is not None:
+            return split
     if lead in _SHELL_KEYWORDS:
         return " ".join(words[1:]) or None
     if lead in _SHELLS:
@@ -2136,6 +2466,53 @@ def _unwrapped(segment):
         # Skip the wrapper's own options and arguments: `nice -n 5`,
         # `timeout -s KILL 5`, `env -i A=b`.
         return " ".join(_after_wrapper_options(lead, words[1:])) or None
+    return None
+
+
+# env's short options that take a value other than -S's.
+_ENV_VALUE_LETTERS = "uCPa"
+
+
+def _env_split_string(text):
+    """The line `env -S` runs: its string, split as words, then whatever
+    follows. Attached (`-S"rm -rf ~"`), in a cluster (`-iS…`) and as
+    `--split-string=` too; only the separate `-S 'rm -rf ~'` was read
+    (2026-12-03 review). None when there is no -S."""
+    try:
+        words = shlex.split(text)
+    except ValueError:
+        return None
+    while words and ENV_ASSIGN.match(words[0] + " "):
+        words.pop(0)
+    j = 1
+    while j < len(words):
+        word = words[j]
+        j += 1
+        if word == "-" or (not word.startswith("-") and "=" in word):
+            continue
+        if word == "--" or not word.startswith("-"):
+            return None
+        script = None
+        if word.startswith("--"):
+            name, equals, value = word[2:].partition("=")
+            if name and "split-string".startswith(name):
+                if equals:
+                    script = value
+                elif j < len(words):
+                    script, j = words[j], j + 1
+        else:
+            letters = word[1:]
+            for k, letter in enumerate(letters):
+                if letter == "S":
+                    script = letters[k + 1:]
+                    if not script and j < len(words):
+                        script, j = words[j], j + 1
+                    break
+                if letter in _ENV_VALUE_LETTERS:
+                    j += 1 if k == len(letters) - 1 else 0
+                    break
+        if script is not None:
+            return " ".join([script] + [shlex.quote(w) for w in words[j:]]).strip() or None
     return None
 
 
@@ -2857,10 +3234,15 @@ def _classify_bash(command, _depth, fragment=False):
     if any(("$" in segment or "printenv" in segment) and _reveals_a_keyed_variable(segment)
            for segment in _segments(_without_heredoc_bodies(command, quoted_only=True))):
         bump("secret-variable", Risk.HIGH)
+    # The segments the shell runs as commands: not a heredoc's body, and not
+    # the lines of a quoted string such as a commit message. The rest are
+    # still read, as they always were, but not for a verb in a word.
+    commands = set(_segments(_one_line_strings(_without_heredoc_bodies(command))))
     folder = None
     for segment in _segments(command):
         if segment.strip() in ("}", ")"):
             continue  # the closing half of a group split at its `;`
+        is_command = segment in commands
         folder = _folder_after(segment, folder)
         inner = _unwrapped(segment)
         if inner is not None and inner.strip() != segment.strip():
@@ -2929,7 +3311,7 @@ def _classify_bash(command, _depth, fragment=False):
         # The effect the words name, before any table gets to recognise the
         # binary. bump() takes the maximum, so a recognition table below can
         # no longer talk this back down to SAFE.
-        named_effect = _ontology_risk(segment)
+        named_effect = _ontology_risk(segment, verbs_in_words=is_command)
         if named_effect is not None:
             bump(*named_effect)
 
@@ -5048,7 +5430,9 @@ ARCHIVE_ASK_OUTPUT = {"hookSpecificOutput": {
 # Claude Code runs UserPromptSubmit for a message another session puts in a
 # session's inbox too, with its exact text, and a "block" there keeps it from
 # Claude altogether (seen 2026-12-02, 2.1.333). So a message marked as the
-# wearer's (it opens with the watch sign, or the long form's opener) passes
+# wearer's (the watch sign or the long form's opener, after any space or a
+# line above it, the reading the wrist's thread uses too:
+# tapproval_wire.looks_like_wrist, 2026-12-03) passes
 # only when the relay wrote exactly that message down for this session a
 # moment ago (tapproval_wire.wrist_sent_take), and Claude is told beside it
 # that Tapproval checked it. Any other such message is stopped, and so is
