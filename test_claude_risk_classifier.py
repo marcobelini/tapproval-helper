@@ -29637,6 +29637,25 @@ class TestASessionCanBeStoppedFromTheWrist:
         assert watch_relay._wrist_runs(self.SID, ours=[(8, self.wrist_run(self.SID))]) == [8]
         assert watch_relay._wrist_runs(self.SID, ours=[(9, self.wrist_run("other"))]) == []
 
+    def test_a_wrist_reply_is_found_on_windows_where_its_words_keep_their_quotes(
+            self, monkeypatch):
+        """Review, 2026-12-03: Windows keeps a command line as the program
+        was handed it, and Python's Popen puts quotes round every word with
+        a space in it, so the line read `--append-system-prompt "This run…`
+        and Stop never found a wrist reply there."""
+        monkeypatch.setattr(watch_relay._host, "native_windows", lambda: True)
+
+        def started(sid, *rest):
+            return subprocess.list2cmdline(
+                [r"C:\Users\u\.local\bin\claude.exe", "--resume", sid,
+                 "--settings", watch_relay.BRIEF_REPLY_SETTINGS] + list(rest))
+        rules = ["--append-system-prompt", watch_relay.WRIST_RUN_RULES]
+        reply = started(self.SID, *rules, "-p", "--", 'what "is" left in C:\\dir\\')
+        assert watch_relay._wrist_runs(self.SID, ours=[(8, reply)]) == [8]
+        assert watch_relay._wrist_runs(self.SID, ours=[
+            (7, started(self.SID, "--append-system-prompt", "be terse", "-p")),
+            (9, started("other", *rules, "-p", "--", "hi"))]) == []
+
     def test_a_terminal_session_alone_is_never_signalled(self, stage):
         start, arrange = stage
         live = start()
@@ -32460,7 +32479,7 @@ class TestEveryHostHasItsOwnWindows:
         body = inspect.getsource(watch_relay._ensure_running)
         assert "_rename_old_login_file()" in body
 
-    def _session(self, tmp_path, monkeypatch, claude):
+    def _session(self, tmp_path, monkeypatch, claude, text="it's a&calc $(x)"):
         monkeypatch.setattr(watch_dashboard, "live_sessions", lambda: {})
         monkeypatch.setattr(watch_relay.shutil, "which", lambda _n: claude)
         monkeypatch.setattr(watch_relay, "signed_in", lambda **_: True)
@@ -32470,7 +32489,7 @@ class TestEveryHostHasItsOwnWindows:
         monkeypatch.setattr(watch_relay._host, "open_terminal",
                             lambda posix, ps: opened.append(ps) or (True, ""))
         root = TestNewSessionFromTheWatch._projects(None, tmp_path)
-        status = watch_relay.start_session(str(tmp_path / "acme"), "it's a&calc $(x)",
+        status = watch_relay.start_session(str(tmp_path / "acme"), text,
                                            projects_dir=root, platform="win32")
         return status, opened
 
@@ -32484,10 +32503,100 @@ class TestEveryHostHasItsOwnWindows:
         status, opened = self._session(tmp_path, monkeypatch, r"C:\Users\x\claude.exe")
         assert status == "started"
         assert opened[0].endswith(
-            "Set-Location -LiteralPath %s -ErrorAction Stop; & 'C:\\Users\\x\\claude.exe' "
-            "'--settings' %s '--' 'it''s a&calc $(x)'" % (
-                tapproval_host.powershell_literal(str(tmp_path / "acme")),
-                tapproval_host.powershell_literal(watch_relay.BRIEF_REPLY_SETTINGS)))
+            "Set-Location -LiteralPath %s -ErrorAction Stop; "
+            "$start = New-Object System.Diagnostics.ProcessStartInfo; "
+            "$start.FileName = 'C:\\Users\\x\\claude.exe'; "
+            "$start.Arguments = '--settings \"{\\\"outputStyle\\\": \\\"Concise\\\"}\" -- "
+            "\"it''s a&calc $(x)\"'; $start.UseShellExecute = $false; "
+            "$start.WorkingDirectory = $PWD.ProviderPath; "
+            "[System.Diagnostics.Process]::Start($start).WaitForExit()" % (
+                tapproval_host.powershell_literal(str(tmp_path / "acme"))))
+        assert " & " not in opened[0]
+
+    @staticmethod
+    def as_a_program_gets_it(call):
+        """The words a program receives from `powershell_call`'s PowerShell:
+        its two literals read back; joined as .NET Framework's Process
+        joins FileName and Arguments (the program in quotes, a space, the
+        arguments as they are); split as the program's C runtime splits
+        it. No PowerShell re-quotes `Arguments`: GitHub's windows-latest
+        proves that on Windows PowerShell 5.1 (the test below)."""
+        quotes = "'\u2018\u2019\u201a\u201b"
+        literals, i = [], 0
+        shape = []
+        while i < len(call):
+            if call[i] not in quotes:
+                shape.append(call[i])
+                i += 1
+                continue
+            i, word = i + 1, []
+            while not (call[i] in quotes and call[i + 1:i + 2] != call[i]):
+                word.append(call[i])
+                i += 2 if call[i] in quotes else 1
+            literals.append("".join(word))
+            shape.append("%s")
+            i += 1
+        assert "".join(shape) == (
+            "$start = New-Object System.Diagnostics.ProcessStartInfo; "
+            "$start.FileName = %s; $start.Arguments = %s; "
+            "$start.UseShellExecute = $false; "
+            "$start.WorkingDirectory = $PWD.ProviderPath; "
+            "[System.Diagnostics.Process]::Start($start).WaitForExit()")
+        program, arguments = literals
+        line = '"%s"' % program + (" " + arguments if arguments else "")
+        return tapproval_host.split_command_line(line, windows=True)
+
+    def test_windows_claude_gets_the_settings_and_the_wearers_words_whole(
+            self, tmp_path, monkeypatch):
+        """Review, 2026-12-03: Windows PowerShell 5.1 rebuilds a program's
+        command line wrongly, so claude.exe read `{outputStyle: Concise}`,
+        which is not JSON, and lost every " the wearer said; GitHub's
+        windows-latest then showed a sentence with quotes and a spaced
+        path arriving as eleven words (2026-12-04)."""
+        text = ('say "hi" to C:\\dir\\ and "C:\\dir with space\\" \\"x\\ '
+                "it's \u2018q\u2019 \u00e6\u00f8\u00e5 \u231a a&b $(x) \\")
+        status, opened = self._session(tmp_path, monkeypatch, r"C:\Users\x\claude.exe", text)
+        assert status == "started"
+        call = opened[0].split("-ErrorAction Stop; ", 1)[1]
+        assert self.as_a_program_gets_it(call) == [
+            r"C:\Users\x\claude.exe", "--settings", watch_relay.BRIEF_REPLY_SETTINGS, "--", text]
+
+    @pytest.mark.parametrize("words", [
+        ["p", "", "a b", 'say "hi"', "C:\\dir\\", "C:\\dir with space\\", '\\"x\\',
+         "\t", "\u00e6\u00f8\u00e5 \u2018q\u2019 \u231a", "--", "--%", "'", "a\nb\\"],
+        ['C:\\Program Files\\it\'s\\claude.exe', 'say "hi" to "C:\\a b\\" \\"x\\ \\'],
+        ["p"],
+    ])
+    def test_a_powershell_call_hands_each_word_over_whole(self, words):
+        assert self.as_a_program_gets_it(tapproval_host.powershell_call(words)) == words
+
+    def test_windows_powershell_hands_a_real_program_its_words_whole(self, tmp_path):
+        """Where Windows PowerShell is (Windows, GitHub's windows-latest),
+        run as the new-session window runs it (`-EncodedCommand`, after
+        `Set-Location`): a real program, Python here, gets every word as
+        it went in and starts in that location. The `&` form failed here
+        on 2026-12-04: the wearer's sentence arrived as eleven words."""
+        shell = shutil.which("powershell.exe")
+        if not shell:
+            pytest.skip("no Windows PowerShell on this host")
+        place = tmp_path / "it's a [place]"
+        place.mkdir()
+        record = tmp_path / "argv.json"
+        words = ["--settings", watch_relay.BRIEF_REPLY_SETTINGS, "--",
+                 'say "hi" to C:\\dir\\ and "C:\\a b\\" \\"x\\ it\'s \u00e6\u00f8\u00e5 \u231a '
+                 "a&b $(x) %PATH% !x! \\", "", "--%", "a\tb"]
+        code = ("import json, os, sys; open(%r, 'w', encoding='utf-8').write("
+                "json.dumps([os.getcwd()] + sys.argv[1:]))" % str(record))
+        script = "Set-Location -LiteralPath %s -ErrorAction Stop; %s" % (
+            tapproval_host.powershell_literal(str(place)),
+            tapproval_host.powershell_call([sys.executable, "-c", code] + words))
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        done = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-EncodedCommand",
+                               encoded], capture_output=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        got = json.loads(record.read_text(encoding="utf-8"))
+        assert os.path.samefile(got[0], str(place)), got[0]
+        assert got[1:] == words
 
     def test_windows_sheds_the_claude_apps_settings_by_family(self, tmp_path, monkeypatch):
         """#1672 on Windows: the new window drops whole families of the
@@ -32499,6 +32608,37 @@ class TestEveryHostHasItsOwnWindows:
         for family in ("CLAUDE_CODE_HARBOR_KITE*", "CLAUDE_CODE_HOST_*"):
             assert "Remove-Item -ErrorAction SilentlyContinue Env:%s;" % family in head
         assert "Env:CLAUDECODE;" in head
+
+    @pytest.mark.parametrize("line, words", [
+        # Microsoft's own table for the C runtime's rules, after a program.
+        ('p "a b c" d e', ["p", "a b c", "d", "e"]),
+        (r'p "ab\"c" "\\" d', ["p", 'ab"c', "\\", "d"]),
+        (r'p a\\\b d"e f"g h', ["p", r"a\\\b", "de fg", "h"]),
+        (r'p a\\\"b c d', ["p", r'a\"b', "c", "d"]),
+        (r'p a\\\\"b c" d e', ["p", r"a\\b c", "d", "e"]),
+        ('p a"b"" c d', ["p", 'ab" c d']),
+        # The program: to the next quote, its backslashes as they stand.
+        (r'"C:\Program Files\x\claude.exe" --resume  id ""',
+         [r"C:\Program Files\x\claude.exe", "--resume", "id", ""]),
+        (r"C:\x\claude.exe\ -p", [r"C:\x\claude.exe" + "\\", "-p"]),
+    ])
+    def test_a_windows_command_line_splits_as_its_program_reads_it(self, line, words):
+        assert tapproval_host.split_command_line(line, windows=True) == words
+
+    @pytest.mark.parametrize("argv", [
+        [r"C:\Users\u\claude.exe", "--settings", '{"outputStyle": "Concise"}'],
+        ["p", "", "a b", 'say "hi"', "C:\\dir\\", "C:\\dir with space\\",
+         '\\"x\\', "\t", "\u00e6\u00f8\u00e5 \u2018q\u2019 \u231a", "--"],
+    ])
+    def test_a_windows_command_line_gives_back_the_words_popen_wrote(self, argv):
+        """subprocess.list2cmdline is how Popen writes a list on Windows."""
+        line = subprocess.list2cmdline(argv)
+        assert tapproval_host.split_command_line(line, windows=True) == argv
+
+    def test_a_posix_command_line_splits_as_a_shell_reads_it(self):
+        assert tapproval_host.split_command_line(
+            "claude --settings '{\"a\": 1}' \"it's\" a\\ b", windows=False) == [
+            "claude", "--settings", '{"a": 1}', "it's", "a b"]
 
     def test_a_powershell_literal_comes_back_as_it_went_in(self, tmp_path):
         """Run where PowerShell is (Windows; pwsh on other runners): the
