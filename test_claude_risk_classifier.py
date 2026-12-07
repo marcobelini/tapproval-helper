@@ -1759,7 +1759,8 @@ class TestCardFacts:
         foot = foot[:foot.index("case .sends")]
         assert "case .answers: EmptyView()" in foot
         row = cards[cards.index("struct CardRow"):cards.index("struct CardAnswerControls")]
-        assert "Text(card.drawnHeadline)" in row, "the thread's card lost its headline"
+        assert "card.drawnHeadline" in row and "card.approvalHeading" in row, \
+            "the thread's card lost its question or descriptive approval heading"
         assert ".lineLimit(" not in row and ".truncationMode(" not in row, \
             "the thread's card cuts its words"
         facts = cards[cards.index("struct FactLines"):cards.index("struct CardDetail")]
@@ -1856,27 +1857,18 @@ class TestCardFacts:
         assert header.count("jumpButton(proxy)") == 3
 
     @pytest.mark.private_layout
-    def test_a_permission_card_answers_on_the_first_screen_from_42_mm(self):
-        """Design proposal 3 (owner, 2026-11-25): a plain permission card
-        says what it needs in less room, so Deny and Allow show without
-        scrolling on 42 mm and up; what was cut above the answers is said
-        in full below them. 40 mm keeps the whole text: there a CRITICAL
-        command cut to "git push --force o…" hid where it pushed."""
+    def test_permission_cards_keep_full_text_above_persistent_answers(self):
+        """Owner's 2026-12-07 layout: all faces retain the exact request,
+        with binary answers outside its scroll. Plans keep their own flow.
+        Native UI tests check geometry and actual taps at XXL."""
         swift = Path(__file__).with_name("WatchApp").joinpath(
             "Tapproval", "Cards.swift").read_text()
-        detail = swift[swift.index("struct CardDetail"):]
-        tight = detail[detail.index("private var tight: Bool"):]
-        tight = tight[:tight.index("\n    }\n")]
-        for kept in ("card.isQuestion", "card.isHandoff", "card.planSource", "card.facts"):
-            assert kept in tight, f"{kept} no longer keeps the full layout"
-        assert "screenBounds.height >= 200" in tight, "40 mm lost its full text"
-        body = detail[detail.index("    var body: some View {"):]
-        assert "tightTop(proxy)" in body
-        assert "if tight && (headlineCut || commandCut)" in body, \
-            "cut text is no longer said in full below the answers"
-        top = detail[detail.index("func tightTop("):]
-        top = top[:top.index("private func projectLabel")]
-        assert top.count("jumpButton(proxy)") == 2, "a tight card lost its jump"
+        detail = swift[swift.index("private struct PermissionCardDetail"):swift.index("struct CardDetail:")]
+        assert '.safeAreaInset(edge: .bottom' in detail
+        assert 'Text(presentation.raw)' in detail
+        assert '.lineLimit(' not in detail
+        assert 'card.keepsApprovalDetailsOpen' in detail
+        assert '!card.isQuestion && !card.isHandoff && card.planSource == nil' in swift
 
     def test_short_string_lists_are_spelled_out(self):
         assert crc._fact_value(["a", "b"], 32) == "a, b"
@@ -1896,9 +1888,9 @@ class TestCardFacts:
         assert ["host", "db-prod-01"] in card["facts"]
         assert ["table", "users"] in card["facts"]
 
-    def test_known_tools_carry_no_facts(self):
+    def test_commands_carry_readable_presentation_facts(self):
         card = crc.wrist_card("Bash", {"command": "ls"}, Risk.SAFE)
-        assert "facts" not in card
+        assert card["facts"] == [["Approval", "command"], ["Action", "Run ls?"], ["Command", "ls"]]
 
     def test_facts_pass_through_the_credential_filter(self):
         card = crc.wrist_card("Deploy", {"token": "ghp_" + "a" * 40,
@@ -7348,10 +7340,20 @@ class TestStatusTroubleshoots:
         text = "\n".join(self._lines(None))
         assert "not running" in text and "--ensure" in text
 
+    def test_no_relay_names_this_copys_own_relay(self):
+        """A plugin install has no ~/.tapproval checkout: the step names the
+        relay beside this script, wherever it was installed (2026-12-06)."""
+        text = "\n".join(self._lines(None))
+        assert crc._relay_path() in text
+        assert "~/.tapproval/watch_relay.py" not in text
+
     def test_a_watch_never_seen_says_pair(self):
+        """The step is the watch, not a phrase for the agent: nothing ever
+        understood "Open Tapproval pairing" (2026-12-06)."""
         health = dict(self.HEALTH, watch_seen_seconds_ago=None, paired_ever=False)
         text = "\n".join(self._lines(health, {"url": None}, None))
-        assert "pair" in text.lower()
+        assert "Next step     : open Tapproval on your watch" in text
+        assert "Open Tapproval pairing" not in text
 
 
 class TestTheRelayLogCarriesTheTime:
@@ -15477,6 +15479,67 @@ class TestTheAnswerButtonsWordsRead:
 
 
 
+
+@pytest.mark.private_layout
+class TestEveryWordReads:
+    """The 2026-12-05 audit for Apple's Sufficient Contrast label found nine
+    places under 4.5:1 beside Deny and the grey hints. Each pair is measured
+    from the colours where they live, over the ground it really sits on."""
+
+    BLACK = (0.0, 0.0, 0.0)
+    WHITE = (1.0, 1.0, 1.0)
+
+    @staticmethod
+    def _over(fg, alpha, bg):
+        # By index, not zip(strict=): CI also runs this file on Python 3.9.
+        return tuple(alpha * fg[i] + (1 - alpha) * bg[i] for i in range(3))
+
+    def _source(self, name):
+        path = os.path.join(_ROOT, "WatchApp", "Tapproval", name)
+        if not os.path.isfile(path):
+            pytest.skip("the watch app's source lives in the product repo")
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+
+    _colour = staticmethod(TestTheAnswerButtonsWordsRead._colour)
+
+    def test_the_words_on_a_panel_read(self):
+        surface = self._colour("wtSurface")
+        option = self._over(self.WHITE, 0.10, surface)
+        amber = self._over(self.WHITE, 0.10, self._colour("wtAmberFill"))
+        coral_text = self._colour("claudeCoralText")
+        red = (1.0, 0.271, 0.227)                       # the system red the Undo bar is tinted with
+        undo_bar = self._over(red, 0.22, self._over(self.WHITE, 0.12, self.BLACK))
+        low = self._colour("wtLow")
+        pairs = {
+            "Recommended on an option in the thread": (coral_text, option),
+            "a quiet action on the amber card": (coral_text, amber),
+            "Undo on its bar": (self._colour("wtRedText"), undo_bar),
+            "LOW on its own tint": (low, self._over(low, 0.25, self.BLACK)),
+            "a numeral on its coral disc in the thread":
+                (self.WHITE, self._over(self._colour("claudeCoral"), 0.24, option)),
+        }
+        for what, (ink, ground) in pairs.items():
+            got = _wcag_ratio(ink, ground)
+            assert got >= 4.5, "%s reads at %.2f:1, under Apple's 4.5:1" % (what, got)
+
+    def test_a_row_being_archived_still_reads(self):
+        found = re.search(r"isArchiving\(session\) && !pending \? ([\d.]+) : 1", self._source("Sessions.swift"))
+        assert found, "the archiving row's dimming moved"
+        grey = self._over((0.922, 0.922, 0.961), 0.6, self.BLACK)        # .secondary on black
+        row = self._over(self.WHITE, 0.08, self.BLACK)
+        got = _wcag_ratio(self._over(grey, float(found.group(1)), row), row)
+        assert got >= 4.5, "its grey words read at %.2f:1" % got
+
+    def test_no_word_is_faded_on_a_coloured_fill(self):
+        settings, detail = self._source("SettingsScreens.swift"), self._source("SessionDetail.swift")
+        price = settings[settings.index("wholePrice(product)), once"):][:200]
+        assert ".opacity(" not in price, "the price line is faded on coral again"
+        archive = detail[detail.index('Text("Here and on your computer")'):][:200]
+        assert ".opacity(" not in archive.split("}")[0], "the Archive row's subtitle is faded again"
+        assert 'button("Archive", fill: .wtDeny' in detail, "the Archive button left Deny's red"
+
+
 class TestPicturesReachTheWrist:
     """A screenshot pasted into Claude Code is an image part, and every
     screen here used to drop it: a turn that was only a picture arrived
@@ -19936,6 +19999,82 @@ class TestTheFirstWatchGetsASetupCard:
         assert fresh_auth.paired_ever
 
 
+class TestTheSetupCardIsNotLost:
+    """2026-12-06, setup in the fewest steps: the setup card went after half
+    an hour and never came back, so a person who reached the watch later
+    had no sign that setup had worked. It is marked kind "setup" (so a
+    watch can tell it from a real question), says the notification
+    question comes next, and until answered it comes back when the watch
+    is next here, at most SETUP_CARD_SENDS times. Only a computer that
+    pairs from now on is remembered: one paired before never sees it again."""
+
+    @staticmethod
+    def _setup_cards(queue):
+        return [c for c in queue.pending() if c.get("kind") == "setup"]
+
+    def test_it_is_marked_and_names_the_next_question(self):
+        card = watch_relay.SETUP_CARD
+        assert card["kind"] == "setup" and card["tier"] == "LOW"
+        assert "approves nothing" in card["detail"] and "notifications" in card["detail"]
+        assert watch_relay.alert_bucket(dict(card)) == "go", "a closed watch offers Allow first"
+
+    def test_an_answer_forgets_it(self, tmp_path):
+        queue = watch_relay.CardQueue()
+        pending = str(tmp_path / watch_relay.SETUP_PENDING)
+        watch_relay.send_setup_card(queue, wait=5, pending=pending)
+        card = _wait_until(lambda: self._setup_cards(queue), what="the setup card")[0]
+        assert open(pending).read().strip() == "1"
+        assert queue.decide(card["id"], "allow")
+        _wait_until(lambda: not os.path.exists(pending), what="the marker to go")
+
+    def test_expiry_keeps_it_and_the_watch_coming_back_brings_it_again(self, tmp_path):
+        queue = watch_relay.CardQueue()
+        pending = str(tmp_path / watch_relay.SETUP_PENDING)
+        thread = watch_relay.send_setup_card(queue, wait=0.3, pending=pending)
+        thread.join(5)
+        assert not self._setup_cards(queue) and os.path.exists(pending)
+        assert watch_relay.resend_setup_card_if_missed(queue, pending) is None, \
+            "not while the watch is away"
+        queue.note_watch_indirect(0)
+        assert watch_relay.resend_setup_card_if_missed(queue, pending, wait=5) is not None
+        assert len(_wait_until(lambda: self._setup_cards(queue), what="it again")) == 1
+        assert open(pending).read().strip() == "2"
+        assert watch_relay.resend_setup_card_if_missed(queue, pending) is None, \
+            "never two at once"
+
+    def test_never_over_a_real_question(self, tmp_path):
+        queue = watch_relay.CardQueue()
+        pending = tmp_path / watch_relay.SETUP_PENDING
+        pending.write_text("1\n")
+        threading.Thread(target=queue.submit, daemon=True,
+                         args=({"tier": "HIGH", "headline": "rm -r build", "detail": "x"}, 3)).start()
+        _wait_until(lambda: queue.pending(), what="the real card")
+        queue.note_watch_indirect(0)
+        assert watch_relay.resend_setup_card_if_missed(queue, str(pending)) is None
+        assert not self._setup_cards(queue)
+
+    def test_a_computer_paired_before_never_sees_it_again(self, tmp_path):
+        queue = watch_relay.CardQueue()
+        queue.note_watch_indirect(0)
+        pending = str(tmp_path / watch_relay.SETUP_PENDING)
+        assert watch_relay.resend_setup_card_if_missed(queue, pending) is None
+        assert queue.pending() == []
+
+    def test_three_times_at_most(self, tmp_path):
+        queue = watch_relay.CardQueue()
+        queue.note_watch_indirect(0)
+        pending = tmp_path / watch_relay.SETUP_PENDING
+        pending.write_text("%d\n" % watch_relay.SETUP_CARD_SENDS)
+        assert watch_relay.resend_setup_card_if_missed(queue, str(pending)) is None
+
+    def test_the_relay_remembers_it_beside_the_key(self, fresh_auth):
+        import inspect
+        assert watch_relay.setup_pending_path(fresh_auth) == os.path.join(
+            os.path.dirname(fresh_auth.path), watch_relay.SETUP_PENDING)
+        source = inspect.getsource(watch_relay.main)
+        assert "pending=setup_pending" in source and "watch_for_missed_setup_card" in source
+
+
 class TestFirstPairingIsAWindow:
     """A machine that has never paired opens its door for half an hour at
     every relay start and session start — not until someone walks in."""
@@ -20996,11 +21135,13 @@ class TestTheSyncRefusesAStalePage:
 class TestTheInstallerEndsWithTheNextSteps:
     """The installer's last lines are what people read, and what an agent
     that ran it repeats to them (a new Codex in the ChatGPT app runs it,
-    2026-12-01). So it ends with the next steps, numbered, and only those
-    that apply: Codex's trust step if Codex was there before the install,
-    a new Claude Code session if Claude Code was, and the set-up card on
-    the watch always. Decided from what was there before, because the
-    install itself creates Claude Code's settings folder."""
+    2026-12-01). So it ends with the one step left, the set-up card on the
+    watch: Tapproval is already running, so the watch can pair at once
+    (2026-12-06, setup in the fewest steps). Before it, as notes and not
+    steps, only those that apply: Codex's trust if Codex was there before
+    the install, the next Claude Code session if Claude Code was. Decided
+    from what was there before, because the install itself creates Claude
+    Code's settings folder."""
 
     @staticmethod
     def _script():
@@ -21014,7 +21155,7 @@ class TestTheInstallerEndsWithTheNextSteps:
         """Run the script's own detection and its ending, in a scratch home."""
         script = self._script()
         detect = script[script.index('had_codex=""'):script.index("# One call: --watch")]
-        ending = script[script.index('echo "Next:"'):]
+        ending = script[script.index("# The one step left comes last"):]
         home = tempfile.mkdtemp()
         try:
             if codex:
@@ -21031,27 +21172,35 @@ class TestTheInstallerEndsWithTheNextSteps:
     def test_the_next_steps_are_the_last_thing_it_says(self):
         script = self._script()
         assert script.rstrip().endswith('echo "     card \\"Tapproval is set up\\"."')
-        assert script.index('echo "Next:"') > script.index("TAPPROVAL_BASE_READY")
+        assert script.index('echo "Next: open Tapproval') > script.index("TAPPROVAL_BASE_READY")
         assert "name is at the top of the watch's list" not in script
 
     @posix_scripts
-    def test_codex_alone_gets_its_trust_step_and_the_card(self):
+    def test_codex_alone_gets_its_trust_note_and_the_card(self):
         out = self._ending(codex=True, claude=False)
-        assert "1. Codex: choose \"Trust all\"" in out
+        assert "Codex: when it next starts, choose \"Trust all\"" in out
         assert "Claude Code" not in out
-        assert "2. Open Tapproval on your watch" in out
+        assert "send any message" not in out, "the installer already started Tapproval"
+        assert out.rstrip().endswith('card "Tapproval is set up".')
 
     @posix_scripts
-    def test_claude_code_alone_gets_a_new_session_and_the_card(self):
+    def test_claude_code_alone_gets_a_note_not_a_restart_step(self):
         out = self._ending(codex=False, claude=True)
-        assert "1. Claude Code: start a new session." in out
+        assert "Claude Code: your next session sends its questions to the watch." in out
+        assert "start a new session" not in out
         assert "Codex" not in out
-        assert "2. Open Tapproval on your watch" in out
+        assert "Next: open Tapproval on your watch" in out
+
+    @posix_scripts
+    def test_with_no_agent_found_the_card_is_all_it_says(self):
+        out = self._ending(codex=False, claude=False)
+        assert "Your agents" not in out
+        assert out.strip().startswith("Next: open Tapproval on your watch")
 
     @posix_scripts
     def test_both_agents_are_numbered_in_turn(self):
         out = self._ending(codex=True, claude=True)
-        assert out.index("1. Codex") < out.index("2. Claude Code") < out.index("3. Open Tapproval")
+        assert out.index("Codex:") < out.index("Claude Code:") < out.index("Next: open Tapproval")
 
     @posix_scripts
     def test_its_ending_survives_curl_pipe_bash(self, tmp_path):
@@ -21073,7 +21222,7 @@ class TestTheInstallerEndsWithTheNextSteps:
                               env={"HOME": str(tmp_path), "PATH": "%s:/usr/bin:/bin" % bin_dir})
         assert done.returncode == 0, done.stderr
         assert "TAPPROVAL_BASE_READY" in done.stdout
-        assert "Open Tapproval on your watch" in done.stdout
+        assert "Next: open Tapproval on your watch" in done.stdout
 
     @posix_scripts
     def test_no_command_it_runs_reads_the_piped_script(self):
@@ -21089,9 +21238,12 @@ class TestTheInstallerEndsWithTheNextSteps:
         if not os.path.isfile(path):
             pytest.skip("install.ps1 not in this layout")
         text = open(path, encoding="utf-8").read()
-        assert text.index('Write-Host "Next:"') > text.index("TAPPROVAL_BASE_READY")
-        for words in ("Trust all", "Claude Code: start a new session.", "Tapproval is set up"):
-            assert words in text[text.index('Write-Host "Next:"'):]
+        ending = text.index("# The one step left comes last")
+        assert ending > text.index("TAPPROVAL_BASE_READY")
+        for words in ("Trust all", "Claude Code: your next session sends", "Next: open Tapproval",
+                      "Tapproval is set up"):
+            assert words in text[ending:]
+        assert text.rstrip().endswith('Write-Host "     card `"Tapproval is set up`"."')
         assert text.index("$HadCodex = ") < text.index("--install --watch")
 
 
@@ -32509,6 +32661,25 @@ class TestEveryHostHasItsOwnWindows:
         assert _REAL_ASK_OWNER_TO_PAIR("192.0.2.7") is False
         assert asked[0][2:] == ("Allow", "Don't Allow", watch_relay.PAIR_ASK_SECONDS)
         assert "192.0.2.7" in asked[0][1]
+
+    def test_the_pairing_question_names_both_agents_and_waits_five_minutes(self, monkeypatch):
+        """A Codex user was asked about "Claude Code prompts", and two minutes
+        were often gone before the person got from the watch to the computer;
+        a question that gives up shuts pairing (2026-12-06). The answer
+        stays a no unless Allow is clicked."""
+        assert watch_relay.PAIR_ASK_SECONDS == 300
+        words = watch_relay.pair_question("192.0.2.7")
+        assert "Claude Code or Codex" in words and "192.0.2.7" in words
+        monkeypatch.setattr(watch_relay._host, "is_mac", lambda: True)
+        scripts = []
+        monkeypatch.setattr(watch_relay, "_run_osascript",
+                            lambda script, timeout: scripts.append((script, timeout))
+                            or (True, "button returned:Don't Allow"))
+        assert _REAL_ASK_OWNER_TO_PAIR("192.0.2.7") is False
+        script, timeout = scripts[0]
+        assert 'default button "Don\'t Allow"' in script
+        assert "giving up after 300" in script and timeout == 310
+        assert "Claude Code or Codex" in script
 
     def test_linux_wakes_at_login_by_autostart_and_uninstall_takes_it(
             self, linux, monkeypatch, tmp_path):

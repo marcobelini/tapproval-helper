@@ -898,6 +898,19 @@ def test_invalid_mutation_receipt_is_uncertain(servers, receipt):
     assert len(mutations(opened)) == 1
 
 
+@pytest.mark.parametrize("receipt", [None, [], "stopped", 1])
+def test_interrupt_requires_a_valid_receipt_and_never_retries(servers, receipt):
+    _loaded, opened, faults, _default = servers
+    faults[("desktop", "thread/turns/list")] = {"result": {
+        "data": [{"id": "turn-1", "status": "inProgress"}]}}
+    faults[("desktop", "turn/interrupt")] = {"result": receipt}
+    result = talk.interrupt_codex_turn("target")
+    assert result == {"ok": False, "uncertain": True,
+                      "reason": "Couldn't confirm the stop; check Codex"}
+    calls = [m for w in opened for m in w.sent if m.get("method") == "turn/interrupt"]
+    assert len(calls) == 1
+
+
 def test_rpc_can_wait_past_send_deadline_and_ignore_notifications(monkeypatch):
     clock = [0]
     monkeypatch.setattr(talk.time, "monotonic", lambda: clock[0])

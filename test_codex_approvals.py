@@ -998,6 +998,20 @@ def test_pending_file_card_uses_exact_hook_call_before_history_is_persisted(sync
     until(lambda: not cards.pending())
 
 
+def test_hook_patch_cannot_hide_a_folder_grant(sync, tmp_path):
+    adapter, wire, cards = sync
+    assert adapter.attach("thread-1", approval=file_hook(tmp_path))
+    message = request()
+    message["method"] = "item/fileChange/requestApproval"
+    message["params"]["grantRoot"] = "/repo"
+    wire.incoming.put(message)
+    until(lambda: len(cards.pending()) == 1)
+    assert cards.pending()[0]["kind"] == "handoff"
+    assert not any(m.get("id") == message["id"] and "result" in m for m in wire.sent)
+    resolved(wire)
+    until(lambda: not cards.pending())
+
+
 @pytest.mark.parametrize("mismatch", ["session_id", "turn_id", "itemId", "command", "metadata", "malformed"])
 def test_file_hook_never_borrows_another_edit(tmp_path, mismatch):
     event = file_hook(tmp_path)
@@ -1427,6 +1441,22 @@ class TestCodexTalkingBack:
         monkeypatch.setattr(talk, '_shared_client', lambda **kwargs: WrongThread())
         assert 'invalid resume receipt' in send()
         assert not spawned
+
+    @pytest.mark.parametrize("receipt", [None, {}, {"thread": []},
+        {"thread": {"id": "another-thread"}}])
+    def test_live_resume_requires_the_requested_thread_before_sending(self, setup, monkeypatch, receipt):
+        talk, _, _, _, _, socket, spawned, send = setup
+        original = talk.Client.rpc
+
+        def rpc(client, method, params, **kwargs):
+            if method == "thread/resume":
+                return receipt
+            return original(client, method, params, **kwargs)
+
+        monkeypatch.setattr(talk.Client, "rpc", rpc)
+        assert "invalid resume receipt" in send(connect=lambda: socket)
+        assert not any(m.get("method") == "turn/start" for m in socket.sent)
+        assert socket.closed and not spawned
 
     def test_a_live_thread_on_another_server_is_never_resumed_headlessly(self, setup, monkeypatch):
         _, sessions, _, path, _, socket, spawned, send = setup
@@ -1888,3 +1918,120 @@ def test_the_approval_watcher_opens_its_link_skipping_oversized_messages(monkeyp
     adapter.connect()
     assert opened == [("/test/codex.sock", {"skip_oversized": True})]
 
+
+
+# Approval presentation: descriptive text never replaces the exact request.
+def command_card(command, description=None, agent="codex"):
+    tool_input = {"command": command}
+    if description:
+        tool_input["description"] = description
+    return classifier.build_response(
+        {"tool_name": "Bash", "tool_input": tool_input},
+        dict(classifier.DEFAULT_POLICY), agent=agent)[2]
+
+
+def test_codex_reason_is_prose_and_the_command_is_unchanged():
+    command = "python3 -m pytest test_codex_approvals.py -q"
+    card = command_card(command, "Check the approval fix")
+    facts = dict(card["facts"])
+    assert facts["Action"] == "Run tests?"
+    assert facts["Purpose"] == "Check the approval fix"
+    assert facts["Command"] == command == card["detail"]
+    assert card["allow_label"] == "Yes, proceed"
+    assert card["deny_label"] == "No, continue without running it"
+
+
+@pytest.mark.parametrize("command", [
+    "./scripts/maintenance.sh", "pytest tests; rm -rf build", "pytest tests\n./deploy.sh",
+    "pytest $(./deploy.sh)", "find . -exec rm {} \\;", "'unterminated",
+])
+def test_unsummarized_effects_keep_the_exact_command_and_warning(command):
+    facts = dict(command_card(command)["facts"])
+    assert facts["Caution"] == "No effects summary"
+    assert facts["Command"] == command
+
+
+def test_git_push_retains_flags_and_full_destination():
+    card = command_card("git push --force origin main")
+    assert card["tier"] in ("HIGH", "CRITICAL")
+    assert dict(card["facts"])["Command"] == "git push --force origin main"
+    plain = command_card("git push origin main")
+    assert dict(plain["facts"])["Target"] == "To origin/main"
+
+
+@pytest.mark.parametrize("refspec", [":main", "+main", "main:release"])
+def test_nonplain_push_refspecs_do_not_claim_an_ordinary_publish(refspec):
+    command = "git push origin " + refspec
+    facts = dict(command_card(command)["facts"])
+    assert facts["Action"] == "Run git push?"
+    assert facts["Command"] == command
+    assert "Target" not in facts
+
+
+def test_claude_keeps_its_useful_description():
+    card = command_card("pytest tests", "Run tests to check the fix", agent="claude")
+    assert card["headline"] == "Run tests to check the fix"
+    assert dict(card["facts"])["Purpose"] == card["headline"]
+
+
+@pytest.mark.parametrize("tool, inputs", [
+    ("Edit", {"file_path": "/workspace/example/bridge.py",
+              "old_string": "request_timeout = 2", "new_string": "request_timeout = 10"}),
+    ("apply_patch", {"command": "*** Begin Patch\n*** Update File: /workspace/example/bridge.py\n"
+                               "@@\n-request_timeout = 2\n+request_timeout = 10\n*** End Patch"}),
+])
+def test_edit_summary_reports_values_without_inventing_units(tool, inputs):
+    card = classifier.wrist_card(tool, inputs, classifier.Risk.MEDIUM)
+    facts = dict(card["facts"])
+    assert facts["Change"] == "request_timeout: 2 → 10"
+    assert "-request_timeout = 2" in facts["Patch"]
+    assert "+request_timeout = 10" in facts["Patch"]
+    assert facts["Target"] == "/workspace/example/bridge.py"
+
+
+def test_native_reason_stays_separate_from_a_multiline_command(monkeypatch):
+    monkeypatch.setattr(classifier, "load_policy", lambda *_: dict(classifier.DEFAULT_POLICY))
+    command = "printf 'first\\n'\n\nprintf 'second\\n'"
+    message = {"method": "item/commandExecution/requestApproval", "params": {
+        "threadId": "thread", "turnId": "turn", "itemId": "item",
+        "command": command, "reason": "Check both outputs",
+    }}
+    card = approval_card(message)
+    assert card is not None
+    facts = dict(card["facts"])
+    assert facts["Command"] == command
+    assert facts["Purpose"] == "Check both outputs"
+
+
+def test_tool_facts_and_questions_do_not_opt_into_command_layout():
+    card = classifier.wrist_card("mcp__test__lookup", {"project": "example"}, classifier.Risk.MEDIUM)
+    assert not any(row[0] == "Approval" for row in card["facts"])
+    question = classifier.wrist_card("AskUserQuestion", {"questions": [{
+        "question": "Which?", "options": [{"label": "A"}, {"label": "B"}],
+    }]}, classifier.Risk.MEDIUM)
+    assert question["kind"] == "question"
+    assert "facts" not in question
+
+
+def test_presentation_keeps_quoted_spaces_and_patch_indentation():
+    command = "printf 'two  spaces'\n\n  printf done"
+    assert dict(command_card(command)["facts"])["Command"] == command
+    card = classifier.wrist_card("Edit", {"file_path": "/workspace/a  b.py",
+        "old_string": "    return 2", "new_string": "    return 10"}, classifier.Risk.MEDIUM)
+    facts = dict(card["facts"])
+    assert facts["Patch"] == "-    return 2\n+    return 10"
+    assert facts["Target"] == "/workspace/a  b.py"
+
+
+def test_edit_summary_preserves_spaces_inside_values():
+    card = classifier.wrist_card("Edit", {"file_path": "/workspace/config.py",
+        "old_string": "label = 'two  spaces'", "new_string": "label = 'two spaces'"},
+        classifier.Risk.MEDIUM)
+    assert dict(card["facts"])["Change"] == "label: 'two  spaces' → 'two spaces'"
+
+
+def test_presentation_redacts_credentials_and_caps_code():
+    token = "ghp_" + "a" * 40
+    card = command_card("./" + token + ".sh")
+    assert token not in json.dumps(card["facts"])
+    assert len(classifier._approval_code("x" * (classifier.DETAIL_CHARS + 100))) == classifier.DETAIL_CHARS

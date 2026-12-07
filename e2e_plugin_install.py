@@ -349,6 +349,56 @@ def trust_as_codex_does(codex_home, hooks):
 
 # --- the relay of this run -----------------------------------------------------
 
+def start_line(tree):
+    """INSTALL.md's own line that starts Tapproval right after a plugin
+    install, as the guide gives it to an agent: tested as written."""
+    with open(os.path.join(tree, "INSTALL.md"), encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if line.startswith('python3 "$(python3 -c') and "installed_plugins.json" in line:
+                return line
+    return None
+
+
+def start_now(arm, tree, env, home, port):
+    """Setup in the fewest steps (2026-12-06): the agent starts Tapproval in
+    the turn it installs it, so the watch can pair before any restart. The
+    guide's line must find the plugin Claude Code just installed and leave
+    a relay answering, with no session started; then it is stopped, so the
+    rest of the arm runs as before."""
+    line = start_line(tree)
+    if not arm.check(bool(line), "INSTALL.md gives the line that starts Tapproval now"):
+        return
+    bash = shutil.which("bash")
+    if not bash:
+        arm.say("        no bash here: the start line is not run")
+        return
+    done = subprocess.run([bash, "-c", line], env=env, cwd=home, stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=150)
+    said = done.stderr.decode("utf-8", "replace")
+    base = "http://127.0.0.1:%d" % port
+    up = False
+    deadline = time.time() + 30
+    while time.time() < deadline and not up:
+        try:
+            urllib.request.urlopen(base + "/health", timeout=2).read()
+            up = True
+        except OSError:
+            time.sleep(0.3)
+    if not arm.check(done.returncode == 0 and up,
+                     "the guide's start line leaves Tapproval running, before any session"):
+        arm.say("        exit %s, stderr: %r" % (done.returncode, said[-600:]))
+    pid = relay_from_pid_file(home)
+    stop_pid(pid)
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        try:
+            urllib.request.urlopen(base + "/health", timeout=1).read()
+            time.sleep(0.3)
+        except OSError:
+            break
+
+
 def start_relay(tree, home, env, port, tls_port, tunnel_port):
     relay = subprocess.Popen(
         [sys.executable, os.path.join(tree, "watch_relay.py"), "--port", str(port),
@@ -472,6 +522,7 @@ def arm_a(arm, sabotage=None):
         arm.check(installed == shipped, "the installed hooks are the ones the tree ships")
         hooks = installed.get("hooks") or {}
 
+        start_now(arm, tree, env, home, port)
         relay, base, token = start_relay(tree, home, env, port, tls_port, tunnel_port)
         # As Claude Code runs a plugin's hook: its folder in the environment.
         hook_env = dict(env, CLAUDE_PLUGIN_ROOT=root, CLAUDE_PLUGIN_DATA=os.path.join(home, "data"))

@@ -125,20 +125,21 @@ echo "    No watch app yet? https://apps.apple.com/app/tapproval/id6805869018"
 echo "    or the beta, where the unlock is free: https://testflight.apple.com/join/DWQq5jqa"
 echo "    Downloaded it but it's not on the watch? On the iPhone, open the"
 echo "    Watch app and tap Install under Available Apps."
-# The next steps come last, and only those that apply: people read the end
-# of an installer, and an agent that ran it repeats its last lines.
+# The one step left comes last: people read the end of an installer, and
+# an agent that ran it repeats its last lines. Tapproval is already running
+# (--ensure above), so the watch can pair now; what each agent needs before
+# it sends its own questions is said first, as a note, not as a step.
 echo ""
-echo "Next:"
-step=1
-if [ -n "$had_codex" ]; then
-  echo "  $step. Codex: choose \"Trust all\" for Tapproval's two hooks (codex asks when it"
-  echo "     next starts; in the ChatGPT app: Settings, Hooks), then send any message"
-  echo "     in a new chat: Codex starts Tapproval with a chat's first message."
-  step=$((step + 1))
+if [ -n "$had_codex" ] || [ -n "$had_claude" ]; then
+  echo "Your agents:"
+  if [ -n "$had_codex" ]; then
+    echo "  Codex: when it next starts, choose \"Trust all\" for Tapproval's two hooks"
+    echo "     (in the ChatGPT app: Settings, Hooks). Until then it asks on the computer."
+  fi
+  if [ -n "$had_claude" ]; then
+    echo "  Claude Code: your next session sends its questions to the watch."
+  fi
+  echo ""
 fi
-if [ -n "$had_claude" ]; then
-  echo "  $step. Claude Code: start a new session."
-  step=$((step + 1))
-fi
-echo "  $step. Open Tapproval on your watch, on the same Wi-Fi, and tap Allow on the"
+echo "Next: open Tapproval on your watch, on the same Wi-Fi, and tap Allow on the"
 echo "     card \"Tapproval is set up\"."
