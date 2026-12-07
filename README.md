@@ -49,38 +49,33 @@ until you open the app.
 the watch? Open the Watch app on the iPhone and tap **Install** under
 **Available Apps**.
 
-**2. On your computer, add Tapproval to your agent.** You can use both
-agents.
+**2. On your computer, ask your agent**, Claude Code or Codex:
 
-- **Claude Code:** tell it *Install marcobelini/tapproval-helper*, or type
-  these two lines into it:
+> Install marcobelini/tapproval-helper
 
-  ```
-  /plugin marketplace add marcobelini/tapproval-helper
-  /plugin install tapproval-helper@tapproval
-  ```
+and say yes to what it asks. It installs Tapproval and starts it, so the
+watch can find the computer straight away. You can use both agents.
 
-  Then open a new session.
-- **Codex:** in the ChatGPT app, choose **Plugins**, **Add a marketplace**,
-  enter `marcobelini/tapproval-helper`, and install **Tapproval**. On its
-  page choose **Trust all** for its two hooks (one runs when a chat
-  starts, one when Codex would ask you something), then send any message
-  in a new chat.
 - **Or one line in a terminal**, for either agent or both:
 
   ```bash
   curl -fsSL https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/install.sh | bash
   ```
 
-  With Codex, choose **Trust all** for its hooks once afterwards.
+- **Or by hand:** in Claude Code type
+  `/plugin marketplace add marcobelini/tapproval-helper` and
+  `/plugin install tapproval-helper@tapproval`; in the ChatGPT app choose
+  **Plugins**, **Add a marketplace**, enter `marcobelini/tapproval-helper`
+  and install **Tapproval**. [INSTALL.md](INSTALL.md) has the details.
 
-**3. On your watch, open Tapproval on the same Wi-Fi.** It finds the
-computer and pairs by itself; click **Allow** if the computer asks.
+**3. On your watch, open Tapproval on the same Wi-Fi, and tap Allow on the
+card "Tapproval is set up".** It finds the computer and pairs by itself;
+click **Allow** if the computer asks. The card proves your answers reach
+the computer, and it approves nothing else. That's it.
 
-**What success looks like:** a card saying **Tapproval is set up** arrives
-on the watch. Tap **Allow** on it: that proves your answers reach the
-computer, and it approves nothing else. From then on, what your agent asks
-comes to your wrist, marked by its risk, at home or away.
+**Then, as you work:** your next Claude Code session sends its questions
+to the wrist, marked by their risk, at home or away. Codex asks you once to
+trust Tapproval's hooks when it next starts: choose **Trust all**.
 
 Every other way to install (Windows, the Codex command line), and updates,
 uninstalling and troubleshooting, are in [INSTALL.md](INSTALL.md).

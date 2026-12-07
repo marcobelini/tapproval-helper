@@ -176,6 +176,26 @@ def test_codex_start_lost_receipt_is_uncertain_and_never_retried():
     assert len(wire.calls('turn/start')) == 1 and wire.closed
 
 
+@pytest.mark.parametrize("method, key", [("thread/start", "thread"), ("turn/start", "turn")])
+@pytest.mark.parametrize("item", [["wrong shape"], {"id": 7}, {"id": " "}])
+def test_codex_start_refuses_malformed_native_identities(monkeypatch, method, key, item):
+    import codex_talk
+    wire = Wire()
+    original = wire.send
+
+    def send(message):
+        original(message)
+        if message.get("method") == method:
+            wire.responses[-1] = {"id": message["id"], "result": {key: item}}
+
+    monkeypatch.setattr(wire, "send", send)
+    with pytest.raises(ValueError, match="invalid receipt"):
+        codex_talk.start('/project', 'hello', connect=lambda: wire)
+    assert len(wire.calls(method)) == 1 and wire.closed
+    if method == "thread/start":
+        assert not wire.calls("turn/start")
+
+
 def test_codex_start_without_a_shared_server_says_so():
     import codex_talk
     with pytest.raises(ValueError, match='background service'):

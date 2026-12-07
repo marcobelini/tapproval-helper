@@ -158,7 +158,11 @@ RELAY_VERSION = 5
 PAIR_WINDOW_SECONDS = 600   # a deliberately opened window, not a standing door
 PAIR_WINDOW_CLAIMS = 3      # one watch: its ask, and two more if the answer is lost
 PAIR_FIRST_WINDOW_SECONDS = 1800   # never paired: half an hour, re-lit by every session start
-PAIR_ASK_SECONDS = 120      # how long the Mac's "Allow a watch?" question waits for a click
+# How long the computer's "Allow a watch?" question waits for a click. The
+# person is at the watch when it appears, so two minutes was often gone by
+# the time they reached the computer, and a question that gives up shuts
+# pairing (2026-12-06 setup investigation). Five; the answer stays a no.
+PAIR_ASK_SECONDS = 300
 PAIR_CONSENT_SECONDS = 120  # how long an Allow lets that address claim its key
 # Where iCloud can carry the key, how long the "Allow this watch?" question
 # waits for it first: the bridge puts the key in iCloud a little after the
@@ -2646,6 +2650,16 @@ def _run_osascript(script, timeout=4):
     return False, lines[-1] if lines else "no reason given"
 
 
+def pair_question(client_ip):
+    """The words of the computer's "Allow a watch?" question. Both agents
+    are named, since a Codex user was asked about Claude Code alone; the
+    address stays, as the one thing that tells two watches apart."""
+    return ("A watch on your network (%s) wants to pair with this computer "
+            "and answer its Claude Code or Codex questions.\n\n"
+            "Allow it only if it is your watch and you just opened "
+            "Tapproval on it." % client_ip)
+
+
 def ask_owner_to_pair(client_ip):
     """True only when the person at this computer clicked Allow.
 
@@ -2655,10 +2669,7 @@ def ask_owner_to_pair(client_ip):
     (tapproval_host.ask_person). Don't Allow, no click within
     PAIR_ASK_SECONDS, or no screen to show it on are all a no — fail
     closed; ``--pair`` is the way in there."""
-    text = ("A watch at %s on your network wants to pair with this "
-            "computer and answer its Claude Code prompts.\n\n"
-            "Allow it only if it is your watch and you just opened "
-            "Tapproval on it." % client_ip)
+    text = pair_question(client_ip)
     if not _host.is_mac():
         allowed, said = _host.ask_person("Tapproval", text, "Allow", "Don't Allow",
                                          PAIR_ASK_SECONDS)
@@ -8372,30 +8383,106 @@ def _classified_card(command):
 # belongs to no prompt and no session: an answer is taken by the card's own
 # id (CardQueue.decide), so it can approve nothing else. LOW, so a closed
 # watch offers Allow first; never "always", which needs can_always.
-SETUP_CARD = {"tier": "LOW", "headline": "Tapproval is set up",
+#
+# 2026-12-06 (setup in the fewest steps): it carries kind "setup", so a
+# watch can tell it from a real question (a watch that does not know the
+# kind shows it as any LOW card), and its words say what comes next: the
+# watch asks about notifications right after this first answer, which
+# came unannounced. And it is not lost: until it is answered, it comes
+# back the next time the watch is here (SETUP_PENDING).
+SETUP_CARD = {"tier": "LOW", "headline": "Tapproval is set up", "kind": "setup",
               "detail": ("Tap Allow to finish. This card only checks that "
-                         "your answers reach your computer; it approves nothing."),
+                         "your answers reach your computer; it approves nothing. "
+                         "The watch then asks to send notifications: allow them, "
+                         "so a question reaches you with the app closed."),
               "project": "Tapproval"}
 SETUP_CARD_WAIT = 1800      # half an hour on the wrist, then it goes
+# Beside the key file while a setup card has been sent and not answered.
+# Written only at the first pairing, so a computer paired before this
+# existed never gets the card again.
+SETUP_PENDING = "setup-card-pending"
+# How long the watch must have been away before an unanswered setup card
+# is sent again on its return: a card it is looking at is never doubled.
+SETUP_RESEND_CHECK_SECONDS = 20.0
+# How many times it is sent in all: a person who never answers it is not
+# shown it for ever.
+SETUP_CARD_SENDS = 3
 
 
-def send_setup_card(queue, wait=SETUP_CARD_WAIT):
+def setup_pending_path(auth):
+    return os.path.join(os.path.dirname(os.path.abspath(auth.path)), SETUP_PENDING)
+
+
+def send_setup_card(queue, wait=SETUP_CARD_WAIT, pending=None):
     """Put the setup card on the wrist, unless a real question is already
     there: that one proves the road as well, and two cards at once is how a
-    tap meant for one lands on the other. Returns the waiting thread."""
+    tap meant for one lands on the other. Returns the waiting thread.
+
+    ``pending`` is the marker file: written when the card goes out, and
+    removed once a person answers it, either way."""
     if queue.pending():
         print("relay: no setup card: a real card is already waiting", file=sys.stderr)
         return None
+    if pending:
+        sends = _setup_sends(pending) + 1      # read before "w" empties it
+        try:
+            with open(pending, "w", encoding="utf-8") as handle:
+                handle.write("%d\n" % sends)
+        except OSError as error:
+            print("relay: setup card not remembered: %s" % error, file=sys.stderr)
     print("relay: the first watch is here; sending the setup card", file=sys.stderr)
-    return _inject(queue, dict(SETUP_CARD), wait)
+
+    def answered(decision):
+        if pending and decision != "none":
+            try:
+                os.remove(pending)
+            except OSError:
+                pass
+    return _inject(queue, dict(SETUP_CARD), wait, then=answered)
 
 
-def _inject(queue, card, wait):
+def _setup_sends(pending):
+    """How often the setup card has gone out, from its marker (0 if none)."""
+    try:
+        with open(pending, encoding="utf-8") as handle:
+            return int(handle.read(16).strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def resend_setup_card_if_missed(queue, pending, wait=SETUP_CARD_WAIT):
+    """The setup card again, when it went unanswered and the watch is here:
+    a person who opened the watch after half an hour found nothing to tap,
+    and no other sign that setup had worked (2026-12-06). Not while any
+    card waits, the setup card included, and only with the marker."""
+    if not os.path.exists(pending) or _setup_sends(pending) >= SETUP_CARD_SENDS:
+        return None
+    seen = queue.watch_seen_seconds_ago()
+    if seen is None or seen > SETUP_RESEND_CHECK_SECONDS:
+        return None
+    if queue.pending():
+        return None
+    return send_setup_card(queue, wait, pending=pending)
+
+
+def watch_for_missed_setup_card(queue, pending, every=SETUP_RESEND_CHECK_SECONDS):
+    """A relay thread: resend_setup_card_if_missed, every so often."""
+    while True:
+        time.sleep(every)
+        try:
+            resend_setup_card_if_missed(queue, pending)
+        except Exception as error:  # noqa: BLE001 — a nicety must never stop the relay
+            print("relay: setup card check: %s" % error, file=sys.stderr)
+
+
+def _inject(queue, card, wait, then=None):
     def worker():
         card_id, decision, _answer = queue.submit(card, wait)
         print("card %s [%s] %-40s -> %s"
               % (card_id, card.get("tier"), card.get("headline"), decision),
               file=sys.stderr)
+        if then is not None:
+            then(decision)
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
     return thread
@@ -8845,8 +8932,12 @@ def main(argv=None):
         auth.path = AUTH_FILE
     print("relay: listening on http://%s:%d" % (args.host, args.port),
           file=sys.stderr)
-    # The first watch ever to arrive gets the setup card.
-    auth.on_first_pair = lambda: send_setup_card(queue)
+    # The first watch ever to arrive gets the setup card, and gets it again
+    # on its next visit if nobody answered it.
+    setup_pending = setup_pending_path(auth)
+    auth.on_first_pair = lambda: send_setup_card(queue, pending=setup_pending)
+    threading.Thread(target=watch_for_missed_setup_card, args=(queue, setup_pending),
+                     name="setup-card", daemon=True).start()
     _start_tls(args, queue, auth)
     stop_slow_parts = _start_slow_parts(args, queue, auth)
     threading.Thread(target=watch_bridge, args=(queue,), daemon=True).start()

@@ -287,6 +287,11 @@ def approval_card(message, item=None, hook_event=None):
     refusal = denial_action(params)
     if refusal is None:
         return None
+    # Scope belongs to the native request, regardless of whether its patch
+    # came from history or the correlated hook. Neither can represent a
+    # grant for the entire folder as a one-shot file approval.
+    if method == "item/fileChange/requestApproval" and params.get("grantRoot"):
+        return None
     if method == "item/commandExecution/requestApproval":
         command = params.get("command")
         kind = params.get("kind", "command")
@@ -302,12 +307,6 @@ def approval_card(message, item=None, hook_event=None):
         if event is None:
             return None
     else:
-        # `grantRoot` asks to allow writes under a whole folder for the
-        # rest of the session, which no card here can show or bound: Allow
-        # sent "accept" with only the files on the wrist (2026-11-21
-        # review). Such a change stays with Codex.
-        if params.get("grantRoot"):
-            return None
         changes = (item or {}).get("changes")
         if not isinstance(changes, list) or not changes:
             return None
@@ -346,6 +345,9 @@ def approval_card(message, item=None, hook_event=None):
         card["headline"] = "Send input to terminal"
         card["detail"] = classifier._fit_lines(
             "Codex terminal input approval\n" + command, classifier.DETAIL_CHARS)
+        card["facts"] = [["Approval", "command"], ["Action", "Send input to terminal?"],
+                         ["Command", classifier._approval_code(command)],
+                         ["Caution", "No effects summary"]]
         # Input to a live shell runs there: never marked below what the
         # same text would be as a command (`rm -rf ~` read MEDIUM, and its
         # notification offered Allow; 2026-11-21 review).
@@ -361,6 +363,9 @@ def approval_card(message, item=None, hook_event=None):
         # Capped like every other card text: uncapped, one reason grew the
         # card past what the bridge and iCloud carry (2026-11-21 review).
         card["detail"] += "\n\n" + classifier._fit_lines(reason, classifier.DETAIL_CHARS)
+        if card.get("facts") and card["facts"][0][0] == "Approval":
+            card["facts"] = [row for row in card["facts"] if row[0] != "Purpose"]
+            card["facts"].append(["Purpose", classifier._fit_lines(reason, classifier.TEXT_CHARS)])
     return card
 
 

@@ -113,7 +113,7 @@ class Risk(IntEnum):
 # One number the whole install can be identified by. Surfaced by --status
 # and by the relay's /health, so a support question ("what are you
 # running?") has an answer that does not depend on the user knowing.
-__version__ = "1.1.154"
+__version__ = "1.1.155"
 
 # The project's own public page. Not a deployment hostname — those belong
 # in site-rules.json — but a constant of the project itself, the same way
@@ -4667,6 +4667,90 @@ def question_cards(card, tool_input, headline_chars=HEADLINE_CHARS,
     return cards
 
 
+def _approval_code(text, limit=DETAIL_CHARS):
+    """Keep code whitespace, with the usual credential redaction and cap."""
+    text = redact_secrets(str(text or ""))
+    return text if len(text) <= limit else text[:max(0, limit - 1)] + "…"
+
+
+def approval_facts(tool, tool_input, headline):
+    """Readable presentation rows using the already-encrypted facts transport.
+
+    These describe the request, never change its classification or decision.
+    The first row distinguishes this layout from ordinary tool argument facts.
+    Unknown/compound commands keep their exact text and an explicit caveat.
+    """
+    if tool in ("Bash", "BashOutput"):
+        command = str(tool_input.get("command") or "")
+        purpose = " ".join(str(tool_input.get("description") or "").split())
+        action, target = "Run command?", ""
+        known = False
+        try:
+            words = shlex.split(command)
+        except ValueError:
+            words = []
+        # Do not summarize shell composition, expansion or multiple lines as
+        # one familiar command. The raw request stays visible in those cases.
+        simple = words and not re.search(r"[\n\r;&|<>`$(){}]", command)
+        if simple:
+            exe = os.path.basename(words[0])
+            if exe == "git" and len(words) >= 2 and words[1] == "push":
+                action = "Run git push?"
+                # Only the plain remote/branch form has a simple target.
+                if (len(words) == 4 and not any(w.startswith("-") for w in words[2:])
+                        and not words[3].startswith("+") and ":" not in words[3]):
+                    action = "Publish commits?"
+                    target = "To " + words[2] + "/" + words[3]
+                known = True
+            elif (exe == "pytest" or (exe in ("python", "python3")
+                                      and words[1:3] == ["-m", "pytest"])):
+                action, known = "Run tests?", True
+            elif exe in ("ls", "pwd", "cat", "head", "tail", "rg", "grep", "find"):
+                action = "Run " + exe + "?"
+                # Even a familiar reader can execute commands (find -exec).
+                known = exe in ("ls", "pwd", "cat", "head", "tail", "rg", "grep")
+            elif words[0].endswith(".sh"):
+                action = "Run " + exe + "?"
+        rows = [["Approval", "command"], ["Action", _fit(action, TEXT_CHARS)],
+                ["Command", _approval_code(command)]]
+        if target:
+            rows.append(["Target", _approval_code(target)])
+        if purpose:
+            rows.append(["Purpose", _fit_lines(purpose, TEXT_CHARS)])
+        if not known:
+            rows.append(["Caution", "No effects summary"])
+        return rows
+    if tool == "apply_patch" or tool in WRITE_TOOLS:
+        if tool == "apply_patch":
+            raw = str(tool_input.get("command") or "")
+            paths = [path for _verb, path in patch_files(raw)]
+            before = [line[1:] for line in raw.splitlines()
+                      if line.startswith("-") and not line.startswith("---")]
+            after = [line[1:] for line in raw.splitlines()
+                     if line.startswith("+") and not line.startswith("+++")]
+        else:
+            paths = [str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")]
+            before = str(tool_input.get("old_string") or "").splitlines()
+            after = str(tool_input.get("new_string") or tool_input.get("content") or "").splitlines()
+            raw = "\n".join(["-" + line for line in before] + ["+" + line for line in after])
+        summary = ""
+        if len(paths) == 1 and len(before) == len(after) == 1:
+            old = re.fullmatch(r"\s*([A-Za-z_]\w*)\s*=\s*(.+)", before[0])
+            new = re.fullmatch(r"\s*([A-Za-z_]\w*)\s*=\s*(.+)", after[0])
+            if old and new and old[1] == new[1]:
+                summary = "%s: %s → %s" % (old[1], old[2], new[2])
+        if not summary and (before or after):
+            summary = "%d removed, %d added lines" % (len(before), len(after))
+        rows = [["Approval", "change"], ["Action", headline.rstrip("?") + "?"],
+                ["Target", _approval_code("\n".join(paths))]]
+        if summary:
+            rows.append(["Change", _approval_code(summary, TEXT_CHARS)])
+        if raw:
+            rows.append(["Patch", _approval_code(raw)])
+        return rows
+    return None
+
+
 def wrist_card(tool, tool_input, risk,
                headline_chars=HEADLINE_CHARS, detail_chars=DETAIL_CHARS,
                auto_mode=False):
@@ -4732,7 +4816,11 @@ def wrist_card(tool, tool_input, risk,
         return {"tier": risk.name, "headline": headline, "detail": detail,
                 "facts": facts}
 
-    return {"tier": risk.name, "headline": headline, "detail": detail}
+    card = {"tier": risk.name, "headline": headline, "detail": detail}
+    facts = approval_facts(tool, tool_input, headline)
+    if facts:
+        card["facts"] = facts
+    return card
 
 
 # --------------------------------------------------------------------------
@@ -5003,7 +5091,8 @@ def build_response(event, policy, agent=None):
             and isinstance(shown, dict) and shown.get("description")):
         # Codex's description is the question it puts to the person ("Do
         # you want to allow …?"), not Claude's short imperative, so the
-        # card is headed by the command, as a Claude call without one is.
+        # legacy headline keeps the command. The new presentation carries
+        # the explanation separately below its plain-language action.
         shown = {k: v for k, v in shown.items() if k != "description"}
     card = wrist_card(
         result["tool"],
@@ -5012,6 +5101,10 @@ def build_response(event, policy, agent=None):
         *_card_budgets(policy),
         auto_mode=(result["tool"] == "ExitPlanMode" and auto_mode_seen(event)),
     )
+    if agent == "codex" and result["tool"] == "Bash" and card.get("facts"):
+        purpose = result["tool_input"].get("description")
+        if isinstance(purpose, str) and purpose.strip():
+            card["facts"].append(["Purpose", _fit_lines(purpose, TEXT_CHARS)])
     card["tool"] = result["tool"]
     card["session_id"] = str((event or {}).get("session_id") or "")[:64]
     card["fingerprint"] = _card_fingerprint(result["tool"],
@@ -7616,7 +7709,9 @@ def connection_lines(health, tunnel, away_ok):
     lines = ["", "Connection"]
     if health is None:
         lines.append("Relay         : not running")
-        lines.append("Next step     : start it: python3 ~/.tapproval/watch_relay.py --ensure")
+        # This copy's own relay: a plugin install has no ~/.tapproval checkout
+        # (2026-12-06), so the old fixed path sent its user nowhere.
+        lines.append("Next step     : start it: python3 %s --ensure" % _quote_path(_relay_path()))
         lines.append("Relay log     : %s" % RELAY_LOG_PATH)
         return lines
     lines.append("Relay         : running, version %s" % health.get("helper", "?"))
@@ -7648,7 +7743,11 @@ def connection_lines(health, tunnel, away_ok):
         step = ("the away address is not answering; the relay reopens it "
                 "within a few minutes, or restart it with --ensure")
     elif not health.get("paired_ever", True):
-        step = "pair a watch: tell Claude Code 'Open Tapproval pairing'"
+        # Nothing to ask an agent for: a computer that has never paired keeps
+        # its door open by itself, and the watch finds it (2026-12-06; the old
+        # step named a phrase nothing understood).
+        step = ("open Tapproval on your watch, on the same Wi-Fi, and tap Allow on "
+                "the card \"Tapproval is set up\"")
     else:
         step = "none"
     lines.append("Next step     : %s" % step)
