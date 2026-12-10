@@ -2255,15 +2255,27 @@ def _say_login_ends(answer, said, now):
 
 # The sign-in a wrist's tap starts, one per agent at a time. Claude Code's
 # opens the computer's browser and listens on localhost for the approval
-# (seen 2026-11-09, 2.1.318), so nothing is typed anywhere. Codex's is its
-# device code: a link and a short code, for any phone, which is what lets
-# a wearer away from the computer sign it back in.
+# (seen 2026-11-09, 2.1.318); it also prints an address any phone can open,
+# whose page, once approved, shows a code to paste back (2.1.334). The
+# watch shows that address as a QR code and sends the code back here
+# (2026-12-10, proven at the owner's Mac). Codex's is its device code: a
+# link and a short code, for any phone. Either way a wearer away from the
+# computer can sign it back in.
 SIGNIN_RUN_SECONDS = 15 * 60
 SIGNIN_CODE_WAIT = 10.0
 _SIGNIN_RUNS = {}
 _SIGNIN_RUNS_LOCK = threading.Lock()
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# A terminal link's wrapping (OSC 8, which Claude Code puts round its
+# address on a terminal) and any other OSC string.
+_OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _DEVICE_URL = re.compile(r"https://\S+")
+_TTY_URL = re.compile(r"https://[^\s\x1b\x07]+")
+# What a pasted Claude Code code may hold: the page's code, "#", its state.
+_PASTED_CODE = re.compile(r"[A-Za-z0-9_#-]{1,512}")
+SIGNIN_CODE_RESULT_WAIT = 20.0
+# The terminal each Claude Code sign-in runs on: agent -> (process, fd).
+_SIGNIN_TTY = {}
 _DEVICE_CODE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b")
 
 
@@ -2395,6 +2407,9 @@ def _launch_signin(agent, popen, where=None):
         if not ensure_claude_on_path():
             return {"ok": False, "status": "claude not on PATH"}, None
         command = ["claude", "auth", "login"]
+        master = _signin_terminal()
+        if master is not None:
+            return _launch_claude_on_terminal(command, popen, *master)
     try:
         proc = (popen or subprocess.Popen)(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -2424,6 +2439,31 @@ def _launch_signin(agent, popen, where=None):
         finally:
             found.set()
 
+    threading.Thread(target=read, daemon=True, name="signin-read").start()
+    _watch_signin(agent, proc)
+    if agent == "codex" and where == "computer":
+        # The page's address is Codex's word that its sign-in started
+        # (and its browser was asked to open); the address itself stays
+        # on the computer.
+        found.wait(SIGNIN_CODE_WAIT)
+        if not seen["url"]:
+            _stop_signin(proc)
+            return {"ok": False, "status": "Codex could not open its sign-in on this computer"}, None
+        answer = {"ok": True, "status": "opened"}
+    elif agent == "codex":
+        found.wait(SIGNIN_CODE_WAIT)
+        if not (seen["url"] and seen["code"]):
+            _stop_signin(proc)
+            return {"ok": False, "status": "Codex did not give a sign-in code"}, None
+        answer = {"ok": True, "status": "code", "url": seen["url"],
+                  "code": seen["code"], "expires_in": 900}
+    else:
+        answer = {"ok": True, "status": "opened"}
+    return answer, proc
+
+
+def _watch_signin(agent, proc, on_end=None):
+    """Wait for a sign-in to end in a thread of its own, then tidy up."""
     def finish():
         try:
             proc.wait(timeout=SIGNIN_RUN_SECONDS)
@@ -2444,29 +2484,110 @@ def _launch_signin(agent, popen, where=None):
         # clears the condition, a failure keeps it.
         forget_signed_in(agent)
         signed_in(agent=agent, wait=0)
+        if on_end is not None:
+            on_end()
         print("relay: sign-in for %s ended" % agent, file=sys.stderr)
 
-    threading.Thread(target=read, daemon=True, name="signin-read").start()
     threading.Thread(target=finish, daemon=True, name="signin-wait").start()
-    if agent == "codex" and where == "computer":
-        # The page's address is Codex's word that its sign-in started
-        # (and its browser was asked to open); the address itself stays
-        # on the computer.
-        found.wait(SIGNIN_CODE_WAIT)
-        if not seen["url"]:
-            _stop_signin(proc)
-            return {"ok": False, "status": "Codex could not open its sign-in on this computer"}, None
-        answer = {"ok": True, "status": "opened"}
-    elif agent == "codex":
-        found.wait(SIGNIN_CODE_WAIT)
-        if not (seen["url"] and seen["code"]):
-            _stop_signin(proc)
-            return {"ok": False, "status": "Codex did not give a sign-in code"}, None
-        answer = {"ok": True, "status": "code", "url": seen["url"],
-                  "code": seen["code"], "expires_in": 900}
-    else:
-        answer = {"ok": True, "status": "opened"}
+
+
+def _signin_terminal():
+    """A terminal for Claude Code's sign-in, or None where there is none
+    (Windows): its "Paste code here" prompt reads only from a terminal and
+    ignored a pipe (2026-12-10). Wide, so its address is never wrapped or
+    clipped: on a narrow one the QR code held half an address."""
+    return _host.pseudo_terminal(columns=1000, rows=50)
+
+
+def _launch_claude_on_terminal(command, popen, master, slave):
+    """Claude Code's sign-in on a terminal: its browser opens on the
+    computer as before, and the answer carries the address it printed, for
+    the watch's QR code. Neither the address nor anything typed is logged."""
+    try:
+        proc = (popen or subprocess.Popen)(
+            command, stdin=slave, stdout=slave, stderr=slave,
+            start_new_session=True, close_fds=True)
+    except OSError:
+        os.close(master)
+        os.close(slave)
+        return dict(_SIGNIN_NOT_STARTED), None
+    os.close(slave)
+    seen = {"url": None}
+    found = threading.Event()
+
+    def read():
+        # Drains the terminal so the CLI never blocks; finds the address.
+        text = ""
+        try:
+            while True:
+                data = os.read(master, 4096)
+                if not data:
+                    break
+                if seen["url"]:
+                    continue
+                text = (text + data.decode("utf-8", "replace"))[-16384:]
+                plain = _ANSI.sub("", _OSC.sub("", text))
+                url = _TTY_URL.search(plain)
+                # Whole only once something follows it on the line.
+                if url and url.end() < len(plain):
+                    seen["url"] = url.group(0)
+                    found.set()
+        except OSError:
+            pass
+        finally:
+            found.set()
+            # Closed here, once nothing holds the other end: closed from
+            # another thread while this read waited, it hung (macOS).
+            try:
+                os.close(master)
+            except OSError:
+                pass
+
+    def closed():
+        with _SIGNIN_RUNS_LOCK:
+            if _SIGNIN_TTY.get("claude", (None,))[0] is proc:
+                del _SIGNIN_TTY["claude"]
+
+    with _SIGNIN_RUNS_LOCK:
+        _SIGNIN_TTY["claude"] = (proc, master)
+    threading.Thread(target=read, daemon=True, name="signin-read").start()
+    _watch_signin("claude", proc, on_end=closed)
+    found.wait(SIGNIN_CODE_WAIT)
+    answer = {"ok": True, "status": "opened"}
+    if seen["url"]:
+        answer["url"] = seen["url"]
     return answer, proc
+
+
+def send_signin_code(agent, code, wait=SIGNIN_CODE_RESULT_WAIT):
+    """Type the code a phone's sign-in page gave into the Claude Code
+    sign-in this relay started, and say how it ended. Only to a run of
+    ours still waiting; only the characters such a code has; never
+    logged. Never raises."""
+    if agent != "claude":
+        return {"ok": False, "status": "Only Claude Code's sign-in takes a code"}
+    if not isinstance(code, str) or not _PASTED_CODE.fullmatch(code.strip()):
+        return {"ok": False, "status": "That is not a sign-in code. Copy it again from the page."}
+    with _SIGNIN_RUNS_LOCK:
+        run = _SIGNIN_RUNS.get("claude")
+        tty = _SIGNIN_TTY.get("claude")
+        proc = run.get("proc") if run else None
+        live = bool(proc is not None and tty and tty[0] is proc and proc.poll() is None)
+    if not live:
+        return {"ok": False, "status": "No sign-in is waiting. Tap Sign in again."}
+    try:
+        os.write(tty[1], code.strip().encode())
+        time.sleep(0.3)   # typed, then Return: as one paste it was not taken
+        os.write(tty[1], b"\r")
+    except OSError:
+        return {"ok": False, "status": "No sign-in is waiting. Tap Sign in again."}
+    try:
+        result = proc.wait(timeout=wait)
+    except Exception:  # noqa: BLE001 — still checking
+        return {"ok": True, "status": "checking"}
+    if result == 0:
+        return {"ok": True, "status": "signed_in"}
+    return {"ok": False, "status": "That code did not work. Tap Sign in for a new one."}
 
 
 def say_guard(session_id, force=False, live=None):
@@ -6526,10 +6647,15 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def _post_signin(self, path, query):
         """{"agent": "claude" | "codex", "where": "computer"?} → what
-        start_signin says."""
+        start_signin says; {"agent": "claude", "code": …} → what
+        send_signin_code says."""
         body = self._read_json()
         agent = body.get("agent") if isinstance(body, dict) else None
         where = body.get("where") if isinstance(body, dict) else None
+        if isinstance(body, dict) and "code" in body:
+            # The code a phone's sign-in page gave, for the waiting run.
+            self._send_json(send_signin_code(agent, body.get("code")), 200)
+            return
         answer = start_signin(agent, where=where)
         known = isinstance(agent, str) and agent in SIGNIN_SAYS
         self._send_json(answer, 200 if answer.get("ok") or known else 400)

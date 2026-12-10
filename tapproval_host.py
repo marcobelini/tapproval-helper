@@ -226,6 +226,24 @@ _CREATE_NEW_PROCESS_GROUP = 0x00000200
 _CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
 
+def pseudo_terminal(columns=1000, rows=50):
+    """A pseudo-terminal (main end, program's end) of the given size, or
+    None where there is none (Windows). For a program that reads only from
+    a terminal: Claude Code's sign-in ignored a pipe (2026-12-10)."""
+    if is_windows():
+        return None
+    try:
+        import fcntl
+        import pty
+        import struct
+        import termios
+        main, program = pty.openpty()
+        fcntl.ioctl(program, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+        return main, program
+    except Exception:  # noqa: BLE001 — no terminal; the caller does without
+        return None
+
+
 def popen_detached(command, **kwargs):
     """``subprocess.Popen`` for a child that outlives this process: its own
     session on POSIX, its own process group and no console on Windows.

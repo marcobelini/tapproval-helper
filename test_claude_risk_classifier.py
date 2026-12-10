@@ -14953,6 +14953,7 @@ class TestSigningInFromTheWrist:
         monkeypatch.setattr(watch_relay, "_SIGNIN", {"at": 0.0, "in": None})
         monkeypatch.setattr(watch_relay, "_SIGNIN_CODEX", {"at": 0.0, "in": None})
         monkeypatch.setattr(watch_relay, "_SIGNIN_RUNS", {})
+        monkeypatch.setattr(watch_relay, "_SIGNIN_TTY", {})
         for key in ("signin", "signin_codex"):
             watch_relay.clear_condition(key)
         yield
@@ -15027,6 +15028,128 @@ class TestSigningInFromTheWrist:
         watch_relay.start_signin("claude", popen=popen)
         assert watch_relay.start_signin("claude", popen=popen)["status"] == "opened"
         assert len(started) == 1, "never two sign-ins racing"
+        proc.done.set()
+
+    class _TtyProc(_Proc):
+        """A stand-in Claude Code on a real terminal: it prints its address
+        the way 2.1.334 does (a terminal link), then reads what is typed."""
+        URL = "https://claude.ai/oauth/authorize?z-abc_DEF-123"
+
+        def __init__(self, code=0):
+            super().__init__([], code)
+            self.typed = b""
+            self.fd = None
+            self.lock = threading.Lock()
+
+        def start(self, fd):
+            import os as _os
+            self.fd = _os.dup(fd)
+            _os.write(self.fd, ("Opening browser to sign in\u2026\r\nIf the browser didn't open, visit: "
+                                "\x1b]8;;%s\x07%s\x1b]8;;\x07\r\nPaste code here if prompted > "
+                                % (self.URL, self.URL)).encode())
+            return self
+
+        def wait(self, timeout=None):
+            # Ended: its end of the terminal closes, as a real one's does.
+            result = super().wait(timeout)
+            with self.lock:   # the relay waits on it from two threads
+                if self.done.is_set() and self.fd is not None:
+                    self.read_typed(seconds=0.5)   # what was typed before it ended
+                    fd, self.fd = self.fd, None
+                    os.close(fd)
+            return result
+
+        def read_typed(self, until=b"\r", seconds=5):
+            import os as _os
+            import select as _select
+            end = time.time() + seconds
+            while self.fd is not None and not (until in self.typed or b"\r" in self.typed) \
+                    and time.time() < end:
+                if _select.select([self.fd], [], [], 0.2)[0]:
+                    self.typed += _os.read(self.fd, 4096)
+            return self.typed
+
+    @pytest.fixture
+    def quiet_ends(self, monkeypatch):
+        """Each sign-in here ends asking the agent again in a thread of its
+        own: answered at once, and over before the next test, which would
+        otherwise wait on it (test_a_finished_sign_in_asks_again does)."""
+        monkeypatch.setattr(watch_relay, "signed_in", lambda **k: None)
+        yield
+        _wait_until(lambda: not [t for t in threading.enumerate() if t.name == "signin-wait"],
+                    what="this test's sign-ins to end")
+
+    def _start_on_terminal(self, monkeypatch, proc):
+        monkeypatch.setattr(watch_relay, "ensure_claude_on_path", lambda: True)
+        if watch_relay._signin_terminal() is None:
+            pytest.skip("no terminal on this host (Windows): the browser alone")
+        given = {}
+
+        def popen(cmd, **k):
+            given.update(k, cmd=cmd)
+            return proc.start(k["stdin"])
+        return watch_relay.start_signin("claude", popen=popen), given
+
+    def test_claude_code_gives_its_address_for_the_phone(self, monkeypatch, quiet_ends):
+        """2026-12-10, at the owner's Mac: the address Claude Code prints,
+        scanned on a phone and approved there, signs it in once the page's
+        code is pasted back. It runs on a terminal, its link wrapping off."""
+        proc = self._TtyProc()
+        answer, given = self._start_on_terminal(monkeypatch, proc)
+        assert answer == {"ok": True, "status": "opened", "url": self._TtyProc.URL}
+        assert given["cmd"] == ["claude", "auth", "login"]
+        assert given["stdin"] == given["stdout"] == given["stderr"]
+        proc.done.set()
+
+    def test_the_pasted_code_is_typed_into_the_waiting_sign_in(self, monkeypatch, quiet_ends, capsys):
+        proc = self._TtyProc(code=0)
+        self._start_on_terminal(monkeypatch, proc)
+        code = "Ab3_x-Y9#st4te-Z_"
+        threading.Timer(0.5, proc.done.set).start()
+        assert watch_relay.send_signin_code("claude", code, wait=5) == {
+            "ok": True, "status": "signed_in"}
+        # Return, which a terminal not in raw mode hands on as a newline.
+        assert proc.read_typed(until=b"\n") in (code.encode() + b"\r", code.encode() + b"\n")
+        logged = capsys.readouterr()
+        assert code not in logged.err + logged.out
+        assert self._TtyProc.URL not in logged.err + logged.out
+
+    def test_a_code_claude_code_refuses_says_so(self, monkeypatch, quiet_ends):
+        proc = self._TtyProc(code=1)
+        self._start_on_terminal(monkeypatch, proc)
+        threading.Timer(0.5, proc.done.set).start()
+        answer = watch_relay.send_signin_code("claude", "wrong#code", wait=5)
+        assert answer == {"ok": False,
+                          "status": "That code did not work. Tap Sign in for a new one."}
+
+    @pytest.mark.parametrize("code", ["", "has space", "semi;colon", "x" * 513, None, 42, "a\rb"])
+    def test_only_a_code_shaped_string_is_typed(self, monkeypatch, quiet_ends, code):
+        proc = self._TtyProc()
+        self._start_on_terminal(monkeypatch, proc)
+        answer = watch_relay.send_signin_code("claude", code, wait=1)
+        assert answer["ok"] is False and "not a sign-in code" in answer["status"]
+        assert proc.read_typed(seconds=0.3) == b""
+        proc.done.set()
+
+    def test_a_code_with_no_sign_in_waiting_is_refused(self):
+        assert watch_relay.send_signin_code("claude", "abc#def")["status"] == (
+            "No sign-in is waiting. Tap Sign in again.")
+        assert watch_relay.send_signin_code("codex", "abc#def")["ok"] is False
+
+    def test_a_finished_sign_in_takes_no_code(self, monkeypatch, quiet_ends):
+        proc = self._TtyProc()
+        self._start_on_terminal(monkeypatch, proc)
+        proc.done.set()
+        answer = watch_relay.send_signin_code("claude", "abc#def", wait=1)
+        assert answer["status"] == "No sign-in is waiting. Tap Sign in again."
+
+    def test_with_no_terminal_claude_code_still_opens_the_browser(self, monkeypatch, quiet_ends):
+        """Windows has no terminal to give it: the browser alone, as before."""
+        monkeypatch.setattr(watch_relay, "ensure_claude_on_path", lambda: True)
+        monkeypatch.setattr(watch_relay, "_signin_terminal", lambda: None)
+        proc = self._Proc(["If the browser didn't open, visit: https://claude.ai/x\n"])
+        answer = watch_relay.start_signin("claude", popen=lambda cmd, **k: proc)
+        assert answer == {"ok": True, "status": "opened"}
         proc.done.set()
 
     def test_codex_gives_a_code_for_any_phone(self, monkeypatch):
@@ -19025,6 +19148,20 @@ class TestTheRelayRefusesASimulator:
             assert self._post(base + "/signin", body, simulator=None)[0] == 200
         assert asked == [("codex", "computer"), ("codex", None)]
 
+    def test_a_code_goes_to_the_waiting_sign_in_not_a_new_one(self, relay, monkeypatch):
+        """2026-12-10: the code a phone's page gave comes back on /signin."""
+        typed = []
+        monkeypatch.setattr(watch_relay, "start_signin",
+                            lambda *a, **k: pytest.fail("a new sign-in"))
+        monkeypatch.setattr(watch_relay, "send_signin_code",
+                            lambda agent, code: typed.append((agent, code))
+                            or {"ok": True, "status": "signed_in"})
+        base, _ = relay
+        status, answer = self._post(base + "/signin", {"agent": "claude", "code": "a#b"},
+                                    simulator=None)
+        assert (status, answer) == (200, {"ok": True, "status": "signed_in"})
+        assert typed == [("claude", "a#b")]
+
     def test_the_answering_routes_carry_the_rule(self):
         post = watch_relay.RelayHandler.ROUTES["POST"]
         guarded = {p for p, (_, rules) in post.items() if rules.get("no_simulator")}
@@ -21137,11 +21274,13 @@ class TestTheInstallerEndsWithTheNextSteps:
     that ran it repeats to them (a new Codex in the ChatGPT app runs it,
     2026-12-01). So it ends with the one step left, the set-up card on the
     watch: Tapproval is already running, so the watch can pair at once
-    (2026-12-06, setup in the fewest steps). Before it, as notes and not
+    (2026-12-06, setup in the fewest steps). After it, as notes and not
     steps, only those that apply: Codex's trust if Codex was there before
-    the install, the next Claude Code session if Claude Code was. Decided
-    from what was there before, because the install itself creates Claude
-    Code's settings folder."""
+    the install, the next Claude Code session if Claude Code was. The step
+    comes before the notes because the agent repeats them in order: with
+    the notes first, Codex told its user to trust the hooks before opening
+    the watch (2026-12-09). Decided from what was there before, because the
+    install itself creates Claude Code's settings folder."""
 
     @staticmethod
     def _script():
@@ -21155,7 +21294,7 @@ class TestTheInstallerEndsWithTheNextSteps:
         """Run the script's own detection and its ending, in a scratch home."""
         script = self._script()
         detect = script[script.index('had_codex=""'):script.index("# One call: --watch")]
-        ending = script[script.index("# The one step left comes last"):]
+        ending = script[script.index("# The one step left comes first"):]
         home = tempfile.mkdtemp()
         try:
             if codex:
@@ -21169,10 +21308,12 @@ class TestTheInstallerEndsWithTheNextSteps:
         finally:
             shutil.rmtree(home, ignore_errors=True)
 
-    def test_the_next_steps_are_the_last_thing_it_says(self):
+    def test_the_next_step_comes_after_ready_and_nothing_but_notes_follow_it(self):
         script = self._script()
-        assert script.rstrip().endswith('echo "     card \\"Tapproval is set up\\"."')
+        ending = script[script.index('echo "Next: open Tapproval'):]
         assert script.index('echo "Next: open Tapproval') > script.index("TAPPROVAL_BASE_READY")
+        assert ending.index('card \\"Tapproval is set up\\"') < ending.index('"After that:"')
+        assert "python3" not in ending and "git " not in ending
         assert "name is at the top of the watch's list" not in script
 
     @posix_scripts
@@ -21181,7 +21322,7 @@ class TestTheInstallerEndsWithTheNextSteps:
         assert "Codex: when it next starts, choose \"Trust all\"" in out
         assert "Claude Code" not in out
         assert "send any message" not in out, "the installer already started Tapproval"
-        assert out.rstrip().endswith('card "Tapproval is set up".')
+        assert out.index('card "Tapproval is set up".') < out.index("Codex: when it next starts")
 
     @posix_scripts
     def test_claude_code_alone_gets_a_note_not_a_restart_step(self):
@@ -21194,13 +21335,16 @@ class TestTheInstallerEndsWithTheNextSteps:
     @posix_scripts
     def test_with_no_agent_found_the_card_is_all_it_says(self):
         out = self._ending(codex=False, claude=False)
-        assert "Your agents" not in out
+        assert "After that" not in out
         assert out.strip().startswith("Next: open Tapproval on your watch")
+        assert out.rstrip().endswith('card "Tapproval is set up".')
 
     @posix_scripts
-    def test_both_agents_are_numbered_in_turn(self):
+    def test_the_watch_comes_first_then_each_agent_in_turn(self):
         out = self._ending(codex=True, claude=True)
-        assert out.index("Codex:") < out.index("Claude Code:") < out.index("Next: open Tapproval")
+        assert out.strip().startswith("Next: open Tapproval on your watch")
+        assert (out.index("Next: open Tapproval") < out.index("After that:")
+                < out.index("Codex:") < out.index("Claude Code:"))
 
     @posix_scripts
     def test_its_ending_survives_curl_pipe_bash(self, tmp_path):
@@ -21238,12 +21382,14 @@ class TestTheInstallerEndsWithTheNextSteps:
         if not os.path.isfile(path):
             pytest.skip("install.ps1 not in this layout")
         text = open(path, encoding="utf-8").read()
-        ending = text.index("# The one step left comes last")
+        ending = text.index("# The one step left comes first")
         assert ending > text.index("TAPPROVAL_BASE_READY")
+        tail = text[ending:]
         for words in ("Trust all", "Claude Code: your next session sends", "Next: open Tapproval",
-                      "Tapproval is set up"):
-            assert words in text[ending:]
-        assert text.rstrip().endswith('Write-Host "     card `"Tapproval is set up`"."')
+                      "Tapproval is set up", "After that:"):
+            assert words in tail
+        assert (tail.index("Next: open Tapproval") < tail.index("After that:")
+                < tail.index("Trust all") < tail.index("Claude Code: your next session sends"))
         assert text.index("$HadCodex = ") < text.index("--install --watch")
 
 
@@ -22109,11 +22255,13 @@ class TestCiRunsWhatTheChangeCanBreak:
             subprocess.run(["git", *args], cwd=repo, env=env, check=True, capture_output=True)
         state = tmp_path / "state"
 
-        def run(action, scope, ci=True, run_id="7", part=None):
+        def run(action, scope, ci=True, run_id="7", part=None, event=None):
             run_env = {k: v for k, v in env.items() if not k.startswith("GITHUB_")}
             run_env["TAPPROVAL_CI_STATE"] = str(state)
             if ci:
                 run_env.update(GITHUB_ACTIONS="true", GITHUB_RUN_ID=run_id)
+            if event:
+                run_env["GITHUB_EVENT_NAME"] = event
             extra = [part] if part else []
             return subprocess.run(["bash", str(repo / "ci-tree-cache.sh"), action, scope, *extra],
                                   cwd=repo, env=run_env, capture_output=True, text=True,
@@ -22149,6 +22297,34 @@ class TestCiRunsWhatTheChangeCanBreak:
         run("record", "full")
         assert len((state / "passed-trees").read_text().splitlines()) == 200
 
+    def test_a_one_face_pass_excuses_its_own_kind_and_light_but_never_full(self, tmp_path):
+        """A pull request runs the watch flows on the smallest face only
+        (2026-12-09) and records "full-smallest". That still owes the
+        largest face, so it never excuses a full run; the push to main asks
+        for it by name and runs only the flows that are left."""
+        run, state = self._tree_repo(tmp_path)
+        assert run("record", "full-smallest", run_id="70", part="native").returncode == 0
+        assert " native:full-smallest 70 " in (state / "passed-trees").read_text()
+        assert run("check", "full", part="native").returncode == 1, "the largest face is still owed"
+        assert run("check", "full").returncode == 1
+        assert run("check", "full-smallest", part="native").returncode == 0
+        assert run("check", "light", part="native").returncode == 0, "a light run has no flows to owe"
+        run("record", "full", run_id="71", part="native")
+        assert run("check", "full-smallest", part="native").returncode == 0, "a full pass covers it"
+
+    def test_ci_local_runs_one_face_per_pull_request_and_the_other_at_the_merge(self):
+        (local,) = _ci_files("ci-local.sh")
+        pr = local.index("    pull_request:*)")
+        push = local.index("    push:refs/heads/main)")
+        assert "FLOW_FACES=smallest" in local[pr:push] and "RECORD_SCOPE=full-smallest" in local[pr:push]
+        after = local[push:push + 400]
+        assert "./ci-tree-cache.sh check full-smallest native" in after
+        assert "FLOW_FACES=largest" in after and "WHICH=flows" in after
+        # Only native runs of the full scope pick a face; everything else is both.
+        assert 'if [ "$CACHE_PART" = native ] && [ "$SCOPE" != light ]; then' in local
+        assert './ci-tree-cache.sh record "${RECORD_SCOPE:-$SCOPE}" "$CACHE_PART"' in local
+        assert "if wants all native watch purchase flows; then" in local, "the flows still wait their turn"
+
     def test_a_native_pass_lets_its_merge_skip_but_never_excuses_everything(self, tmp_path):
         """Whole-repo review, 2026-12-02 (E1): the Mac mini runs `native`,
         and only `all` asked or recorded, so a merge to main re-ran the
@@ -22175,6 +22351,21 @@ class TestCiRunsWhatTheChangeCanBreak:
         assert run("check", "light", part="native").returncode == 0
         assert run("check", "full", part="native").returncode == 1
 
+    def test_the_weekly_and_manual_runs_never_skip_a_passed_tree(self, tmp_path):
+        """The weekly run is the complete integration proof. On 2026-12-07
+        it found its tree in the list and ended in 0.1 minutes, proving
+        nothing; a push or a pull request still may skip."""
+        run, _ = self._tree_repo(tmp_path)
+        run("record", "full", run_id="60", part="native")
+        for event in ("schedule", "workflow_dispatch"):
+            again = run("check", "full", part="native", event=event)
+            assert again.returncode == 1 and "proves the tree again" in again.stdout, event
+            assert run("check", "full", event=event).returncode == 1, event
+        assert run("check", "full", part="native", event="push").returncode == 0
+        assert run("check", "full", part="native", event="pull_request").returncode == 0
+        assert run("record", "full", run_id="61", event="schedule").returncode == 0
+        assert run("check", "full", event="push").returncode == 0, "a weekly pass is still recorded"
+
     def test_an_unknown_part_is_refused(self, tmp_path):
         run, state = self._tree_repo(tmp_path)
         assert run("record", "full", part="helper").returncode == 1
@@ -22185,7 +22376,7 @@ class TestCiRunsWhatTheChangeCanBreak:
         ask = local.index('./ci-tree-cache.sh check "$SCOPE" "$CACHE_PART"')
         assert ask < local.index("uvx --quiet --python"), "asked before any work"
         assert ('[ -n "$CACHE_PART" ] && [ "${#SKIPPED[@]}" -eq 0 ] '
-                '&& ./ci-tree-cache.sh record "$SCOPE" "$CACHE_PART"') in local
+                '&& ./ci-tree-cache.sh record "${RECORD_SCOPE:-$SCOPE}" "$CACHE_PART"') in local
         # The Mac mini's job runs `native` (tests.yml); `all` and `native`
         # are the two that ask, and nothing else does.
         assert 'all) CACHE_PART=all ;;' in local and 'native) CACHE_PART=native ;;' in local
@@ -22406,7 +22597,9 @@ class TestCiFailsSafeOnWhatItCannotRead:
         the flows and purchase tests went unrun, unremarked."""
         script = open(os.path.join(_ROOT, "ci-local.sh"), encoding="utf-8").read()
         assert '"$SCOPE" = full' not in script
-        assert script.count('"$SCOPE" != light') == 3
+        # The flows, the purchase tests, and (2026-12-09) which face a
+        # pull request runs.
+        assert script.count('"$SCOPE" != light') == 4
 
     @pytest.mark.private_layout
     def test_a_file_moved_out_of_watchapp_still_counts_as_a_watch_change(self, tmp_path):
@@ -22865,8 +23058,11 @@ class TestCiCanBeMovedToThisMacAndBack:
                 # Both modes run these, so they follow the variable: GitHub's
                 # Linux when unset, the Mac when GitHub starts nothing at all
                 # (2026-11-02, when they alone kept the mini from helping).
+                # On the Mac they ask for any of its runners, never for
+                # tapproval-mini: the light runner takes them while the
+                # native job holds that one (2026-12-09).
                 assert ("runs-on: ${{ vars.CI_RUNNER == 'self-hosted' && "
-                        "fromJSON('[\"self-hosted\",\"macOS\",\"tapproval-mini\"]') "
+                        "fromJSON('[\"self-hosted\",\"macOS\"]') "
                         "|| 'ubuntu-latest' }}") in body, name
                 continue
             if name == "purchase":
@@ -22942,6 +23138,43 @@ class TestCiCanBeMovedToThisMacAndBack:
         run, runner = self._install(tmp_path, lambda real: real)
         assert (runner / "unpacked-marker").exists(), run.stdout + run.stderr
         assert "refusing" not in run.stderr
+
+    @pytest.mark.private_layout
+    @pytest.mark.parametrize("which", ["", "light"])
+    def test_the_light_runner_never_takes_the_native_job(self, tmp_path, which):
+        """The second runner on the Mac (2026-12-09) gets a name and a
+        folder of its own, and never the tapproval-mini label: with it, it
+        would start a second native run on the same simulators."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text(
+            '#!/bin/bash\n'
+            'case "$*" in\n'
+            '  "auth status") exit 0 ;;\n'
+            '  *registration-token*) echo fake-token ;;\n'
+            '  *) echo "unexpected gh $*" >&2; exit 2 ;;\n'
+            'esac\n')
+        (bin_dir / "gh").chmod(0o755)
+        home = tmp_path / "home"
+        folder = home / (".tapproval-ci-runner-light" if which else ".tapproval-ci-runner")
+        folder.mkdir(parents=True)
+        for name in ("config.sh", "svc.sh"):
+            (folder / name).write_text('#!/bin/bash\necho "%s $*" >> "$HOME/calls"\n' % name)
+            (folder / name).chmod(0o755)
+        shutil.copy(os.path.join(_ROOT, "ci-runner.sh"), tmp_path / "ci-runner.sh")
+        env = dict(os.environ, PATH="%s:%s" % (bin_dir, os.environ["PATH"]), HOME=str(home))
+        run = subprocess.run(["bash", str(tmp_path / "ci-runner.sh"), "install", *([which] if which else [])],
+                             env=env, capture_output=True, text=True, timeout=30)
+        assert run.returncode == 0, run.stdout + run.stderr
+        config = [line for line in (home / "calls").read_text().splitlines() if line.startswith("config.sh")]
+        assert len(config) == 1, config
+        labels = config[0].split("--labels ", 1)[1].split()[0].split(",")
+        name = config[0].split("--name ", 1)[1].split()[0]
+        if which:
+            assert name == "tapproval-mini-light"
+            assert "tapproval-mini" not in labels and {"self-hosted", "macOS"} <= set(labels), labels
+        else:
+            assert name == "tapproval-mini" and "tapproval-mini" in labels
 
     @pytest.mark.private_layout
     @pytest.mark.parametrize("published", [lambda real: "0" * 64, lambda real: ""],
@@ -23139,7 +23372,7 @@ class TestWatchSimulatorsAreChosenBySize:
             'esac\n') % {"d": tmp_path, "e": events, "made": made}
 
     def _flows(self, tmp_path, fail_face=None, devices=None, create=True, keep=False,
-               lock_pid=None, workers=None):
+               lock_pid=None, workers=None, faces=None):
         """watch-flows.sh itself, against a stand-in Xcode whose test runs
         take two seconds each and say when they started and stopped. Our
         own faces exist on the newest runtime unless devices says otherwise.
@@ -23190,6 +23423,9 @@ class TestWatchSimulatorsAreChosenBySize:
         env.pop("FLOWS_SIM_PREFIX", None)
         env.pop("SIM_LOCK_WAIT", None)
         env.pop("FLOWS_WORKERS", None)
+        env.pop("FLOW_FACES", None)
+        if faces is not None:
+            env["FLOW_FACES"] = faces
         if workers is not None:
             env["FLOWS_WORKERS"] = str(workers)
         if fail_face:
@@ -23216,6 +23452,22 @@ class TestWatchSimulatorsAreChosenBySize:
         assert len(starts) == 2 and len(ends) == 2, events
         assert max(starts) < min(ends), "the second face waited for the first: %s" % events
         assert run.stdout.count("TEST SUCCEEDED") == 2
+
+    @pytest.mark.private_layout
+    @pytest.mark.parametrize("faces", ["smallest", "largest"])
+    def test_flow_faces_runs_one_face(self, tmp_path, faces):
+        """CI: a pull request runs the smallest face, its merge the largest
+        (2026-12-09)."""
+        run, events = self._flows(tmp_path, faces=faces)
+        assert run.returncode == 0, run.stdout + run.stderr
+        assert len([e for e in events if e.startswith("start")]) == 1, events
+        assert run.stdout.count("TEST SUCCEEDED") == 1
+
+    @pytest.mark.private_layout
+    def test_an_unknown_face_is_refused_rather_than_run_as_both(self, tmp_path):
+        run, events = self._flows(tmp_path, faces="tiny")
+        assert run.returncode == 2 and "FLOW_FACES" in run.stderr, run.stderr
+        assert not [e for e in events if e.startswith("start")]
 
     @pytest.mark.private_layout
     def test_each_face_splits_its_tests_across_two_clones(self, tmp_path):
@@ -28863,7 +29115,7 @@ esac
             (stub / name).write_text(body)
             (stub / name).chmod(0o755)
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("GITHUB_", "FLOWS_", "ALL_SIZES", "SIM_"))
+               if not k.startswith(("GITHUB_", "FLOWS_", "FLOW_FACES", "ALL_SIZES", "SIM_"))
                and not k.endswith(("_SIM_PREFIX", "_FACE", "_KEEP_SIM"))}
         env.update(PATH="%s:%s" % (stub, os.environ["PATH"]), STUB_DIR=str(stub),
                    TMPDIR=str(tmp_path) + "/", SIM_LOCK_DIR=str(tmp_path / "locks"),
@@ -35639,3 +35891,203 @@ class TestHomeParentOnEverySystem:
     def test_inside_home_keeps_its_tier(self, windows_home, command):
         risk, rules = crc.classify_bash(command)
         assert risk == Risk.HIGH, (command, risk, rules)
+
+
+class TestIdleSimulatorsSwitchOff:
+    """A simulator left switched on holds 2-3 GB of the Mac mini's 24 GB.
+    On 2026-12-09 two iPhone simulators from other projects stayed on for
+    hours while CI swapped 13 of 14 GB and a test ran out of time.
+    WatchApp/sim-idle-off.py, run every ten minutes, switches off one that
+    nothing has touched for two hours. Against a stand-in xcrun, ps and
+    launchctl, never the real ones."""
+
+    UDID = "9630E9B2-D638-4741-8DCF-5E8AFD651716"
+    NAME = "HOV Gallery iPhone"
+    T0 = 1_800_000_000.0
+    # What the Mac shows for a booted simulator nobody uses: its own
+    # launchd_sim, the app inside it, and the Claude app's viewer waiting
+    # on notifyutil for as long as it is attached (seen 2026-12-09).
+    QUIET = [
+        "1200 launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/%s/data/var/run/launchd_bootstrap.plist" % UDID,
+        "3000000 /Users/x/Library/Developer/CoreSimulator/Devices/%s/data/Containers/Bundle/Application/A/HOV.app/HOV" % UDID,
+        "900 /Applications/Claude.app/Contents/Helpers/disclaimer -- xcrun simctl spawn %s notifyutil -v -w "
+        "com.apple.backboardd.orientation" % UDID,
+        "500 /bin/zsh -l",
+    ]
+    XCRUN = r'''#!/usr/bin/env python3
+import json, os, sys
+here = os.environ["STUB_DIR"]
+args = sys.argv[1:]
+devices = json.load(open(os.path.join(here, "devices.json")))
+if os.path.exists(os.path.join(here, "list-fails")):
+    sys.stderr.write("CoreSimulatorService is not running\n")
+    sys.exit(1)
+if args == ["simctl", "list", "devices", "booted", "-j"]:
+    print(json.dumps({"devices": {"rt": [d for d in devices if d["state"] == "Booted"]}}))
+elif args[:2] == ["simctl", "shutdown"]:
+    with open(os.path.join(here, "events"), "a") as f:
+        f.write("shutdown %s\n" % args[2])
+else:
+    sys.exit(1)
+'''
+
+    def _mac(self, tmp_path, names=None, ps=None):
+        stub = tmp_path / "stub"
+        stub.mkdir(exist_ok=True)
+        devices = [{"udid": self.UDID if n == self.NAME else "UDID-%d" % i, "name": n, "state": "Booted"}
+                   for i, n in enumerate(names or [self.NAME])]
+        (stub / "devices.json").write_text(json.dumps(devices))
+        (stub / "ps.txt").write_text("\n".join(self.QUIET + (ps or [])) + "\n")
+        for tool, body in (("xcrun", self.XCRUN),
+                           ("ps", '#!/bin/sh\ncat "$STUB_DIR/ps.txt"\n'),
+                           ("launchctl", '#!/bin/sh\necho "launchctl $*" >> "$STUB_DIR/events"\n')):
+            (stub / tool).write_text(body)
+            (stub / tool).chmod(0o755)
+        home = tmp_path / "home"
+        home.mkdir(exist_ok=True)
+        env = dict(os.environ, PATH="%s:%s" % (stub, os.environ["PATH"]), STUB_DIR=str(stub),
+                   HOME=str(home), SIM_TURN_DIR=str(tmp_path / "turn"), SIM_LOCK_DIR=str(tmp_path / "locks"))
+        for key in ("SIM_IDLE_STATE", "SIM_IDLE_LOG", "SIM_IDLE_DRY", "SIM_IDLE_HOURS", "SIM_IDLE_NOW"):
+            env.pop(key, None)
+        return stub, home, env
+
+    def _look(self, env, at, *args, **extra):
+        return subprocess.run(
+            [sys.executable, os.path.join(_ROOT, "WatchApp", "sim-idle-off.py")] + list(args),
+            env=dict(env, SIM_IDLE_NOW=str(at), **extra), capture_output=True, text=True, timeout=60)
+
+    def _events(self, stub):
+        path = stub / "events"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def _seen_long_ago(self, env):
+        """Its first sighting, three hours back (in use then or not)."""
+        run = self._look(env, self.T0 - 3 * 3600)
+        assert run.returncode == 0 and ", kept" in run.stdout and "switched off" not in run.stdout, run.stderr
+
+    @pytest.mark.private_layout
+    def test_a_simulator_nothing_touches_goes_off_after_two_hours(self, tmp_path):
+        stub, home, env = self._mac(tmp_path)
+        for at, said in ((self.T0, "first seen, kept"), (self.T0 + 3600, "idle 60 min, kept"),
+                         (self.T0 + 7199, "idle 119 min, kept")):
+            run = self._look(env, at)
+            assert run.returncode == 0 and said in run.stdout, (run.stdout, run.stderr)
+            assert self._events(stub) == []
+        run = self._look(env, self.T0 + 7200)
+        assert run.returncode == 0 and "switched off" in run.stdout, run.stderr
+        assert self._events(stub) == ["shutdown %s" % self.UDID]
+        log = (home / "Library" / "Logs" / "sim-idle-off.log").read_text()
+        assert "switched off %s" % self.NAME in log and "idle 120 min" in log and "about 2930 MB" in log
+
+    @pytest.mark.private_layout
+    @pytest.mark.parametrize("command", [
+        "4000 /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test -destination id=%s" % UDID,
+        "800 xcrun simctl io %s screenshot shot.png" % UDID,
+        "800 /usr/bin/xcrun simctl io booted screenshot shot.png",
+        "300 maestro --device booted test flow.yaml",
+        "200 bash ./gallery-e2e.sh --device HOV Gallery iPhone",
+    ])
+    def test_a_process_that_names_it_keeps_it_on(self, tmp_path, command):
+        stub, _, env = self._mac(tmp_path, ps=[command])
+        self._seen_long_ago(env)
+        run = self._look(env, self.T0)
+        assert run.returncode == 0 and "in use, kept" in run.stdout, (run.stdout, run.stderr)
+        assert self._events(stub) == []
+
+    @pytest.mark.private_layout
+    def test_a_held_turn_postpones_without_restarting_the_two_hours(self, tmp_path):
+        # 2026-12-09: runs queued for the turn all afternoon, and a turn that
+        # counted as use restarted every simulator's two hours at each look.
+        stub, _, env = self._mac(tmp_path)
+        self._seen_long_ago(env)
+        (tmp_path / "turn").mkdir()
+        os.symlink("%d@Wed Dec  9 10:00:00 2026|Tapmerge's ci-local.sh apps" % os.getpid(), tmp_path / "turn" / "turn")
+        for at in (self.T0, self.T0 + 600):
+            run = self._look(env, at)
+            assert "kept while a run has the simulator turn" in run.stdout, (run.stdout, run.stderr)
+            assert self._events(stub) == [], run.stdout
+        # A turn whose run is gone holds nothing, and the idle time counted on.
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        os.remove(tmp_path / "turn" / "turn")
+        os.symlink("%d@then|a run that ended" % gone.pid, tmp_path / "turn" / "turn")
+        run = self._look(env, self.T0 + 1200)
+        assert "idle 200 min, switched off" in run.stdout, run.stdout
+        assert self._events(stub) == ["shutdown %s" % self.UDID], run.stdout
+
+    @pytest.mark.private_layout
+    @pytest.mark.parametrize("label", ["Tapmerge's ci-local.sh apps", "Tapmerge focused tests (a5fix)"])
+    def test_a_held_turn_holds_back_only_its_own_projects_simulators(self, tmp_path, label):
+        # Overnight to 2026-12-10 the turn was free at 1 look in 57, nearly
+        # always Tapmerge's, and an idle HOV simulator stayed on 11 hours.
+        stub, _, env = self._mac(tmp_path, names=[self.NAME, "Tapmerge Local Watch L"])
+        self._seen_long_ago(env)
+        (tmp_path / "turn").mkdir()
+        os.symlink("%d@Thu Dec 10 01:00:00 2026|%s" % (os.getpid(), label), tmp_path / "turn" / "turn")
+        run = self._look(env, self.T0)
+        assert "Tapmerge Local Watch L: idle 180 min, kept while a run has the simulator turn" in run.stdout, run.stdout
+        assert "%s: idle 180 min, switched off" % self.NAME in run.stdout, run.stdout
+        assert self._events(stub) == ["shutdown %s" % self.UDID], run.stdout
+
+    @pytest.mark.private_layout
+    def test_a_shared_simulator_lock_keeps_its_simulator_on(self, tmp_path):
+        stub, _, env = self._mac(tmp_path, names=["Tapproval Watch 40mm"])
+        lock = tmp_path / "locks" / "Tapproval-Watch-40mm.lock"
+        lock.mkdir(parents=True)
+        (lock / "pid").write_text("%d\n" % os.getpid())
+        self._seen_long_ago(env)
+        run = self._look(env, self.T0)
+        assert "in use, kept" in run.stdout and self._events(stub) == [], run.stdout
+
+    @pytest.mark.private_layout
+    @pytest.mark.parametrize("name", ["Tapproval CI", "Tapproval CI Flows 40mm", "Tapmerge CI Watch S"])
+    def test_ci_simulators_are_never_switched_off(self, tmp_path, name):
+        stub, _, env = self._mac(tmp_path, names=[name])
+        self._look(env, self.T0 - 3 * 3600)
+        run = self._look(env, self.T0)
+        assert "CI's, left alone" in run.stdout and self._events(stub) == [], run.stdout
+
+    @pytest.mark.private_layout
+    def test_a_simulator_booted_again_starts_its_two_hours_afresh(self, tmp_path):
+        stub, _, env = self._mac(tmp_path)
+        self._seen_long_ago(env)
+        (stub / "devices.json").write_text("[]")      # switched off by hand meanwhile
+        self._look(env, self.T0 - 3600)
+        self._mac(tmp_path)                           # and booted again
+        run = self._look(env, self.T0)
+        assert "first seen, kept" in run.stdout and self._events(stub) == [], run.stdout
+
+    @pytest.mark.private_layout
+    def test_a_dry_run_switches_nothing_and_remembers_nothing_new(self, tmp_path):
+        stub, home, env = self._mac(tmp_path)
+        self._seen_long_ago(env)
+        state = home / ".local" / "state" / "sim-idle-off" / "last-used.json"
+        before = state.read_text()
+        run = self._look(env, self.T0, SIM_IDLE_DRY="1")
+        assert "would switch off" in run.stdout and self._events(stub) == [], run.stdout
+        assert state.read_text() == before
+
+    @pytest.mark.private_layout
+    def test_a_list_that_fails_is_said_and_switches_nothing(self, tmp_path):
+        stub, home, env = self._mac(tmp_path)
+        (stub / "list-fails").write_text("")
+        run = self._look(env, self.T0)
+        assert run.returncode == 1 and "CoreSimulatorService is not running" in run.stderr
+        assert "stopped:" in (home / "Library" / "Logs" / "sim-idle-off.log").read_text()
+        assert self._events(stub) == []
+
+    @pytest.mark.private_layout
+    def test_install_runs_a_copy_outside_the_checkout_and_uninstall_removes_it(self, tmp_path):
+        stub, home, env = self._mac(tmp_path)
+        run = self._look(env, self.T0, "install")
+        assert run.returncode == 0, run.stderr
+        agent = home / "Library" / "LaunchAgents" / "org.thoughtfulsteward.sim-idle-off.plist"
+        job = plistlib.loads(agent.read_bytes())
+        copy = home / ".local" / "share" / "sim-idle-off" / "sim-idle-off.py"
+        assert job["ProgramArguments"] == ["/usr/bin/python3", str(copy)]
+        assert job["StartInterval"] == 600
+        assert copy.read_text() == open(os.path.join(_ROOT, "WatchApp", "sim-idle-off.py"), encoding="utf-8").read()
+        assert "launchctl bootstrap gui/%d %s" % (os.getuid(), agent) in self._events(stub)
+        run = self._look(env, self.T0, "uninstall")
+        assert run.returncode == 0 and not agent.exists() and not copy.exists()
+        assert "launchctl bootout gui/%d/org.thoughtfulsteward.sim-idle-off" % os.getuid() in self._events(stub)

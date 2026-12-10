@@ -125,13 +125,18 @@ echo "    No watch app yet? https://apps.apple.com/app/tapproval/id6805869018"
 echo "    or the beta, where the unlock is free: https://testflight.apple.com/join/DWQq5jqa"
 echo "    Downloaded it but it's not on the watch? On the iPhone, open the"
 echo "    Watch app and tap Install under Available Apps."
-# The one step left comes last: people read the end of an installer, and
-# an agent that ran it repeats its last lines. Tapproval is already running
-# (--ensure above), so the watch can pair now; what each agent needs before
-# it sends its own questions is said first, as a note, not as a step.
+# The one step left comes first, then the agents' own notes. An agent that
+# ran this repeats these lines in this order: with the notes first, Codex
+# told its user to trust the hooks before opening the watch (2026-12-09).
+# Tapproval is already running (--ensure above), so the watch can pair now;
+# what each agent needs before it sends its own questions follows, as a
+# note, not as a step, in the order the guide gives (INSTALL.md).
 echo ""
+echo "Next: open Tapproval on your watch, on the same Wi-Fi, and tap Allow on the"
+echo "     card \"Tapproval is set up\"."
 if [ -n "$had_codex" ] || [ -n "$had_claude" ]; then
-  echo "Your agents:"
+  echo ""
+  echo "After that:"
   if [ -n "$had_codex" ]; then
     echo "  Codex: when it next starts, choose \"Trust all\" for Tapproval's two hooks"
     echo "     (in the ChatGPT app: Settings, Hooks). Until then it asks on the computer."
@@ -139,7 +144,4 @@ if [ -n "$had_codex" ] || [ -n "$had_claude" ]; then
   if [ -n "$had_claude" ]; then
     echo "  Claude Code: your next session sends its questions to the watch."
   fi
-  echo ""
 fi
-echo "Next: open Tapproval on your watch, on the same Wi-Fi, and tap Allow on the"
-echo "     card \"Tapproval is set up\"."

@@ -109,10 +109,13 @@ Write-Host "    No watch app yet? https://apps.apple.com/app/tapproval/id6805869
 Write-Host "    or the beta, where the unlock is free: https://testflight.apple.com/join/DWQq5jqa"
 Write-Host "    Downloaded it but it's not on the watch? On the iPhone, open the"
 Write-Host "    Watch app and tap Install under Available Apps."
-# The one step left comes last, and the agents' notes before it, as in install.sh.
+# The one step left comes first, then the agents' notes, as in install.sh.
 Write-Host ""
+Write-Host "Next: open Tapproval on your watch, on the same Wi-Fi, and tap Allow on the"
+Write-Host "     card `"Tapproval is set up`"."
 if ($HadCodex -or $HadClaude) {
-  Write-Host "Your agents:"
+  Write-Host ""
+  Write-Host "After that:"
   if ($HadCodex) {
     Write-Host "  Codex: when it next starts, choose `"Trust all`" for Tapproval's two hooks"
     Write-Host "     (in the ChatGPT app: Settings, Hooks). Until then it asks on the computer."
@@ -120,7 +123,4 @@ if ($HadCodex -or $HadClaude) {
   if ($HadClaude) {
     Write-Host "  Claude Code: your next session sends its questions to the watch."
   }
-  Write-Host ""
 }
-Write-Host "Next: open Tapproval on your watch, on the same Wi-Fi, and tap Allow on the"
-Write-Host "     card `"Tapproval is set up`"."
