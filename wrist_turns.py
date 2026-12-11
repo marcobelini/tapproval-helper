@@ -18,6 +18,10 @@ One event per wrist message, after the wearer's words appear in the
 transcript and a reply follows them, so a turn that was already running
 when the message went into the inbox is not mistaken for its answer.
 
+The event names the session, never the answer's words: the Mac bridge puts
+it into plain iCloud fields, from which Apple builds the closed watch's
+alert (owner, 2026-12-11).
+
 Standard library only; never raises past its callers.
 """
 
@@ -36,8 +40,6 @@ CHECK_EVERY = 2.0
 # The wearer's words are written after the send; a line stamped a little
 # earlier is clock rounding, not a turn typed at the computer.
 SLACK_SECONDS = 5.0
-# The first line of the answer, as a notification shows it.
-LINE_CHARS = 120
 
 _LOCK = threading.Lock()
 _WAITING = {}     # (agent, session_id) -> [sent_at, ...]
@@ -65,18 +67,6 @@ def note(session_id, agent="claude", now=None):
             _CHECKED[0] = 0.0
     except Exception:  # noqa: BLE001 — a send must never fail for this
         pass
-
-
-def first_line(text, limit=LINE_CHARS):
-    """The first line with words in it, cut at a word near ``limit``."""
-    for line in str(text or "").splitlines():
-        line = " ".join(line.split())
-        if line and line != "[code]":
-            if len(line) > limit:
-                cut = line[:limit].rsplit(" ", 1)[0] or line[:limit]
-                line = cut.rstrip(" ,;:") + "…"
-            return line
-    return ""
 
 
 def _stamp(turn):
@@ -163,7 +153,7 @@ def _read(agent, session_id):
                                        lambda: _claude_title(session_id, found[2]))
 
 
-def _event(agent, session_id, stamp, text, title):
+def _event(agent, session_id, stamp, title):
     who = "Codex" if agent == "codex" else "Claude"
     return {
         "id": "done-%s-%d" % (session_id[:12], int(stamp * 1000)),
@@ -171,7 +161,6 @@ def _event(agent, session_id, stamp, text, title):
         "session_id": session_id,
         "heading": who + " finished",
         "title": " ".join(str(title or "").split())[:60],
-        "line": first_line(text),
         "at": int(stamp),
     }
 
@@ -215,9 +204,9 @@ def _check(now, reader):
         reply = answered(turns, over, sends[0])
         if reply is None:
             continue
-        stamp, text = reply
+        stamp = reply[0]
         if not any(e["session_id"] == session_id and e["at"] == int(stamp) for e in _EVENTS):
-            _EVENTS.append(_event(agent, session_id, stamp, text, title_for()))
+            _EVENTS.append(_event(agent, session_id, stamp, title_for()))
         # Every message this reply came after is answered; one sent later
         # waits for its own.
         later = [t for t in sends if t > stamp]

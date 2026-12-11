@@ -24594,6 +24594,9 @@ class TestSilentFailuresStayLoud:
     ])
     def test_the_updater_says_a_pull_that_will_keep_failing(self, monkeypatch, returncode,
                                                             stderr, said):
+        # The plain pull of main ("report" mode); the signed path's own
+        # stuck and quiet cases are in TestSignedHelperUpdates.
+        monkeypatch.setattr(watch_relay, "UPDATE_SIGNATURES", "report")
         calls = []
         heads = iter(["aaa\n", "aaa\n"])
 
@@ -36128,9 +36131,11 @@ else:
 
 class TestAnAnswerToTheWristArrives:
     """#722 D and #1009 (owner, 2026-12-10): when a turn the wearer started
-    from the watch ends, /pending says so once, with the first line of the
-    answer, so an open watch can tap and the bridge can tell a closed one.
-    A turn driven at the computer never does."""
+    from the watch ends, /pending says so once, with the session's name, so
+    an open watch can tap and the bridge can tell a closed one. The answer's
+    words never leave the computer: Apple builds the closed watch's alert
+    from plain iCloud fields (owner, 2026-12-11, option 2). A turn driven at
+    the computer never does."""
 
     @pytest.fixture(autouse=True)
     def _clean(self, monkeypatch):
@@ -36164,12 +36169,18 @@ class TestAnAnswerToTheWristArrives:
             for line in lines:
                 handle.write(json.dumps(line) + "\n")
 
-    def test_the_first_line_is_the_first_with_words(self):
+    def test_the_answer_never_leaves_the_computer(self):
         import wrist_turns
-        assert wrist_turns.first_line("\n\n  Done: tests   pass.\nMore below") == "Done: tests pass."
-        long = wrist_turns.first_line("word " * 60)
-        assert long.endswith("…") and len(long) <= wrist_turns.LINE_CHARS + 1
-        assert wrist_turns.first_line("[code]\nAfter the code") == "After the code"
+        sent = 3_000_000.0
+        wrist_turns.note("abcdef12-3", "claude", now=sent)
+        answer = "The password is hunter2.\nMore below"
+        turns = [{"role": "user", "kind": "text", "text": "go", "at": self._iso(sent + 1)},
+                 {"role": "assistant", "kind": "text", "text": answer, "at": self._iso(sent + 5)}]
+        events = wrist_turns.finished(
+            now=sent + 6, reader=lambda agent, sid: (turns, True, lambda: "Login fix"))
+        assert len(events) == 1
+        assert set(events[0]) == {"id", "agent", "session_id", "heading", "title", "at"}
+        assert "hunter2" not in json.dumps(events)
 
     def test_only_a_reply_after_the_wrist_words_and_only_once_over(self):
         import wrist_turns
@@ -36202,7 +36213,6 @@ class TestAnAnswerToTheWristArrives:
         assert len(events) == 1, events
         event = events[0]
         assert event["heading"] == "Claude finished"
-        assert event["line"] == "Two failing tests remain."
         assert event["title"] == "Fix the login bug"
         assert event["session_id"] == "abcdef12-3"
         assert event["agent"] == "claude"
@@ -36227,8 +36237,8 @@ class TestAnAnswerToTheWristArrives:
                  {"role": "assistant", "kind": "text", "text": "Shipped.", "at": self._iso(sent + 5)}]
         events = wrist_turns.finished(
             now=sent + 6, reader=lambda agent, sid: (turns, True, lambda: "Release notes"))
-        assert [(e["heading"], e["title"], e["line"], e["agent"]) for e in events] == [
-            ("Codex finished", "Release notes", "Shipped.", "codex")]
+        assert [(e["heading"], e["title"], e["agent"]) for e in events] == [
+            ("Codex finished", "Release notes", "codex")]
 
     def test_a_message_from_the_wrist_is_noted_on_either_route(self, monkeypatch):
         import wrist_turns
@@ -36250,7 +36260,7 @@ class TestAnAnswerToTheWristArrives:
     def test_pending_carries_what_finished(self, fresh_auth, monkeypatch):
         import wrist_turns
         event = {"id": "done-x", "session_id": "abc", "agent": "claude", "at": int(time.time()),
-                 "heading": "Claude finished", "title": "t", "line": "l"}
+                 "heading": "Claude finished", "title": "t"}
         monkeypatch.setattr(wrist_turns, "finished", lambda: [event])
         server, _ = watch_relay.serve(port=0, auth=fresh_auth)
         _serve(server)

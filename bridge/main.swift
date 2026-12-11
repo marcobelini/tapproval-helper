@@ -122,9 +122,9 @@ struct Card: Codable { let id: String; let tier: String
 /// says so in /pending, and the closed watch hears it as one "Claude
 /// finished" notification. Absent from a relay older than it.
 struct Finished: Codable { let id: String; let sessionID: String
-    let agent: String?; let heading: String; let title: String?; let line: String?
+    let agent: String?; let heading: String; let title: String?
     enum CodingKeys: String, CodingKey {
-        case id, agent, heading, title, line
+        case id, agent, heading, title
         case sessionID = "session_id"
     } }
 struct Pending: Codable { let cards: [Card]; let finished: [Finished]? }
@@ -707,7 +707,6 @@ let finishedKept: TimeInterval = 3600
                               recordID: CKRecord.ID(recordName: event.id))
         record["heading"] = event.heading
         record["title"] = event.title ?? ""
-        record["line"] = event.line ?? ""
         record["sessionId"] = event.sessionID
         record["agent"] = event.agent
         record["marker"] = 1 as Int64
@@ -814,7 +813,7 @@ if seeding || probing {
     // Every field mirrorFinished() writes (#1009).
     let finished = CKRecord(recordType: "Finished", recordID: CKRecord.ID(recordName: seeding
         ? "seed-finished" : "probe-finished-\(Int(Date().timeIntervalSince1970))"))
-    finished["heading"] = "seed"; finished["title"] = "seed"; finished["line"] = "seed"
+    finished["heading"] = "seed"; finished["title"] = "seed"
     finished["sessionId"] = "seed"; finished["agent"] = "seed"
     finished["marker"] = 1 as Int64
     if probing {

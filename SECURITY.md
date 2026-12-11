@@ -152,11 +152,11 @@ bridge's installer (`bridge_install.py`) and a crash recorder
   goes with the request. Setting `TAPPROVAL_RELEASES_URL` to empty turns it
   off.
 - A terminal or Codex plugin install updates its own git copy (a
-  fast-forward) at most once an hour. Signed updates are being switched
-  on in two releases: once they are, it moves only to a release tag
-  signed with a key the developer keeps offline, as listed in
-  `allowed_signers` in the copy you already run, and refuses anything
-  else; until then it takes the newest commit, as before. A Claude Code
+  fast-forward) at most once an hour, and only to a release tag signed
+  with a key the developer keeps offline, as listed in `allowed_signers`
+  in the copy you already run; it refuses anything else. (Up to helper
+  1.1.157 it took the newest commit; from the release after it, signed
+  tags only.) A Claude Code
   plugin install is updated by Claude Code, not by Tapproval.
 
 **Reads and writes**

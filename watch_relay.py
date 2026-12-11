@@ -1222,13 +1222,14 @@ def _pull_is_stuck(returncode, stderr):
 # ssh-keygen); nothing outside the standard library is imported.
 #
 # Two steps, so no Mac is stranded (RELEASING.md, "Signed helper updates"):
-#   "report"  — today's pull of main, unchanged; beside it the updater
-#               checks the newest release tag and says only one thing on
-#               the wrist: that this computer cannot check signatures.
-#   "enforce" — tags only. Ships in the release after the one that
-#               carried the developer's key; a test refuses "enforce" with
-#               no key in ALLOWED_SIGNERS.
-UPDATE_SIGNATURES = "report"
+#   "report"  — the pull of main, unchanged; beside it the updater checks
+#               the newest release tag and says only one thing on the
+#               wrist: that this computer cannot check signatures. Shipped
+#               up to helper 1.1.157, the first release signed with the
+#               developer's key.
+#   "enforce" — tags only, from the release after 1.1.157. A test refuses
+#               "enforce" with no key in ALLOWED_SIGNERS.
+UPDATE_SIGNATURES = "enforce"
 ALLOWED_SIGNERS = "allowed_signers"
 _SIGNING_GIT = (2, 34)
 # Named, never taken from the user's git config: git runs this to check.
