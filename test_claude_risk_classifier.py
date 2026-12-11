@@ -5601,29 +5601,9 @@ class TestSignedRequests:
         assert status == 200 and "X-Tapproval-Proof" not in reply_headers
 
     def test_enrolment_signed_with_the_icloud_key_returns_the_new_key_sealed(self, fresh_auth):
-        watch_relay.LIMITS.reset()
-        server, _ = watch_relay.serve(port=0, auth=fresh_auth)
-        _serve(server)
-        base = "http://127.0.0.1:%d" % server.server_address[1]
-        try:
-            body = {"device_id": "watch-2", "label": "Test"}
-            headers, nonce = self._signed(fresh_auth.bootstrap, "/enroll", body)
-            status, reply, _ = self._post(base, "/enroll", body, headers)
-        finally:
-            server.shutdown()
-            server.server_close()
-        assert status == 200 and "token" not in reply, "the new key never crosses in clear"
-        opened = watch_relay.seal(fresh_auth.bootstrap, nonce, "0" * 32)
-        zeros, sealed = b"0" * 32, bytes.fromhex(reply["sealed"])
-        pad = bytes(zeros[i] ^ bytes.fromhex(opened)[i] for i in range(32))
-        issued = bytes(sealed[i] ^ pad[i] for i in range(32)).decode()
-        assert fresh_auth.matches(issued)
-
-    def test_a_watch_that_asks_gets_the_shared_seal_and_the_rest_the_pad(self, fresh_auth):
-        """The relay's own XOR pad was a second sealing primitive beside
-        wire.seal_body (2026-10-25 review). A 2.3 watch asks for the shared
-        seal with "seal": 2 and gets `sealed2`; an older body still gets
-        `sealed`, so no watch on the App Store is stranded."""
+        """A signed enrolment asking for the shared seal ("seal": 2, every
+        watch from 2.3) gets the new key in `sealed2`, opened only with the
+        key it was signed with and only for that request."""
         watch_relay.LIMITS.reset()
         server, _ = watch_relay.serve(port=0, auth=fresh_auth)
         _serve(server)
@@ -5632,18 +5612,43 @@ class TestSignedRequests:
             body = {"device_id": "watch-4", "label": "Test", "seal": 2}
             headers, nonce = self._signed(fresh_auth.bootstrap, "/enroll", body)
             status, reply, _ = self._post(base, "/enroll", body, headers)
-            assert status == 200 and set(reply) == {"sealed2"}, reply
-            token = tapproval_wire.enrol_open(fresh_auth.bootstrap, nonce, reply["sealed2"])
-            assert token and fresh_auth.matches(token)
-            assert tapproval_wire.enrol_open(fresh_auth.bootstrap, "f" * 16, reply["sealed2"]) is None, \
-                "sealed for another request"
-            body = {"device_id": "watch-5", "label": "Test"}
-            headers, nonce = self._signed(fresh_auth.bootstrap, "/enroll", body)
-            status, reply, _ = self._post(base, "/enroll", body, headers)
-            assert status == 200 and set(reply) == {"sealed"}, reply
         finally:
             server.shutdown()
             server.server_close()
+        assert status == 200 and set(reply) == {"sealed2"}, "the new key never crosses in clear"
+        token = tapproval_wire.enrol_open(fresh_auth.bootstrap, nonce, reply["sealed2"])
+        assert token and fresh_auth.matches(token)
+        assert tapproval_wire.enrol_open(fresh_auth.bootstrap, "f" * 16, reply["sealed2"]) is None, \
+            "sealed for another request"
+        assert tapproval_wire.enrol_open("x" * 32, nonce, reply["sealed2"]) is None, \
+            "sealed for another key"
+
+    def test_a_watch_too_old_for_the_shared_seal_is_told_to_update(self, fresh_auth):
+        """The XOR pad is retired (#946, owner's decision 2026-12-10). A
+        signed enrolment without "seal": 2 — every App Store watch up to
+        2.2 — is a 400 with one sentence for a person, and nothing changes
+        on the relay: no key issued, the presented one not traded in."""
+        assert not hasattr(watch_relay, "seal"), "the pad is gone"
+        watch_relay.LIMITS.reset()
+        server, _ = watch_relay.serve(port=0, auth=fresh_auth)
+        _serve(server)
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        before = [dict(d) for d in fresh_auth.devices]
+        try:
+            for body in ({"device_id": "watch-5", "label": "Test"},
+                         {"device_id": "watch-6", "label": "Test", "seal": 1},
+                         {"device_id": "watch-7", "label": "Test", "seal": "2"}):
+                headers, _ = self._signed(fresh_auth.bootstrap, "/enroll", body)
+                status, reply, _ = self._post(base, "/enroll", body, headers)
+                assert status == 400, (body, status, reply)
+                assert reply == {"error": watch_relay.OLD_WATCH_CANNOT_PAIR}, reply
+        finally:
+            server.shutdown()
+            server.server_close()
+        sentence = watch_relay.OLD_WATCH_CANNOT_PAIR
+        assert sentence.endswith(".") and "update" in sentence.lower() and len(sentence) < 80
+        assert [dict(d) for d in fresh_auth.devices] == before, "no key issued or revoked"
+        assert fresh_auth.matches(fresh_auth.bootstrap)
 
     def test_what_a_watch_says_about_itself_is_bounded(self, fresh_auth):
         """`source` went into auth.json uncut: a key holder could put a
@@ -5654,7 +5659,7 @@ class TestSignedRequests:
         _serve(server)
         base = "http://127.0.0.1:%d" % server.server_address[1]
         try:
-            body = {"device_id": "watch-3", "label": "L" * 500, "source": "s" * 100000}
+            body = {"device_id": "watch-3", "label": "L" * 500, "source": "s" * 100000, "seal": 2}
             headers, _ = self._signed(fresh_auth.bootstrap, "/enroll", body)
             status, _, _ = self._post(base, "/enroll", body, headers)
         finally:
@@ -5750,7 +5755,8 @@ class TestEveryCommittingScriptSaysWhoItIs:
         for path in scripts:
             with open(path, encoding="utf-8") as handle:
                 text = handle.read()
-            if re.search(r"\bgit\b[^\n]*\bcommit\b", text):
+            # A tag records its tagger the way a commit records its committer.
+            if re.search(r"\bgit\b[^\n]*\b(commit|tag -s)\b", text):
                 committing.append(path)
                 assert re.search(r'^export GIT_AUTHOR_NAME="Tapproval"', text, re.M), path
                 assert "GIT_COMMITTER_EMAIL" in text, path
@@ -5910,6 +5916,20 @@ class TestThePublicRepoCarriesNoWebsite:
             assert "helper/docs/" + src in block, src
             assert os.path.isfile(os.path.join(_ROOT, "helper", "docs", src)), src
 
+
+@pytest.mark.private_layout
+def test_the_readme_names_what_the_computer_may_ask_before_the_watch_step():
+    """A newcomer stopped by a macOS box has nowhere to look (device check,
+    2026-12-10, #1743): the README names each box and what to do, after
+    step 2 and before the watch step, as the website's setup page does."""
+    with open(os.path.join(_ROOT, "helper", "README.md"), encoding="utf-8") as handle:
+        readme = handle.read()
+    asks = readme.index("**If your computer asks:**")
+    assert readme.index("**2. On your computer") < asks < readme.index("**3. On your watch")
+    for box in ("Install the command line developer tools?",
+                "Background Items Added: Tapproval",
+                "Accept incoming network connections?"):
+        assert asks < readme.index(box) < readme.index("**3. On your watch"), box
 
 class TestTheSyncPublishesOnlyMain:
     """sync-helper.sh copied the working tree, so an uncommitted edit or an
@@ -6413,8 +6433,6 @@ class TestSigningVectors:
         for p in v["proofs2"]:
             assert watch_relay.relay_proof2(
                 key, nonce, p["status"], p["body"].encode("utf-8")) == p["proof2"]
-        for p in v["seals"]:
-            assert watch_relay.seal(key, nonce, p["secret"]) == p["sealed"]
         with watch_relay._NONCE_LOCK:
             watch_relay._SEEN_NONCES.clear()
 
@@ -6437,7 +6455,7 @@ class TestSigningVectors:
         assert None in queries and "" in queries
         assert any(q and "%" in q for q in queries), "a percent-encoded query"
         assert any(s["body"] for s in v["signatures"])
-        assert v["proofs"] and v["proofs2"] and v["seals"]
+        assert v["proofs"] and v["proofs2"]
 
     def test_the_shared_swift_file_makes_every_vector(self, tmp_path):
         """Not the shape but the bytes: RelaySigning.swift compiled on its
@@ -6468,8 +6486,6 @@ class TestSigningVectors:
             'out["proofs2"] = (v["proofs2"] as! [[String: Any]]).map {\n'
             '    RelaySigning.proof2(key: key, nonce: nonce, status: $0["status"] as! Int,\n'
             '        body: Data(($0["body"] as! String).utf8)) }\n'
-            'out["unsealed"] = (v["seals"] as! [[String: Any]]).map {\n'
-            '    RelaySigning.unseal($0["sealed"] as! String, key: key, nonce: nonce) ?? "" }\n'
             'var r = URLRequest(url: URL(string: a[2])!)\n'
             'r.httpMethod = "GET"\n'
             'out["signed"] = RelaySigning.signed(r, key: key)\n'
@@ -6495,7 +6511,6 @@ class TestSigningVectors:
         assert wrong == [] and len(got["signatures"]) == len(v["signatures"]), wrong
         assert got["proofs"] == [p["proof"] for p in v["proofs"]]
         assert got["proofs2"] == [p["proof2"] for p in v["proofs2"]]
-        assert got["unsealed"] == [p["secret"] for p in v["seals"]]
         key = v["key"]
         assert got["signed"].startswith("v2 ")
         assert got["unkeyed"] == ""
@@ -6927,6 +6942,11 @@ class TestAnICloudCardIsTheWholeCard:
         seed = bridge.split('contains("--seed")', 1)[1].split("specimens.append(card)", 1)[0]
         seeded = set(re.findall(r'card\["(\w+)"\] =', seed))
         assert written and written <= seeded, sorted(written - seeded)
+        # The same for "Claude finished" (#1009): its own record type.
+        finishing = bridge.split("func mirrorFinished(", 1)[1].split("\nfunc ", 1)[0]
+        wrote = set(re.findall(r'record\["(\w+)"\] =', finishing))
+        seeded_finished = set(re.findall(r'finished\["(\w+)"\] =', seed))
+        assert wrote and wrote <= seeded_finished, sorted(wrote - seeded_finished)
         # The encrypted fields are fields like any other to Production.
         sealed = set(re.findall(r'record\.encryptedValues\["(\w+)"\] =', mirror))
         seeded = set(re.findall(r'card\.encryptedValues\["(\w+)"\] =', seed))
@@ -15225,13 +15245,23 @@ class TestSigningInFromTheWrist:
         handed a tap from away "opened" with no code."""
         monkeypatch.setattr(crc, "ensure_codex_on_path", lambda: "/x/codex")
         monkeypatch.setattr(watch_relay, "signed_in", lambda **k: False)
-        ready = threading.Event()
+        waiting = threading.Event()
+
+        class Ready(threading.Event):
+            # The code lands only once the tap is waiting for it: a fixed
+            # 0.1 s let it land first on a loaded CI Mac, and the tap then
+            # saw a finished run and started a second (#1803's run).
+            def wait(self, timeout=None):
+                waiting.set()
+                return super().wait(timeout)
+
+        ready = Ready()
         watch_relay._SIGNIN_RUNS["codex"] = {"proc": None, "at": time.time(),
                                              "ready": ready, "where": None}
         phone = self._Proc([])
 
         def code_lands():
-            time.sleep(0.1)
+            assert waiting.wait(30)
             with watch_relay._SIGNIN_RUNS_LOCK:
                 watch_relay._SIGNIN_RUNS["codex"] = {
                     "proc": phone, "at": time.time(), "where": None,
@@ -19392,6 +19422,8 @@ class TestLocalMeansLocal:
     @pytest.mark.parametrize("path", ["/admin/rotate", "/admin/pair-reset",
                                       "/admin/pair-relight", "/admin/update-deferred",
                                       "/admin/update-stuck", "/admin/update-unstuck",
+                                      "/admin/update-unsigned", "/admin/update-unverifiable",
+                                      "/admin/update-verified",
                                       "/admin/bridge-failed", "/admin/bridge-ok",
                                       "/bridge-status"])
     def test_acting_on_the_relay_takes_the_key_file(self, relay, monkeypatch, path):
@@ -24095,7 +24127,8 @@ class TestTheReportingItselfIsChecked:
     # exercised by a test that fires them, not merely declared.
     VOCABULARY = {"bonjour", "bridge", "bridge_install", "bridge_saves", "claude", "codex", "codex_sync", "codex_sessions", "codex_shared_service", "crash",
                   "dashboard", "helper", "icloud_off", "login_item_off", "no_tls", "outdated", "pairing",
-                  "port", "signin", "signin_codex", "signin_expiring", "stuck", "tunnel", "update"}
+                  "port", "signin", "signin_codex", "signin_expiring", "stuck", "tunnel",
+                  "unsigned", "unverifiable", "update"}
 
     @staticmethod
     def _module_source(name):
@@ -36091,3 +36124,499 @@ else:
         run = self._look(env, self.T0, "uninstall")
         assert run.returncode == 0 and not agent.exists() and not copy.exists()
         assert "launchctl bootout gui/%d/org.thoughtfulsteward.sim-idle-off" % os.getuid() in self._events(stub)
+
+
+class TestAnAnswerToTheWristArrives:
+    """#722 D and #1009 (owner, 2026-12-10): when a turn the wearer started
+    from the watch ends, /pending says so once, with the first line of the
+    answer, so an open watch can tap and the bridge can tell a closed one.
+    A turn driven at the computer never does."""
+
+    @pytest.fixture(autouse=True)
+    def _clean(self, monkeypatch):
+        import wrist_turns
+        wrist_turns.reset()
+        monkeypatch.setattr(watch_dashboard, "session_registry", lambda *a, **k: {})
+        yield
+        wrist_turns.reset()
+
+    @staticmethod
+    def _iso(moment):
+        return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(moment)) + ".000Z"
+
+    def _user(self, text, at):
+        return {"type": "user", "cwd": "/x/proj", "timestamp": self._iso(at),
+                "message": {"role": "user", "content": text}}
+
+    def _claude(self, text, at, stop="end_turn"):
+        return {"type": "assistant", "timestamp": self._iso(at),
+                "message": {"role": "assistant", "stop_reason": stop,
+                            "content": [{"type": "text", "text": text}]}}
+
+    def _stage(self, tmp_path, monkeypatch, lines):
+        path = _write_transcript(tmp_path, "-x-proj", "abcdef12-3.jsonl", lines)
+        monkeypatch.setattr(watch_dashboard, "_find_transcript",
+                            lambda prefix, *a, **k: str(path) if "abcdef12".startswith(prefix[:8]) else None)
+        return path
+
+    def _append(self, path, *lines):
+        with open(path, "a", encoding="utf-8") as handle:
+            for line in lines:
+                handle.write(json.dumps(line) + "\n")
+
+    def test_the_first_line_is_the_first_with_words(self):
+        import wrist_turns
+        assert wrist_turns.first_line("\n\n  Done: tests   pass.\nMore below") == "Done: tests pass."
+        long = wrist_turns.first_line("word " * 60)
+        assert long.endswith("…") and len(long) <= wrist_turns.LINE_CHARS + 1
+        assert wrist_turns.first_line("[code]\nAfter the code") == "After the code"
+
+    def test_only_a_reply_after_the_wrist_words_and_only_once_over(self):
+        import wrist_turns
+        sent = 1_000_000.0
+        before = {"role": "user", "kind": "text", "text": "typed at the desk", "at": self._iso(sent - 60)}
+        asked = {"role": "user", "kind": "text", "text": "what's left?", "at": self._iso(sent + 1)}
+        reply = {"role": "assistant", "kind": "text", "text": "Two tests.", "at": self._iso(sent + 9)}
+        old = {"role": "assistant", "kind": "text", "text": "Earlier.", "at": self._iso(sent - 30)}
+        assert wrist_turns.answered([before, old, asked, reply], False, sent) is None
+        # A turn running when the message went into the inbox ends first:
+        # its reply comes before the wearer's words, and is not theirs.
+        assert wrist_turns.answered([before, old], True, sent) is None
+        assert wrist_turns.answered([before, old, asked], True, sent) is None
+        assert wrist_turns.answered([before, old, asked, reply], True, sent) == (sent + 9, "Two tests.")
+
+    def test_a_wrist_turn_that_ends_is_said_once(self, tmp_path, monkeypatch):
+        import wrist_turns
+        now = time.time()
+        path = self._stage(tmp_path, monkeypatch, [
+            self._user("Fix the login bug", now - 600),
+            self._claude("Fixed it earlier.", now - 590)])
+        wrist_turns.note("abcdef12-3", "claude", now=now - 20)
+        assert wrist_turns.finished(now=now - 19) == []
+        # The wearer's words, a step that uses a tool: not over yet.
+        self._append(path, self._user("what's left?", now - 18),
+                     self._claude("Checking.", now - 15, stop="tool_use"))
+        assert wrist_turns.finished(now=now - 14) == []
+        self._append(path, self._claude("\nTwo failing tests remain.\nDetails…", now - 10))
+        events = wrist_turns.finished(now=now - 5)
+        assert len(events) == 1, events
+        event = events[0]
+        assert event["heading"] == "Claude finished"
+        assert event["line"] == "Two failing tests remain."
+        assert event["title"] == "Fix the login bug"
+        assert event["session_id"] == "abcdef12-3"
+        assert event["agent"] == "claude"
+        # Asked again: the same one event, never a second.
+        assert wrist_turns.finished(now=now) == events
+        # And gone once it is old news.
+        assert wrist_turns.finished(now=now + wrist_turns.EVENT_SECONDS + 30) == []
+
+    def test_a_turn_driven_at_the_computer_is_never_said(self, tmp_path, monkeypatch):
+        import wrist_turns
+        now = time.time()
+        self._stage(tmp_path, monkeypatch, [
+            self._user("typed at the desk", now - 20),
+            self._claude("Done.", now - 10)])
+        assert wrist_turns.finished(now=now) == []
+
+    def test_codex_says_codex_finished(self):
+        import wrist_turns
+        sent = 2_000_000.0
+        wrist_turns.note("019a-codex", "codex", now=sent)
+        turns = [{"role": "user", "kind": "text", "text": "go", "at": self._iso(sent + 1)},
+                 {"role": "assistant", "kind": "text", "text": "Shipped.", "at": self._iso(sent + 5)}]
+        events = wrist_turns.finished(
+            now=sent + 6, reader=lambda agent, sid: (turns, True, lambda: "Release notes"))
+        assert [(e["heading"], e["title"], e["line"], e["agent"]) for e in events] == [
+            ("Codex finished", "Release notes", "Shipped.", "codex")]
+
+    def test_a_message_from_the_wrist_is_noted_on_either_route(self, monkeypatch):
+        import wrist_turns
+        TestAWristMessageGoesIntoTheInbox._stage(self, monkeypatch, posted=True)
+        assert watch_relay.say_to_session("abcdef12", "What's left?") == "sent"
+        assert ("claude", "abcdef12-3") in wrist_turns._WAITING
+        wrist_turns.reset()
+        TestAWristMessageGoesIntoTheInbox._stage(self, monkeypatch, posted=False)
+        assert watch_relay.say_to_session("abcdef12", "What's left?", force=True) == "sent beside"
+        assert ("claude", "abcdef12-3") in wrist_turns._WAITING
+
+    def test_a_failed_send_is_not_waited_for(self, monkeypatch):
+        import wrist_turns
+        TestAWristMessageGoesIntoTheInbox._stage(self, monkeypatch, posted=False)
+        monkeypatch.setattr(watch_relay, "_spawn_detached", lambda *a, **k: "no such file")
+        assert watch_relay.say_to_session("abcdef12", "hi", force=True).startswith("could not start")
+        assert wrist_turns._WAITING == {}
+
+    def test_pending_carries_what_finished(self, fresh_auth, monkeypatch):
+        import wrist_turns
+        event = {"id": "done-x", "session_id": "abc", "agent": "claude", "at": int(time.time()),
+                 "heading": "Claude finished", "title": "t", "line": "l"}
+        monkeypatch.setattr(wrist_turns, "finished", lambda: [event])
+        server, _ = watch_relay.serve(port=0, auth=fresh_auth)
+        _serve(server)
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        try:
+            status, body = relay_call(base + "/pending?source=bridge", token=fresh_auth.bootstrap)
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert status == 200
+        assert body == {"cards": [], "finished": [event]}
+
+
+def _signing_tools_missing():
+    """Why this machine cannot run the signed-update tests, or None."""
+    if os.name == "nt":
+        return "SSH signing is checked on macOS and Linux"
+    if not shutil.which("ssh-keygen") or not shutil.which("git"):
+        return "needs git and ssh-keygen"
+    reply = subprocess.run(["git", "version"], capture_output=True, text=True)
+    found = re.search(r"(\d+)\.(\d+)", reply.stdout)
+    if not found or (int(found.group(1)), int(found.group(2))) < (2, 34):
+        return "needs git 2.34 or newer"
+    return None
+
+
+@pytest.mark.skipif(_signing_tools_missing() is not None,
+                    reason=_signing_tools_missing() or "")
+class TestSignedHelperUpdates:
+    """ADR-2 (#717): a git-installed helper moves only to a release tag
+    signed with a key its current version pins. Everything here runs on
+    temporary repositories and throwaway keys; the relay is never told
+    anything (``_admin_call`` is recorded, not sent)."""
+
+    @pytest.fixture
+    def world(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        for name in ("GIT_AUTHOR", "GIT_COMMITTER"):
+            monkeypatch.setenv(name + "_NAME", "Test")
+            monkeypatch.setenv(name + "_EMAIL", "test@example.invalid")
+        calls = []
+        monkeypatch.setattr(watch_relay, "_admin_call",
+                            lambda path, timeout=5: calls.append(path) or {"ok": True})
+        monkeypatch.setattr(watch_relay, "UPDATE_SIGNATURES", "enforce")
+        keys = {}
+        for name in ("owner", "next", "stranger"):
+            path = tmp_path / ("key-" + name)
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name,
+                            "-f", str(path)], check=True)
+            keys[name] = path
+        origin = tmp_path / "origin"
+
+        def git(where, *args):
+            return subprocess.run(["git", "-C", str(where), *args], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        def signers(*names):
+            return "".join('tapproval-release namespaces="git" %s\n'
+                           % " ".join(keys[n].with_suffix(".pub").read_text().split()[:2])
+                           for n in names)
+
+        def release(version, key=None, signers_text=None, tag=None):
+            """Commit version on origin's main and tag it vVERSION."""
+            (origin / "ClaudeRiskClassifier.py").write_text('__version__ = "%s"\n' % version)
+            if signers_text is not None:
+                (origin / "allowed_signers").write_text(signers_text)
+            git(origin, "add", "-A")
+            git(origin, "commit", "-q", "-m", version)
+            name = tag or "v" + version
+            if key is None:
+                git(origin, "tag", "-a", name, "-m", name)
+            else:
+                git(origin, "-c", "gpg.format=ssh", "-c", "user.signingkey=%s" % keys[key],
+                    "tag", "-s", name, "-m", name)
+            return git(origin, "rev-parse", "HEAD")
+
+        origin.mkdir()
+        git(origin, "init", "-q", "-b", "main")
+        release("1.0.0", key="owner", signers_text="# comment\n" + signers("owner"))
+        install = tmp_path / "install"
+        # As install.sh makes it: shallow.
+        subprocess.run(["git", "clone", "-q", "--depth", "1", "file://%s" % origin,
+                        str(install)], check=True)
+        monkeypatch.setattr(watch_relay, "__file__", str(install / "watch_relay.py"))
+        monkeypatch.setattr(watch_relay, "HELPER_VERSION", "1.0.0")
+
+        class World:
+            pass
+        world = World()
+        world.__dict__.update(origin=origin, install=install, keys=keys, calls=calls,
+                              git=git, release=release, signers=signers,
+                              head=lambda: git(install, "rev-parse", "HEAD"))
+        return world
+
+    def test_a_tag_signed_by_the_pinned_key_is_taken(self, world):
+        commit = world.release("1.0.1", key="owner")
+        assert watch_relay._pull_update() is True
+        assert world.head() == commit
+        assert "/admin/update-unsigned" not in world.calls
+        assert {"/admin/update-verified", "/admin/update-unstuck"} <= set(world.calls)
+
+    @pytest.mark.parametrize("how", ["annotated, unsigned", "lightweight", "a stranger's key"])
+    def test_a_tag_not_signed_by_the_pinned_key_is_refused(self, world, how):
+        """The guard failing on purpose: three tags it must refuse."""
+        before = world.head()
+        if how == "lightweight":
+            world.release("1.0.1", key="owner", tag="scratch")
+            world.git(world.origin, "tag", "v1.0.1")
+        else:
+            world.release("1.0.1", key=None if how.startswith("annotated") else "stranger")
+        assert watch_relay._pull_update() is False
+        assert world.head() == before, how
+        assert "/admin/update-unsigned" in world.calls
+        assert "/admin/update-verified" not in world.calls
+
+    def test_main_moving_without_a_tag_moves_nothing(self, world):
+        """The attack ADR-2 closes: a push to main, no release."""
+        before = world.head()
+        (world.origin / "watch_relay.py").write_text("print('pwned')\n")
+        world.git(world.origin, "add", "-A")
+        world.git(world.origin, "commit", "-q", "-m", "evil")
+        assert watch_relay._pull_update() is False
+        assert world.head() == before
+        assert world.calls == ["/admin/update-verified", "/admin/update-unstuck"]
+
+    def test_a_signed_tag_filed_under_another_name_is_refused(self, world):
+        """v1.0.0's genuine signed object, published again as v9.9.9."""
+        before = world.head()
+        world.release("1.0.1", key="owner", tag="scratch")
+        old = world.git(world.origin, "rev-parse", "refs/tags/v1.0.0")
+        world.git(world.origin, "update-ref", "refs/tags/v9.9.9", old)
+        assert watch_relay._pull_update() is False
+        assert world.head() == before
+        assert "/admin/update-unsigned" in world.calls
+
+    def test_the_signers_come_from_the_installed_version_not_the_fetched_one(self, world):
+        """A stranger who adds their own key in the same commit they sign."""
+        before = world.head()
+        world.release("1.0.1", key="stranger",
+                      signers_text=world.signers("owner", "stranger"))
+        assert watch_relay._pull_update() is False
+        assert world.head() == before
+
+    def test_a_newer_unsigned_tag_is_skipped_and_said(self, world):
+        signed = world.release("1.0.1", key="owner")
+        world.release("1.0.2", key=None)
+        assert watch_relay._pull_update() is True
+        assert world.head() == signed
+        assert "/admin/update-unsigned" in world.calls
+
+    def test_a_new_key_arrives_only_in_a_release_the_old_one_signed(self, world, monkeypatch):
+        world.release("1.0.1", key="owner", signers_text=world.signers("next"))
+        assert watch_relay._pull_update() is True
+        monkeypatch.setattr(watch_relay, "HELPER_VERSION", "1.0.1")
+        world.calls.clear()
+        newest = world.release("1.0.2", key="next")
+        assert watch_relay._pull_update() is True
+        assert world.head() == newest
+        # And the old key is no longer trusted.
+        monkeypatch.setattr(watch_relay, "HELPER_VERSION", "1.0.2")
+        world.release("1.0.3", key="owner")
+        assert watch_relay._pull_update() is False
+        assert world.head() == newest
+
+    def test_an_old_git_stays_put_and_says_so(self, world, monkeypatch):
+        before = world.head()
+        world.release("1.0.1", key="owner")
+        monkeypatch.setattr(watch_relay, "_SIGNING_GIT", (99, 0))
+        assert watch_relay._pull_update() is False
+        assert world.head() == before
+        assert world.calls == ["/admin/update-unverifiable"]
+
+    def test_no_ssh_keygen_stays_put_and_says_so(self, world, monkeypatch):
+        before = world.head()
+        world.release("1.0.1", key="owner")
+        monkeypatch.setattr(watch_relay, "_SSH_KEYGEN", str(world.origin / "no-ssh-keygen"))
+        assert watch_relay._pull_update() is False
+        assert world.head() == before
+        assert world.calls == ["/admin/update-unverifiable"]
+
+    def test_no_pinned_key_stays_put_and_says_so(self, world):
+        (world.install / "allowed_signers").write_text("# only a comment\n")
+        world.git(world.install, "commit", "-q", "-am", "no key")
+        before = world.head()
+        world.release("1.0.1", key="owner")
+        assert watch_relay._pull_update() is False
+        assert world.head() == before
+        assert world.calls == ["/admin/update-stuck"]
+
+    def test_no_network_is_quiet(self, world):
+        before = world.head()
+        shutil.rmtree(world.origin)
+        assert watch_relay._pull_update() is False
+        assert world.head() == before
+        assert world.calls == [], "a network blip passes by itself"
+
+    def test_a_signed_tag_that_does_not_fast_forward_is_stuck(self, world):
+        before = world.head()
+        world.git(world.install, "commit", "-q", "--allow-empty", "-m", "local edit")
+        world.release("1.0.1", key="owner")
+        assert watch_relay._pull_update() is False
+        assert world.head() != world.git(world.origin, "rev-parse", "v1.0.1^{commit}")
+        assert world.head() != before   # the local commit, untouched
+        assert "/admin/update-stuck" in world.calls
+
+    def test_report_mode_still_pulls_main_and_never_says_unsigned(self, world, monkeypatch):
+        """Until the switch: today's update, with the check beside it."""
+        monkeypatch.setattr(watch_relay, "UPDATE_SIGNATURES", "report")
+        tip = world.release("1.0.1", key=None)
+        assert watch_relay._pull_update() is True
+        assert world.head() == tip
+        assert "/admin/update-unsigned" not in world.calls
+
+    def test_report_mode_warns_an_old_git_before_it_matters(self, world, monkeypatch):
+        monkeypatch.setattr(watch_relay, "UPDATE_SIGNATURES", "report")
+        monkeypatch.setattr(watch_relay, "_SIGNING_GIT", (99, 0))
+        world.release("1.0.1", key="owner")
+        assert watch_relay._pull_update() is True
+        assert "/admin/update-unverifiable" in world.calls
+
+    def test_report_mode_clears_when_the_newest_tag_checks_out(self, world, monkeypatch):
+        monkeypatch.setattr(watch_relay, "UPDATE_SIGNATURES", "report")
+        world.release("1.0.1", key="owner")
+        assert watch_relay._pull_update() is True
+        assert "/admin/update-verified" in world.calls
+
+    def test_a_signed_move_hands_the_swap_to_ensure_running(self, world, tmp_path,
+                                                            monkeypatch):
+        """The checkout moves here; replacing the relay stays with
+        ensure_running(updated=True), which defers while a card waits
+        (the tests of update-deferred hold that half)."""
+        monkeypatch.setattr(watch_relay, "_UPDATE_STAMP", str(tmp_path / "stamp"))
+        ensured = []
+        monkeypatch.setattr(watch_relay, "ensure_running",
+                            lambda updated=None: ensured.append(updated) or 0)
+        assert watch_relay.main(["--update"]) == 0
+        assert ensured == [], "nothing signed and new: no swap"
+        world.release("1.0.1", key="owner")
+        assert watch_relay.main(["--update"]) == 0
+        assert ensured == [True]
+
+
+class TestSignedUpdateConditions:
+    def test_unsigned_and_unverifiable_reach_health_and_a_good_check_withdraws_them(
+            self, fresh_auth):
+        server, _queue = watch_relay.serve(port=0, auth=_known_watch(fresh_auth))
+        _serve(server)
+        try:
+            base = "http://127.0.0.1:%d" % server.server_address[1]
+            for path in ("/admin/update-unsigned", "/admin/update-unverifiable"):
+                status, body = relay_call(base + path, token="bootstraptoken", method="POST")
+                assert (status, body) == (200, {"ok": True})
+            _status, body = relay_call(base + "/health", token="devicetoken")
+            found = {c["key"]: c for c in body["conditions"]}
+            assert set(found) == {"unsigned", "unverifiable"}
+            for condition in found.values():
+                assert condition["tone"] == "needs_you"
+                assert "reinstall" not in condition["detail"].lower(), (
+                    "reinstalling fetches from the repository in doubt")
+            relay_call(base + "/admin/update-verified", token="bootstraptoken", method="POST")
+            _status, body = relay_call(base + "/health", token="devicetoken")
+            assert body["conditions"] == []
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_enforcement_never_ships_without_a_key(self):
+        """"enforce" with an empty allowed_signers would stop every
+        update on every Mac. The switch needs the key first."""
+        if watch_relay.UPDATE_SIGNATURES == "report":
+            return
+        assert watch_relay.UPDATE_SIGNATURES == "enforce"
+        for candidate in ("helper/allowed_signers", "allowed_signers"):
+            path = os.path.join(_ROOT, candidate)
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8") as handle:
+                    keys = [line for line in handle
+                            if line.strip() and not line.startswith("#")]
+                assert keys, "%s has no key, and UPDATE_SIGNATURES is enforce" % candidate
+                return
+        raise AssertionError("no allowed_signers file beside the relay")
+
+    def test_the_mode_is_one_of_two(self):
+        assert watch_relay.UPDATE_SIGNATURES in ("report", "enforce")
+
+
+@pytest.mark.private_layout   # the release script lives in the product repo only
+@pytest.mark.skipif(_signing_tools_missing() is not None,
+                    reason=_signing_tools_missing() or "")
+class TestSignHelperRelease:
+    """sign-helper-release.sh pushes a release tag only if an installed
+    helper would take it. Against a temporary "public repository" and
+    throwaway keys; nothing reaches GitHub."""
+
+    @pytest.fixture
+    def run(self, tmp_path):
+        keys = {}
+        for name in ("owner", "stranger"):
+            path = tmp_path / ("key-" + name)
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name,
+                            "-f", str(path)], check=True)
+            keys[name] = path
+        origin = tmp_path / "origin"
+        origin.mkdir()
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("GIT_", "CLAUDE_RISK_"))}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        commit_env = dict(env, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                          GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+
+        def git(*args):
+            return subprocess.run(["git", "-C", str(origin), *args], env=commit_env,
+                                  check=True, capture_output=True, text=True).stdout
+
+        git("init", "-q", "-b", "main")
+        git("config", "receive.denyCurrentBranch", "ignore")
+        pub = " ".join(keys["owner"].with_suffix(".pub").read_text().split()[:2])
+
+        def publish(version="1.2.3", signers='tapproval-release namespaces="git" %s\n' % pub):
+            (origin / "ClaudeRiskClassifier.py").write_text('__version__ = "%s"\n' % version)
+            (origin / "allowed_signers").write_text("# keys\n" + signers)
+            git("add", "-A")
+            git("commit", "-q", "-m", version)
+
+        def call(tag="v1.2.3", key="owner", *flags):
+            return subprocess.run(
+                ["bash", os.path.join(_ROOT, "sign-helper-release.sh"), tag, *flags],
+                env=dict(env, TAPPROVAL_HELPER_REPO="file://%s" % origin,
+                         TAPPROVAL_SIGNING_KEY=str(keys[key])),
+                capture_output=True, text=True, timeout=60)
+
+        call.publish, call.git = publish, git
+        return call
+
+    def test_a_good_key_pushes_a_tag_an_installed_helper_takes(self, run, tmp_path):
+        run.publish()
+        reply = run()
+        assert reply.returncode == 0, reply.stderr
+        tag = run.git("cat-file", "-p", "refs/tags/v1.2.3")
+        assert "\ntagger Tapproval <" in tag, "the project's name, never a person's"
+        signers = tmp_path / "signers"
+        signers.write_text(run.git("show", "HEAD:allowed_signers"))
+        verdict, commit = watch_relay._tag_verdict(
+            str(tmp_path / "origin"), "v1.2.3", str(signers))
+        assert verdict == "good"
+        assert commit == run.git("rev-parse", "HEAD").strip()
+
+    def test_dry_run_pushes_nothing(self, run):
+        run.publish()
+        reply = run("v1.2.3", "owner", "--dry-run")
+        assert reply.returncode == 0, reply.stderr
+        assert run.git("tag", "--list") == ""
+
+    @pytest.mark.parametrize("case", ["a stranger's key", "no key pinned",
+                                      "another version", "tag exists"])
+    def test_it_refuses_and_pushes_nothing(self, run, case):
+        """The guard failing on purpose."""
+        if case == "no key pinned":
+            run.publish(signers="")
+        else:
+            run.publish()
+        if case == "tag exists":
+            run.git("tag", "-a", "v1.2.3", "-m", "already")
+        before = run.git("tag", "--list")
+        reply = run("v1.2.4" if case == "another version" else "v1.2.3",
+                    "stranger" if case == "a stranger's key" else "owner")
+        assert reply.returncode != 0, case
+        assert run.git("tag", "--list") == before, case

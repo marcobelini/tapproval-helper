@@ -152,8 +152,12 @@ bridge's installer (`bridge_install.py`) and a crash recorder
   goes with the request. Setting `TAPPROVAL_RELEASES_URL` to empty turns it
   off.
 - A terminal or Codex plugin install updates its own git copy (a
-  fast-forward) at most once an hour. A Claude Code plugin install is
-  updated by Claude Code, not by Tapproval.
+  fast-forward) at most once an hour. Signed updates are being switched
+  on in two releases: once they are, it moves only to a release tag
+  signed with a key the developer keeps offline, as listed in
+  `allowed_signers` in the copy you already run, and refuses anything
+  else; until then it takes the newest commit, as before. A Claude Code
+  plugin install is updated by Claude Code, not by Tapproval.
 
 **Reads and writes**
 
@@ -234,6 +238,11 @@ Uninstalling removes all of it except the audit log, which stays yours.
     end to end (ChaCha20-Poly1305, key derived from the device key, bound
     to method and path).
   - Request signing stays on every direct road.
+  - Pairing uses the same encryption as everything else: the watch's own
+    key comes back sealed with ChaCha20-Poly1305 for the key it signed
+    with. The older home-made seal is retired, so a watch app older than
+    3.0 is asked to update before it can pair; a watch already paired is
+    unaffected.
   - In iCloud, with Mac bridge 1.0.2 or later, a card's details, the device
     key and the certificate fingerprint are in CloudKit's encrypted fields.
 

@@ -79,6 +79,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import tapproval_host as _host
 import tapproval_wire as wire
+import wrist_turns
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8977          # also referenced by the classifier's --watch/--status
@@ -474,6 +475,24 @@ ADMIN_CONDITIONS = {
         "Tapproval on this computer can no longer update itself, so it "
         "will miss fixes. Ask Claude Code to reinstall Tapproval."),
     "/admin/update-unstuck": lambda: clear_condition("stuck"),
+    # Signed updates (ADR-2, #717). A release tag newer than this helper
+    # did not carry the developer's signature, so the updater kept the
+    # version it has. Never "reinstall": install.sh fetches from the same
+    # repository, which is the thing this condition doubts.
+    "/admin/update-unsigned": lambda: note_condition(
+        "unsigned",
+        "A Tapproval update arrived without its developer's signature, so "
+        "this computer kept the version it has. If this stays for a day, "
+        "write to tapproval@thoughtfulsteward.org."),
+    # This computer cannot run the check at all: git older than 2.34, or
+    # no ssh-keygen. Said in report mode too, before it costs an update.
+    "/admin/update-unverifiable": lambda: note_condition(
+        "unverifiable",
+        "This computer cannot check the signature on Tapproval's updates, "
+        "and updates need that check. Ask Claude Code to update git "
+        "(2.34 or newer) and install ssh-keygen."),
+    "/admin/update-verified": lambda: [clear_condition(key)
+                                       for key in ("unsigned", "unverifiable")],
     # The detached --bridge-update could not install the pinned bridge.
     # Fixed wording, no body, like update-stuck: why goes to the bridge's
     # install.log, not to the wrist.
@@ -1190,9 +1209,197 @@ def _pull_is_stuck(returncode, stderr):
     return not any(marker in text for marker in _TRANSIENT_PULL_ERRORS)
 
 
+# Signed updates (ADR-2, issue #717; old #645 S7). Whoever can push to the
+# public repository used to reach every git-installed Mac within the hour:
+# the updater fast-forwarded to whatever main held. From "enforce", it
+# moves only to a release tag signed with the developer's key, a key that
+# lives on the developer's Mac and nowhere online.
+#
+# The trust anchor is ALLOWED_SIGNERS as committed in the checkout's
+# current HEAD: what this computer already runs, never what was just
+# fetched. A new key therefore arrives only in a release the old key
+# signed. Git's own SSH signing does the cryptography (git 2.34+ and
+# ssh-keygen); nothing outside the standard library is imported.
+#
+# Two steps, so no Mac is stranded (RELEASING.md, "Signed helper updates"):
+#   "report"  — today's pull of main, unchanged; beside it the updater
+#               checks the newest release tag and says only one thing on
+#               the wrist: that this computer cannot check signatures.
+#   "enforce" — tags only. Ships in the release after the one that
+#               carried the developer's key; a test refuses "enforce" with
+#               no key in ALLOWED_SIGNERS.
+UPDATE_SIGNATURES = "report"
+ALLOWED_SIGNERS = "allowed_signers"
+_SIGNING_GIT = (2, 34)
+# Named, never taken from the user's git config: git runs this to check.
+_SSH_KEYGEN = "ssh-keygen"
+_RELEASE_TAG = re.compile(r"^v\d+\.\d+\.\d+$")
+# What git says when it could not run the check at all, as opposed to
+# running it and finding the tag wanting.
+_CANNOT_RUN_SIGNING = ("cannot exec", "cannot run", "no such file", "not found",
+                       "unsupported value for gpg.format")
+
+
+def _git(here, *args, timeout=30):
+    return subprocess.run(["git", "-C", here, *args], capture_output=True,
+                          text=True, timeout=timeout)
+
+
+def _git_can_verify(here):
+    """True when this git can check an SSH signature (2.34 or newer)."""
+    reply = _git(here, "version", timeout=10)
+    match = re.search(r"(\d+)\.(\d+)", reply.stdout or "")
+    return bool(reply.returncode == 0 and match
+                and (int(match.group(1)), int(match.group(2))) >= _SIGNING_GIT)
+
+
+@contextmanager
+def _pinned_signers(here):
+    """The signer list from the checkout's HEAD, as a file git can read;
+    None when HEAD carries no key line. Removed again afterwards."""
+    shown = _git(here, "show", "HEAD:" + ALLOWED_SIGNERS, timeout=10)
+    keys = [line for line in (shown.stdout or "").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+    if shown.returncode != 0 or not keys:
+        yield None
+        return
+    descriptor, path = tempfile.mkstemp(prefix="tapproval-signers-")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(keys) + "\n")
+        yield path
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _tag_verdict(here, tag, signers):
+    """("good", commit) for a tag signed by a pinned key; ("unsigned",
+    None) for anything else; ("cannot", None) when the check could not run.
+
+    Read the tag object ourselves first: it must be an annotated tag whose
+    own name is the ref's name (or v1.1.150's signed tag, filed under
+    v9.9.9, would pass), pointing at a commit, ending in an SSH signature
+    (so the user's gpg keyring is never asked). The commit returned is the
+    one the signed object names, so nothing can move it between the check
+    and the fast-forward."""
+    shown = _git(here, "cat-file", "-p", "refs/tags/" + tag, timeout=10)
+    kind = _git(here, "cat-file", "-t", "refs/tags/" + tag, timeout=10)
+    body = shown.stdout or ""
+    headers = dict(line.split(" ", 1) for line in body.split("\n\n", 1)[0].splitlines()
+                   if " " in line)
+    if (kind.stdout.strip() != "tag" or headers.get("tag") != tag
+            or headers.get("type") != "commit"
+            or not body.rstrip().endswith("-----END SSH SIGNATURE-----")):
+        return "unsigned", None
+    check = _git(here, "-c", "gpg.ssh.allowedSignersFile=" + signers,
+                 "-c", "gpg.ssh.program=" + _SSH_KEYGEN, "-c", "gpg.program=false",
+                 "verify-tag", "refs/tags/" + tag, timeout=30)
+    said = (check.stderr or "") + (check.stdout or "")
+    if check.returncode == 0 and 'Good "git" signature for ' in said:
+        return "good", headers.get("object")
+    if any(marker in said.lower() for marker in _CANNOT_RUN_SIGNING):
+        return "cannot", None
+    return "unsigned", None
+
+
+def _release_tags(here, newer_than=None):
+    """Release tags (vX.Y.Z), newest first; only those above ``newer_than``."""
+    listed = _git(here, "tag", "--list", "v*", timeout=10)
+    tags = [tag for tag in (listed.stdout or "").split() if _RELEASE_TAG.match(tag)]
+    if newer_than is not None:
+        tags = [tag for tag in tags if _version_tuple(tag) > newer_than]
+    return sorted(tags, key=_version_tuple, reverse=True)
+
+
+def _fetch_release_tags(here):
+    """Fetch every release tag, letting the remote move one: a moved tag
+    is checked like any other. Returns the CompletedProcess."""
+    return _git(here, "fetch", "--quiet", "origin", "+refs/tags/v*:refs/tags/v*",
+                timeout=60)
+
+
+def _signed_update(here, ours):
+    """Enforce mode: move to the newest release tag above ``ours`` that a
+    pinned key signed. Returns (moved, admin calls, a line for the log).
+
+    Every way out says something: a network blip only in the log (it
+    passes by itself); the rest to the relay too."""
+    if not _git_can_verify(here):
+        return False, ["/admin/update-unverifiable"], (
+            "this git cannot check signatures (2.34 or newer is needed); "
+            "staying on %s" % HELPER_VERSION)
+    if ours is None:
+        return False, ["/admin/update-stuck"], (
+            "this helper does not know its own version (%s)" % HELPER_VERSION)
+    fetch = _fetch_release_tags(here)
+    if fetch.returncode != 0:
+        why = ((fetch.stderr or "").strip().splitlines()[-1:] or [""])[0]
+        if _pull_is_stuck(fetch.returncode, fetch.stderr):
+            return False, ["/admin/update-stuck"], "the release tags could not be fetched: " + why
+        return False, [], "no network for the release tags (%s); trying again later" % why
+    with _pinned_signers(here) as signers:
+        if signers is None:
+            return False, ["/admin/update-stuck"], (
+                "no release signer is pinned in %s; staying on %s"
+                % (ALLOWED_SIGNERS, HELPER_VERSION))
+        refused, target = [], None
+        for tag in _release_tags(here, newer_than=ours):
+            verdict, commit = _tag_verdict(here, tag, signers)
+            if verdict == "cannot":
+                return False, ["/admin/update-unverifiable"], (
+                    "ssh-keygen could not check %s; staying on %s" % (tag, HELPER_VERSION))
+            if verdict == "good":
+                target = (tag, commit)
+                break
+            refused.append(tag)
+    calls = ["/admin/update-unsigned"] if refused else ["/admin/update-verified"]
+    said = ("refused %s: not signed by a pinned key. " % ", ".join(refused)) if refused else ""
+    if target is None:
+        return False, calls + ["/admin/update-unstuck"], said + "staying on %s" % HELPER_VERSION
+    merge = _git(here, "merge", "--ff-only", "--quiet", target[1], timeout=60)
+    if merge.returncode != 0:
+        why = ((merge.stderr or "").strip().splitlines()[-1:] or [""])[0]
+        return False, calls + ["/admin/update-stuck"], said + (
+            "signed %s does not fast-forward: %s" % (target[0], why))
+    return True, calls + ["/admin/update-unstuck"], said + (
+        "helper updated to %s, signed by a pinned key" % target[0])
+
+
+def _signing_report(here):
+    """Report mode, after the ordinary pull: could this computer take a
+    signed update? Changes nothing in the checkout. Returns (admin calls,
+    a line for the log); only "this computer cannot check" reaches the
+    wrist, since an unsigned tag is still expected before the switch."""
+    if not _git_can_verify(here):
+        return ["/admin/update-unverifiable"], (
+            "this git cannot check signatures (2.34 or newer is needed): "
+            "updates will stop once they must be signed")
+    fetch = _fetch_release_tags(here)
+    newest = _release_tags(here)[:1]
+    with _pinned_signers(here) as signers:
+        if signers is None or not newest:
+            return [], "signed updates: no signer pinned or no release tag yet"
+        verdict, _commit = _tag_verdict(here, newest[0], signers)
+    if verdict == "cannot":
+        return ["/admin/update-unverifiable"], (
+            "ssh-keygen could not check %s: updates will stop once they must be signed"
+            % newest[0])
+    if verdict == "good":
+        return ["/admin/update-verified"], "signed updates: %s checks out" % newest[0]
+    return [], "signed updates: %s is not signed by a pinned key%s" % (
+        newest[0], "" if fetch.returncode == 0 else " (tags not fetched)")
+
+
 def _pull_update():
-    """The pull itself, synchronous, for the detached ``--update`` process.
-    Returns True if the checkout moved. Never raises.
+    """The update itself, synchronous, for the detached ``--update``
+    process. Returns True if the checkout moved. Never raises.
+
+    In "enforce" mode, only a signed release tag moves it
+    (``_signed_update``). In "report" mode it is the pull below, with the
+    signature check beside it.
 
     A pull that cannot succeed until someone acts is told to the running
     relay (``/admin/update-stuck``), which records a condition the watch
@@ -1201,6 +1408,28 @@ def _pull_update():
     clone ran old code indefinitely and said nothing anywhere
     (2026-10-14 tech-debt audit)."""
     here = os.path.dirname(os.path.abspath(__file__))
+    if UPDATE_SIGNATURES == "enforce":
+        try:
+            moved, calls, said = _signed_update(here, _version_tuple(HELPER_VERSION))
+        except Exception as error:  # noqa: BLE001 — never raises, see above
+            moved, calls, said = False, [], "signed update failed (%s)" % type(error).__name__
+        print("relay: %s" % said, file=sys.stderr)
+        for call in calls:
+            _admin_call(call, timeout=2)
+        return moved
+    moved = _plain_pull(here)
+    try:
+        calls, said = _signing_report(here)
+    except Exception as error:  # noqa: BLE001 — a report never stops an update
+        calls, said = [], "signed updates: not checked (%s)" % type(error).__name__
+    print("relay: %s" % said, file=sys.stderr)
+    for call in calls:
+        _admin_call(call, timeout=2)
+    return moved
+
+
+def _plain_pull(here):
+    """Fast-forward to whatever main holds: the updater until "enforce"."""
     # One guard around everything, including reading the results: the
     # promise is "never raises", and narrow excepts made it false once.
     try:
@@ -3500,7 +3729,12 @@ def say_to_session(prefix, text, projects_dir=None, brief=True, force=False, age
         binary = ensure_codex_on_path()
         if not binary:
             return "Codex is not installed on your computer"
-        return send(prefix, text, binary, _spawn_detached, SAY_LOG, brief=brief)
+        status = send(prefix, text, binary, _spawn_detached, SAY_LOG, brief=brief)
+        if status == "sent":
+            # Its turn's end is news on the wrist (#722 D, #1009).
+            wrist_turns.note((codex_sessions._rollout_meta(codex_path) or {}).get("session_id")
+                             if codex_path else prefix, "codex")
+        return status
     registry = session_registry()
     session_id, cwd = resolve_session(prefix, projects_dir, registry=registry)
     if not session_id:
@@ -3521,6 +3755,7 @@ def say_to_session(prefix, text, projects_dir=None, brief=True, force=False, age
         print("relay: say %s inbox%s (%d ms)" % (
             session_id[:8], " command" if command else "",
             (time.monotonic() - started) * 1000), file=sys.stderr)
+        wrist_turns.note(session_id, "claude")
         return "sent"
     stop = say_guard(session_id, force=force, live=registry)
     if stop:
@@ -3545,6 +3780,7 @@ def say_to_session(prefix, text, projects_dir=None, brief=True, force=False, age
         " — could not start: %s" % error if error else ""), file=sys.stderr)
     if error:
         return "could not start: %s" % error
+    wrist_turns.note(session_id, "claude")
     # Open on this computer and sent the old way: it ran beside the session,
     # whose own window will not show it. The wrist says so each time.
     return "sent beside" if entry else "sent"
@@ -5184,24 +5420,10 @@ seal_body = wire.seal_body
 open_body = wire.open_body
 ENVELOPE_PATH = wire.ENVELOPE_PATH
 
-
-def seal(token, nonce, secret):
-    """``secret`` (a 32-character hex key) encrypted for the holder of
-    ``token``: XOR with an HMAC-derived pad unique to this nonce. How a key
-    issued in answer to a signed request crossed plain HTTP until 2.3.
-
-    Legacy: a watch from 2.3 asks for the shared ChaCha20 seal instead
-    (`wire.enrol_seal`, "seal": 2 in the enrolment body), and this pad is
-    kept only for watches that cannot open that — every App Store version
-    up to 2.2. Dropping it strands those watches at their next pairing, so
-    when is the owner's decision (CLAUDE.md, constraint 4)."""
-    import hashlib
-    pad = hmac.new(str(token).encode("utf-8"),
-                   ("tapproval-seal\n%s" % nonce).encode("utf-8"),
-                   hashlib.sha256).digest()
-    raw = str(secret).encode("utf-8")[:32]
-    # By index, not zip(): zip(strict=) is 3.10, and the hook runs on 3.9.
-    return bytes(raw[i] ^ pad[i] for i in range(len(raw))).hex()
+# What a watch too old to pair hears (a signed /enroll without "seal": 2,
+# every App Store version up to 2.2). One sentence, for a person.
+OLD_WATCH_CANNOT_PAIR = ("Update Tapproval on your watch to pair it "
+                         "with this computer.")
 
 
 def verify_signature(header, method, path, body, candidates, now=None, query=""):
@@ -5832,6 +6054,14 @@ class RelayHandler(BaseHTTPRequestHandler):
             return
         auth = self.auth
         presented = self._presented()
+        signed = bool(getattr(self, "_signed_nonce", None))
+        if signed and body.get("seal") != 2:
+            # The relay's own XOR pad for watches up to 2.2 is retired
+            # (#946, owner's decision 2026-12-10): one seal, the shared
+            # ChaCha20 one. Refused before a key is issued or the
+            # presented one traded in, so updating the watch is enough.
+            self._send_json({"error": OLD_WATCH_CANNOT_PAIR}, 400)
+            return
         # The watch names itself, inside its own namespace: `icloud` and
         # `lan-*` are rows the relay keeps, and an enrolment claiming
         # `icloud` replaced the iCloud key's row for good (2026-09-30).
@@ -5849,14 +6079,10 @@ class RelayHandler(BaseHTTPRequestHandler):
                 # pairing is done. The owner's --pair window stayed open
                 # behind it on a Mac that had paired before.
                 auth.close_window()
-        if getattr(self, "_signed_nonce", None):
-            # Signed: the new key crosses plain HTTP sealed for the signer —
-            # with the shared ChaCha20 seal when the watch can open it
-            # (2.3, "seal": 2), the XOR pad for the watches before.
-            if body.get("seal") == 2:
-                self._send_json({"sealed2": wire.enrol_seal(presented, self._signed_nonce, token)})
-                return
-            self._send_json({"sealed": seal(presented, self._signed_nonce, token)})
+        if signed:
+            # Signed: the new key crosses plain HTTP sealed for the signer,
+            # with the ChaCha20 seal every other sealed byte uses.
+            self._send_json({"sealed2": wire.enrol_seal(presented, self._signed_nonce, token)})
             return
         self._send_json({"token": token})
 
@@ -5957,6 +6183,9 @@ class RelayHandler(BaseHTTPRequestHandler):
             "/admin/update-deferred": ("_post_admin", _ADMIN_ROUTE),
             "/admin/update-stuck": ("_post_admin", _ADMIN_ROUTE),
             "/admin/update-unstuck": ("_post_admin", _ADMIN_ROUTE),
+            "/admin/update-unsigned": ("_post_admin", _ADMIN_ROUTE),
+            "/admin/update-unverifiable": ("_post_admin", _ADMIN_ROUTE),
+            "/admin/update-verified": ("_post_admin", _ADMIN_ROUTE),
             "/admin/bridge-failed": ("_post_admin", _ADMIN_ROUTE),
             "/admin/bridge-ok": ("_post_admin", _ADMIN_ROUTE),
         },
@@ -6107,8 +6336,11 @@ class RelayHandler(BaseHTTPRequestHandler):
         # The bridge identifies itself so its polls never masquerade as
         # a watch in the "watch seen" diagnostics.
         from_bridge = query.get("source", [""])[0] == "bridge"
-        self._send_json({"cards": self.queue.pending(
-            from_watch=not from_bridge, from_bridge=from_bridge)})
+        cards = self.queue.pending(from_watch=not from_bridge, from_bridge=from_bridge)
+        # Wrist-started turns that have ended: a light tap on an open watch
+        # (#722 D), a notification through the bridge on a closed one
+        # (#1009). A watch or bridge older than this reads only "cards".
+        self._send_json({"cards": cards, "finished": wrist_turns.finished()})
 
     def _get_image(self, path, query):
         """One picture a transcript carried, by the reference /thread gave.

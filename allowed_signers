@@ -1,0 +1,12 @@
+# The keys whose signature on a release tag (vX.Y.Z) lets a git-installed
+# Tapproval update itself (ADR-2, issue #717). One line per key, in the
+# format of ssh-keygen's ALLOWED SIGNERS section:
+#
+#   tapproval-release namespaces="git" ssh-ed25519 AAAA...
+#
+# Only the public half belongs here. The private half lives on the
+# developer's Mac, with a backup offline, and nowhere online. An installed
+# helper reads this file from the version it already runs, never from the
+# one it fetched, so a key added here takes effect only in a release the
+# key before it signed. RELEASING.md, "Signed helper updates", has the rest.
+tapproval-release namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMGGFdUwFmbJPPwV/KZY7cNeACmei9sw/gHSs89evqCK

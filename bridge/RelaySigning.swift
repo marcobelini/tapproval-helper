@@ -74,17 +74,6 @@ enum RelaySigning {
         mac(key, "tapproval-proof2\n\(nonce)\n\(status)\n\(sha256(body))")
     }
 
-    /// A key the relay sealed for the holder of `key` (seal), or nil.
-    /// The pad the relay sealed enrolment answers with until helper 1.1.84:
-    /// kept so a watch can still pair to an older helper.
-    static func unseal(_ sealed: String, key: String, nonce: String) -> String? {
-        let pad = Data(HMAC<SHA256>.authenticationCode(
-            for: Data("tapproval-seal\n\(nonce)".utf8),
-            using: SymmetricKey(data: Data(key.utf8))))
-        guard let bytes = data(fromHex: sealed), bytes.count <= pad.count else { return nil }
-        return String(bytes: zip(bytes, pad).map { $0 ^ $1 }, encoding: .utf8)
-    }
-
     /// The bytes a hex string spells, or nil for anything that is not hex.
     static func data(fromHex hex: String) -> Data? {
         var bytes: [UInt8] = []

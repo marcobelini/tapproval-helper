@@ -68,6 +68,15 @@ watch can find the computer straight away. You can use both agents.
   **Plugins**, **Add a marketplace**, enter `marcobelini/tapproval-helper`
   and install **Tapproval**. [INSTALL.md](INSTALL.md) has the details.
 
+**If your computer asks:**
+
+- *"Install the command line developer tools?"* Click Install, wait until
+  it finishes, then ask your agent again.
+- *"Background Items Added: Tapproval"* That's Tapproval starting when you
+  log in. Leave it on.
+- *"Accept incoming network connections?"* for python3: click Allow, so the
+  watch can reach your computer.
+
 **3. On your watch, open Tapproval on the same Wi-Fi, and tap Allow on the
 card "Tapproval is set up".** It finds the computer and pairs by itself;
 click **Allow** if the computer asks. The card proves your answers reach

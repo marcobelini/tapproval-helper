@@ -118,7 +118,16 @@ struct Card: Codable { let id: String; let tier: String
         case questionHeader = "question_header"
         case optionDetails = "option_details"
     } }
-struct Pending: Codable { let cards: [Card] }
+/// A turn the wearer started from the watch has ended (#1009): the relay
+/// says so in /pending, and the closed watch hears it as one "Claude
+/// finished" notification. Absent from a relay older than it.
+struct Finished: Codable { let id: String; let sessionID: String
+    let agent: String?; let heading: String; let title: String?; let line: String?
+    enum CodingKeys: String, CodingKey {
+        case id, agent, heading, title, line
+        case sessionID = "session_id"
+    } }
+struct Pending: Codable { let cards: [Card]; let finished: [Finished]? }
 
 var mirrored: Set<String> = []
 /// CloudKit save refusals in a row, and what the last one said. Three in a
@@ -185,7 +194,7 @@ func log(_ message: String) {
 /// Nil, not []: an empty list means "retract every mirrored card", and a
 /// relay that is merely restarting must not wipe the cards off every away
 /// watch for the two seconds it takes to come back.
-@MainActor func fetchPending() async -> [Card]? {
+@MainActor func fetchPending() async -> Pending? {
     // source=bridge keeps these polls out of the relay's "watch seen"
     // diagnostics — only a real watch should count as a watch.
     guard let url = URL(string: relayBase.absoluteString + "/pending?source=bridge")
@@ -194,7 +203,7 @@ func log(_ message: String) {
         (response as? HTTPURLResponse)?.statusCode == 200,
         let pending = try? JSONDecoder().decode(Pending.self, from: data)
     else { return nil }
-    return pending.cards
+    return pending
 }
 
 // The tick and the answers' loop share `mirrored` and `answered`; each
@@ -647,7 +656,9 @@ func probeProduction(_ card: CKRecord) async -> Bool {
             + "not Production; run it on the exported Developer ID app")
         return false
     }
-    card["alert"] = "probe-never-matches"
+    // A Card's alert matches no bucket, and marker 0 is outside every
+    // query and subscription, a Finished one's included: nothing buzzes.
+    if card.recordType == "Card" { card["alert"] = "probe-never-matches" }
     card["marker"] = 0 as Int64
     let fields = card.allKeys().sorted().joined(separator: ", ")
     do {
@@ -674,10 +685,71 @@ func probeProduction(_ card: CKRecord) async -> Bool {
     return true
 }
 
+// MARK: - "Claude finished" (#1009)
+//
+// A Finished record per wrist-started turn that ended; the watch's
+// subscription to the type turns each into one notification while the app
+// is closed, and the switch in its Settings removes that subscription.
+// The heading, the session's name and the answer's first line are plain
+// fields, as a card's headline is: an iCloud alert can only be built from
+// plain ones. Install a bridge carrying this only after `Finished` and its
+// fields (marker queryable) are in the Production schema (RELEASING.md).
+
+/// Finished records this bridge saved, and when: deleted an hour on, by the
+/// sweep, so iCloud holds no answers for longer than the news lasts.
+var finishedSaved: [String: Date] = [:]
+let finishedKept: TimeInterval = 3600
+
+@MainActor func mirrorFinished(_ events: [Finished]) async {
+    for event in events where finishedSaved[event.id] == nil {
+        if Date() < savesHeldUntil { return }
+        let record = CKRecord(recordType: "Finished",
+                              recordID: CKRecord.ID(recordName: event.id))
+        record["heading"] = event.heading
+        record["title"] = event.title ?? ""
+        record["line"] = event.line ?? ""
+        record["sessionId"] = event.sessionID
+        record["agent"] = event.agent
+        record["marker"] = 1 as Int64
+        do {
+            _ = try await cloud { try await $0.save(record) }
+            finishedSaved[event.id] = Date()
+            log("finished \(event.id) mirrored")
+        } catch let error as CKError where error.code == .serverRecordChanged {
+            finishedSaved[event.id] = Date()
+        } catch {
+            // Never held like a card: a refusal here (a schema without the
+            // type, most likely) must not keep cards off iCloud. Tried once
+            // more a minute on, then left.
+            finishedSaved[event.id] = Date().addingTimeInterval(60 - finishedKept)
+            log("finished \(event.id) refused: \(error.localizedDescription)")
+        }
+    }
+}
+
+/// Delete Finished records past their hour, this run's and an earlier one's.
+@MainActor func sweepFinished() async {
+    let now = Date()
+    for (id, saved) in finishedSaved where now.timeIntervalSince(saved) > finishedKept {
+        _ = try? await cloud { try await $0.deleteRecord(withID: CKRecord.ID(recordName: id)) }
+        finishedSaved[id] = nil
+    }
+    let query = CKQuery(recordType: "Finished", predicate: NSPredicate(format: "marker == 1"))
+    guard let (results, _) = try? await cloud({
+        try await $0.records(matching: query, resultsLimit: 100) }) else { return }
+    for (recordID, result) in results where finishedSaved[recordID.recordName] == nil {
+        guard let record = try? result.get(),
+              now.timeIntervalSince(record.creationDate ?? now) > finishedKept else { continue }
+        _ = try? await cloud { try await $0.deleteRecord(withID: recordID) }
+    }
+}
+
 var ticks = 0
 
 @MainActor func tick() async {
-    if let pending = await fetchPending() {
+    if let answer = await fetchPending() {
+        let pending = answer.cards
+        await mirrorFinished(answer.finished ?? [])
         let pendingIDs = Set(pending.map(\.id))
         answered.formIntersection(pendingIDs)
         // At start, then once a minute: what an earlier bridge left behind.
@@ -697,6 +769,7 @@ var ticks = 0
     // The watch rewrites its presence record at most every 30s; fetching
     // it every 2s tick would be ~43k CloudKit reads a day for nothing.
     if ticks % 15 == 0 { await relayHeartbeat() }
+    if ticks % 300 == 0 { await sweepFinished() }   // at start, then every ~10 min
     ticks += 1
 }
 
@@ -738,8 +811,19 @@ if seeding || probing {
     card.encryptedValues["encDetail"] = "seed"; card.encryptedValues["encPlan"] = "seed"
     card.encryptedValues["encFacts"] = "[]"
     card["marker"] = 1 as Int64
-    if probing { exit(await probeProduction(card) ? 0 : 1) }
+    // Every field mirrorFinished() writes (#1009).
+    let finished = CKRecord(recordType: "Finished", recordID: CKRecord.ID(recordName: seeding
+        ? "seed-finished" : "probe-finished-\(Int(Date().timeIntervalSince1970))"))
+    finished["heading"] = "seed"; finished["title"] = "seed"; finished["line"] = "seed"
+    finished["sessionId"] = "seed"; finished["agent"] = "seed"
+    finished["marker"] = 1 as Int64
+    if probing {
+        let cardTaken = await probeProduction(card)
+        let finishedTaken = await probeProduction(finished)
+        exit(cardTaken && finishedTaken ? 0 : 1)
+    }
     specimens.append(card)
+    specimens.append(finished)
     let decision = CKRecord(recordType: "Decision",
                             recordID: CKRecord.ID(recordName: "seed-decision"))
     decision["cardId"] = "seed"; decision["verdict"] = "allow"
@@ -769,7 +853,7 @@ if seeding || probing {
         }
     }
     // The types survive their specimens; leave no seed data behind.
-    for name in ["seed-card", "seed-decision", "seed-relay-info"] {
+    for name in ["seed-card", "seed-finished", "seed-decision", "seed-relay-info"] {
         _ = try? await cloud { try await $0.deleteRecord(withID: CKRecord.ID(recordName: name)) }
     }
     exit(0)
