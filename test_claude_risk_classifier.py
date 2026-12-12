@@ -1890,7 +1890,80 @@ class TestCardFacts:
 
     def test_commands_carry_readable_presentation_facts(self):
         card = crc.wrist_card("Bash", {"command": "ls"}, Risk.SAFE)
-        assert card["facts"] == [["Approval", "command"], ["Action", "Run ls?"], ["Command", "ls"]]
+        assert card["facts"] == [["Approval", "command"], ["Action", "List files?"], ["Command", "ls"]]
+
+
+class TestPlainCardWords:
+    """A card says in words what a command does when, and only when, every
+    part of it is a read-only command we know (owner's photo, 2026-12-11:
+    `/bin/zsh -lc "ps -axo pid,ppid,etime,comm +6 more`). The exact command
+    always stays on the card; words never replace it."""
+
+    PHOTO = ('/bin/zsh -lc "ps -axo pid,ppid,etime,comm | grep -i codex'
+             ' | grep -v grep | head -20"')
+
+    def card(self, command, risk=Risk.MEDIUM):
+        card = crc.wrist_card("Bash", {"command": command}, risk)
+        return card, dict(card["facts"])
+
+    def test_the_photos_command_reads_as_words(self):
+        card, facts = self.card(self.PHOTO)
+        assert facts["Action"] == "List running programs and pick out lines?"
+        assert card["headline"] == "List running programs and pick out lines"
+        assert "Caution" not in facts
+
+    def test_the_exact_command_stays_on_the_card(self):
+        card, facts = self.card(self.PHOTO)
+        assert facts["Command"] == self.PHOTO == card["detail"]
+
+    def test_a_wrapped_script_we_do_not_know_keeps_its_caution(self):
+        card, facts = self.card('/bin/zsh -lc "./deploy.sh | grep ok"')
+        assert facts["Action"] == "Run command?"
+        assert facts["Caution"] == "No effects summary"
+        # Old watches read the headline: the script, not the wrapper.
+        assert card["headline"] == "./deploy.sh +1 more"
+
+    def test_a_pipe_inside_quotes_is_not_another_command(self):
+        card, _ = self.card('echo "a|b|c"')
+        assert "more" not in card["headline"]
+
+    @pytest.mark.parametrize("command", [
+        "ps aux > processes.txt",         # writes a file
+        "ps aux && rm -rf build",         # a second command, not a filter
+        "ps aux; df -h",                  # likewise
+        "ps aux | sh",                    # pipes into a shell
+        "ps aux | sort -o out.txt",       # a filter we do not vouch for
+        "ps $(cat list)",                 # expansion
+        "ls\nrm -rf build",               # two lines
+        "ENV=1 ps aux",                   # an assignment in front
+        "/bin/zsh -lc 'ps aux' extra",    # wrapper with more than its script
+        "'unterminated",
+    ])
+    def test_anything_less_plain_keeps_the_code_and_the_caution(self, command):
+        _card, facts = self.card(command)
+        assert facts["Caution"] == "No effects summary"
+        assert facts["Command"] == crc._approval_code(command)
+
+    def test_a_filter_that_counts_says_so(self):
+        _card, facts = self.card("ps aux | grep python | wc -l")
+        assert facts["Action"] == "List running programs and count the result?"
+
+    @pytest.mark.parametrize("word", sorted(crc.READ_ONLY_WORDS))
+    def test_every_command_in_words_is_read_only(self, word):
+        # The words claim "only reads"; the classifier must agree, alone
+        # and with a filter behind it.
+        for command in (word, word + " | grep x | head -5"):
+            risk, _ = crc.classify_bash(command)
+            assert risk <= Risk.LOW, command
+
+    def test_claudes_own_description_still_leads_on_claude_cards(self):
+        card = crc.wrist_card("Bash", {"command": "ps aux | grep node",
+                                       "description": "Check the relay is up"},
+                              Risk.LOW)
+        facts = dict(card["facts"])
+        assert card["headline"] == "Check the relay is up"
+        assert facts["Purpose"] == "Check the relay is up"
+        assert facts["Action"] == "List running programs and pick out lines?"
 
     def test_facts_pass_through_the_credential_filter(self):
         card = crc.wrist_card("Deploy", {"token": "ghp_" + "a" * 40,
@@ -17905,6 +17978,20 @@ class TestNewSessionFromTheWatch:
     must come back as words the watch can show.
     """
 
+    NAMED = "0f0e0d0c-0b0a-4908-8706-050403020100"
+
+    @pytest.fixture(autouse=True)
+    def _named(self, monkeypatch):
+        # The relay names each new session (#1009); a fixed name here keeps
+        # the expected command line exact.
+        import types
+        import wrist_turns
+        real = watch_relay.uuid
+        monkeypatch.setattr(watch_relay, "uuid", types.SimpleNamespace(
+            uuid4=lambda: real.UUID(self.NAMED), UUID=real.UUID))
+        yield
+        wrist_turns.reset()
+
     def _projects(self, tmp_path):
         """A fake ~/.claude/projects with two sessions in two directories."""
         root = tmp_path / "projects"
@@ -18354,10 +18441,10 @@ class TestNewSessionFromTheWatch:
 
     def _expected_line(self, tmp_path, text="Fix CI; it's red"):
         import shlex
-        return "%s; cd %s && claude --settings %s -- %s" % (
+        return "%s; cd %s && claude --settings %s --session-id %s -- %s" % (
             watch_relay.host_session_scrub(),
             shlex.quote(str(tmp_path / "acme")),
-            shlex.quote(watch_relay.BRIEF_REPLY_SETTINGS), shlex.quote(text))
+            shlex.quote(watch_relay.BRIEF_REPLY_SETTINGS), self.NAMED, shlex.quote(text))
 
     def test_a_long_first_message_opens_the_session_whole(self, tmp_path, monkeypatch):
         """The first message of a new session was cut at 500 characters too
@@ -18388,7 +18475,8 @@ class TestNewSessionFromTheWatch:
         words = shlex.split(shell_line.split("&& ", 1)[1])
         assert words[:3] == ["claude", "--settings", watch_relay.BRIEF_REPLY_SETTINGS]
         assert json.loads(words[2]) == {"outputStyle": "Concise"}
-        assert words[3] == "--", "the message must still come after the end of options"
+        assert words[3:5] == ["--session-id", self.NAMED]
+        assert words[5] == "--", "the message must still come after the end of options"
 
     def test_a_command_file_goes_first_and_needs_no_consent(self, tmp_path, monkeypatch):
         """Measured on the release Mac, 2026-09-08: osascript hung until
@@ -20032,6 +20120,28 @@ class TestSessionRegistry:
                               [{"cwd": "/x/proj", "message": {"role": "user", "content": "start " + sid}}])
         ids = [s["session_id"] for s in watch_relay.recent_sessions(projects_dir=str(tmp_path))]
         assert ids == ["phone-1"]
+
+    def test_a_session_the_wrist_started_is_listed_without_remote_control(
+            self, tmp_path, monkeypatch):
+        """The owner's Terminal claude signed in with a pass Remote Control
+        refuses (2026-12-11): every session New session started answered,
+        and none reached the list, because the phone had other sessions.
+        The wrist that started one sees it; a dead one still leaves."""
+        import watch_dashboard
+        monkeypatch.setattr(watch_dashboard, "_STARTED_ON_WRIST", set())
+        monkeypatch.setattr(watch_dashboard, "live_sessions", lambda: {
+            "phone-1": "Terminal", "local-1": "Terminal", "wrist-1": "Terminal"})
+        monkeypatch.setattr(watch_dashboard, "session_registry", lambda: {
+            "phone-1": {"status": "Terminal", "bridged": True, "name": ""},
+            "local-1": {"status": "Terminal", "bridged": False, "name": ""},
+            "wrist-1": {"status": "Terminal", "bridged": False, "name": ""}})
+        for sid in ("phone-1", "local-1", "wrist-1", "wrist-2"):
+            _write_transcript(tmp_path, "-p", sid + ".jsonl",
+                              [{"cwd": "/x/proj", "message": {"role": "user", "content": "start " + sid}}])
+        watch_dashboard.note_started_on_wrist("wrist-1")
+        watch_dashboard.note_started_on_wrist("wrist-2")
+        ids = sorted(s["session_id"] for s in watch_relay.recent_sessions(projects_dir=str(tmp_path)))
+        assert ids == ["phone-1", "wrist-1"]
 
     def test_a_live_session_is_marked_as_a_side_thread(self, tmp_path, monkeypatch):
         """A wrist message to a live session runs beside it; the row says
@@ -33087,6 +33197,13 @@ class TestEveryHostHasItsOwnWindows:
         monkeypatch.setattr(watch_relay, "signed_in", lambda **_: True)
         monkeypatch.setattr(watch_relay, "trust_folder", lambda _p: True)
         monkeypatch.setattr(watch_relay._host, "is_windows", lambda: True)
+        # The relay names each new session (#1009); fixed here, as there.
+        import types
+        import wrist_turns
+        real = watch_relay.uuid
+        monkeypatch.setattr(watch_relay, "uuid", types.SimpleNamespace(
+            uuid4=lambda: real.UUID(TestNewSessionFromTheWatch.NAMED), UUID=real.UUID))
+        monkeypatch.setattr(wrist_turns, "_WAITING", {})
         opened = []
         monkeypatch.setattr(watch_relay._host, "open_terminal",
                             lambda posix, ps: opened.append(ps) or (True, ""))
@@ -33108,11 +33225,12 @@ class TestEveryHostHasItsOwnWindows:
             "Set-Location -LiteralPath %s -ErrorAction Stop; "
             "$start = New-Object System.Diagnostics.ProcessStartInfo; "
             "$start.FileName = 'C:\\Users\\x\\claude.exe'; "
-            "$start.Arguments = '--settings \"{\\\"outputStyle\\\": \\\"Concise\\\"}\" -- "
+            "$start.Arguments = '--settings \"{\\\"outputStyle\\\": \\\"Concise\\\"}\" --session-id %s -- "
             "\"it''s a&calc $(x)\"'; $start.UseShellExecute = $false; "
             "$start.WorkingDirectory = $PWD.ProviderPath; "
             "[System.Diagnostics.Process]::Start($start).WaitForExit()" % (
-                tapproval_host.powershell_literal(str(tmp_path / "acme"))))
+                tapproval_host.powershell_literal(str(tmp_path / "acme")),
+                TestNewSessionFromTheWatch.NAMED))
         assert " & " not in opened[0]
 
     @staticmethod
@@ -33161,7 +33279,8 @@ class TestEveryHostHasItsOwnWindows:
         assert status == "started"
         call = opened[0].split("-ErrorAction Stop; ", 1)[1]
         assert self.as_a_program_gets_it(call) == [
-            r"C:\Users\x\claude.exe", "--settings", watch_relay.BRIEF_REPLY_SETTINGS, "--", text]
+            r"C:\Users\x\claude.exe", "--settings", watch_relay.BRIEF_REPLY_SETTINGS,
+            "--session-id", TestNewSessionFromTheWatch.NAMED, "--", text]
 
     @pytest.mark.parametrize("words", [
         ["p", "", "a b", 'say "hi"', "C:\\dir\\", "C:\\dir with space\\", '\\"x\\',

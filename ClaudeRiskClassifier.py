@@ -113,7 +113,7 @@ class Risk(IntEnum):
 # One number the whole install can be identified by. Surfaced by --status
 # and by the relay's /health, so a support question ("what are you
 # running?") has an answer that does not depend on the user knowing.
-__version__ = "1.1.158"
+__version__ = "1.1.159"
 
 # The project's own public page. Not a deployment hostname — those belong
 # in site-rules.json — but a constant of the project itself, the same way
@@ -3993,6 +3993,115 @@ BASH_VERBS = {
 }
 
 
+# What a read-only command does, in the words a card leads with (owner's
+# photo, 2026-12-11: a card that read `/bin/zsh -lc "ps -axo …`). Only
+# commands that can do nothing but read belong here, whatever their
+# arguments: no `find` (-exec), `rg` (--pre), `date` (-s), `env` (runs
+# what follows) or `sort` (-o). TestPlainCardWords holds every entry to
+# SAFE or LOW (lsof and uptime wait on that: both read MEDIUM today).
+# Anything not here keeps "Run command?" and its caution,
+# because a wrong sentence on an approval card is worse than code
+# (design/codex-card-layout.md).
+READ_ONLY_WORDS = {
+    "ls": "List files",
+    "pwd": "Show the current folder",
+    "cat": "Show a file",
+    "head": "Show the start of a file",
+    "tail": "Show the end of a file",
+    "grep": "Search text",
+    "wc": "Count lines and words",
+    "ps": "List running programs",
+    "df": "Show free disk space",
+    "du": "Measure folder sizes",
+    "which": "Find where a program lives",
+    "whoami": "Show the user name",
+    "uname": "Show the system type",
+}
+
+# What may follow a READ_ONLY_WORDS command after a `|`, and how that reads.
+PIPE_FILTERS = {"grep": "pick out lines", "head": "pick out lines",
+                "tail": "pick out lines", "cut": "pick out lines",
+                "wc": "count the result"}
+
+_CARD_OPERATORS = frozenset(("|", "||", "&&", ";", "&", "|&"))
+_SYSTEM_BIN_DIRS = frozenset(("/bin", "/usr/bin", "/sbin", "/usr/sbin"))
+
+
+def _peeled(command):
+    """The script a `zsh -lc "…"` wrapper runs (Codex wraps every command
+    so), for the card's words only: the exact request stays in Command.
+    A wrapper with anything after its script is left as it is."""
+    text = str(command or "").strip()
+    for _ in range(3):
+        try:
+            words = shlex.split(text)
+        except ValueError:
+            return text
+        flags = words[1:-1]
+        if (len(words) < 3 or os.path.basename(words[0]).lower() not in _SHELLS
+                or not all(f.startswith("-") and not f.startswith("--") for f in flags)
+                or not any("c" in f[1:] for f in flags)):
+            return text
+        text = words[-1].strip()
+    return text
+
+
+def _shell_parts(command):
+    """``(segments, operators)`` as the shell splits the command, quotes
+    respected, each segment its words as written; None for anything a card
+    should not read plainly: more than one line, an expansion, a
+    redirection or a subshell."""
+    if not command.strip() or re.search(r"[\n\r`$]", command):
+        return None
+    lexer = shlex.shlex(command, posix=False, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    segments, operators, current = [], [], []
+    for token in tokens:
+        if token in _CARD_OPERATORS:
+            if not current:
+                return None
+            segments.append(current)
+            operators.append(token)
+            current = []
+        elif token and set(token) <= set("();<>|&"):
+            return None
+        else:
+            current.append(token)
+    if not current:
+        return None
+    segments.append(current)
+    return segments, operators
+
+
+def _command_words(command):
+    """A plain sentence for a command that is one READ_ONLY_WORDS command,
+    perhaps piped into PIPE_FILTERS, and nothing else; '' otherwise."""
+    parts = _shell_parts(_peeled(command))
+    if not parts or any(op != "|" for op in parts[1]):
+        return ""
+    names = []
+    for segment in parts[0]:
+        first = segment[0]
+        if "=" in first or any(q in first for q in "'\"\\"):
+            return ""
+        # `./ps` is a script that happens to share the name.
+        if "/" in first and os.path.dirname(first) not in _SYSTEM_BIN_DIRS:
+            return ""
+        names.append(os.path.basename(first))
+    sentence = READ_ONLY_WORDS.get(names[0])
+    if not sentence or any(name not in PIPE_FILTERS for name in names[1:]):
+        return ""
+    if len(names) > 1:
+        tail = ("count the result" if "count the result" in
+                [PIPE_FILTERS[n] for n in names[1:]] else "pick out lines")
+        sentence += " and " + tail
+    return sentence
+
+
 def _fit(text, limit):
     """Truncate to ``limit`` characters with an ellipsis.
 
@@ -4042,7 +4151,15 @@ def _short_targets(raw, budget):
 
 
 def _bash_headline(command, limit):
-    segments = _segments(command)
+    described = _command_words(command)
+    if described:
+        return _fit(described, limit)
+    # The script a wrapper runs, not the wrapper, and its parts counted as
+    # the shell counts them: `zsh -lc "ps | grep x"` is one command with a
+    # filter, not "+6 more" (owner's photo, 2026-12-11).
+    command = _peeled(command)
+    parts = _shell_parts(command)
+    segments = [" ".join(s) for s in parts[0]] if parts else _segments(command)
     if not segments:
         return _fit(command, limit)
     head = segments[0]
@@ -4692,7 +4809,10 @@ def approval_facts(tool, tool_input, headline):
         # Do not summarize shell composition, expansion or multiple lines as
         # one familiar command. The raw request stays visible in those cases.
         simple = words and not re.search(r"[\n\r;&|<>`$(){}]", command)
-        if simple:
+        described = _command_words(command)
+        if described:
+            action, known = described + "?", True
+        elif simple:
             exe = os.path.basename(words[0])
             if exe == "git" and len(words) >= 2 and words[1] == "push":
                 action = "Run git push?"

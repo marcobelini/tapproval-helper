@@ -2053,7 +2053,7 @@ _DASHBOARD_ERROR = None
 try:
     from watch_dashboard import (  # noqa: E402
         activity_summary, archive_ask_refused, archive_asked, card_session_title, claude_app_archived,
-        forget_archive_ask, note_archive_asked, recap_summary,
+        forget_archive_ask, note_archive_asked, note_started_on_wrist, recap_summary,
         _find_transcript, image_bytes, inbox_ready,
         _message_of, _parse_thread, _read_appended,
         project_root, prompts_at_the_mac, recent_sessions, active_sessions, registry_turn, resolve_session,
@@ -2077,6 +2077,9 @@ except Exception as _error:  # noqa: BLE001 — any import-time failure, not onl
 
     def card_session_title(_session_id):
         return None             # an unknown title: the card goes out as it came
+
+    def note_started_on_wrist(_session_id):
+        return None             # no list to keep it on
 
     def session_registry(*_args, **_kwargs):
         return {}               # nobody live: the send guard can only ever ask
@@ -4836,8 +4839,13 @@ def start_session(path, text, projects_dir=None, platform=None, agent=None,
             return "new sessions need %s's own installer on Windows" % (
                 "Codex" if codex else "Claude Code")
     chosen = ["--model", model] if model is not None else []
-    words = [program, "--settings", BRIEF_REPLY_SETTINGS] + chosen + ["--", text]
+    # Named here, so its "Claude finished" can be told without guessing
+    # which new transcript is this one (#1009, 2026-12-11).
+    named = str(uuid.uuid4())
+    words = ([program, "--settings", BRIEF_REPLY_SETTINGS, "--session-id", named]
+             + chosen + ["--", text])
     thread = None
+    launched = time.time()
     if codex:
         # Started on the shared server, the chat is one the phone and the
         # desktop app can open, and Terminal only shows it. Started by a
@@ -4866,6 +4874,10 @@ def start_session(path, text, projects_dir=None, platform=None, agent=None,
                      + attach_flags() + keep + [thread])
     script = '%s; cd %s && %s' % (
         host_session_scrub(), shlex.quote(path), shlex.join(words))
+    # The first answer is waited for like any wrist message's. A Codex
+    # chat with no shared server has no thread to name, so it goes unsaid.
+    if thread:
+        wrist_turns.note(thread, "codex", now=launched)
     if thread and not window:
         print("relay: new session: Codex started with no window, as asked",
               file=sys.stderr)
@@ -4875,6 +4887,9 @@ def start_session(path, text, projects_dir=None, platform=None, agent=None,
     shown = _open_session_window(path, script, words, on_mac,
                                  minimized=not window and not codex)
     if shown is None:
+        if not codex:
+            wrist_turns.note(named, "claude", now=launched)
+            note_started_on_wrist(named)
         return started
     if thread:
         # The chat already runs where the phone and the watch reach it.

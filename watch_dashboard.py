@@ -597,6 +597,20 @@ ARCHIVE_RECHECK_EVERY = 30      # ...and once it says archived, this seldom
 _ARCHIVE_ASKED = {}
 _ARCHIVE_LOCK = threading.Lock()
 
+# Sessions the wrist's New session started, by the id the relay gave each
+# (`--session-id`). Listed while live even without Remote Control: a
+# terminal whose sign-in Remote Control refuses, or with Remote Control
+# off, otherwise started sessions the wearer could never see (2026-12-11).
+# In memory, like the archive asks: a restart forgets, and the worst of
+# that is the phone's own rule again.
+_STARTED_ON_WRIST = set()
+
+
+def note_started_on_wrist(session_id):
+    """The relay started this session for the wearer: keep it listed."""
+    if session_id:
+        _STARTED_ON_WRIST.add(session_id)
+
 
 def note_archive_asked(session_id, now=None):
     """The ask reached the session's inbox."""
@@ -3447,7 +3461,7 @@ def recent_sessions(limit=12, projects_dir=None, include_idle=False,
             # cards to a watch that could not show where they came from.
             found = [f for f in found
                      if f[3] not in registry or registry[f[3]]["bridged"]
-                     or f[3] in waiting]
+                     or f[3] in waiting or f[3] in _STARTED_ON_WRIST]
     # A Claude app session the wrist asked to archive itself: gone from the
     # list once the app's own file says archived, though its process may
     # live on; marked while its Claude gets to the ask. A card still keeps

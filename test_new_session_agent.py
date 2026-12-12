@@ -621,3 +621,77 @@ def test_asking_leaves_no_pipe_open(monkeypatch):
     assert relay._json_lines_exchange([sys.executable, '-c', script], [{}],
                                       lambda v: v.get('ok'), timeout=10) == 1
     assert made[0].stdin.closed and made[0].stdout.closed
+
+
+# "Claude finished" for a session started from the wrist (#1009): the
+# relay names a new Claude session itself, so it knows which one to watch,
+# and a Codex chat started on the shared server is watched by its thread.
+
+
+@pytest.fixture
+def _waiting():
+    import wrist_turns
+    wrist_turns.reset()
+    yield wrist_turns._WAITING
+    wrist_turns.reset()
+
+
+def _claude_project(monkeypatch, opened=True):
+    monkeypatch.setattr(relay, 'known_projects', lambda *_: [{'path': '/project'}])
+    monkeypatch.setattr(relay, 'ensure_claude_on_path', lambda: True)
+    monkeypatch.setattr(relay, 'signed_in', lambda **_: True)
+    monkeypatch.setattr(relay, 'trust_folder', lambda _: True)
+    monkeypatch.setattr(relay._host, 'is_windows', lambda: False)
+    scripts = []
+    monkeypatch.setattr(relay._host, 'open_terminal',
+                        lambda script, windows: (scripts.append(script) or opened,
+                                                 '' if opened else 'no display'))
+    return scripts
+
+
+def test_a_new_claude_session_from_the_wrist_is_waited_for_by_its_own_id(monkeypatch, _waiting):
+    import shlex
+    import uuid
+    scripts = _claude_project(monkeypatch)
+    assert relay.start_session('/project', 'hello', platform='linux', agent='claude') == 'started'
+    words = shlex.split(scripts[0].split(' && ', 1)[1])
+    named = words[words.index('--session-id') + 1]
+    assert str(uuid.UUID(named)) == named
+    assert list(_waiting) == [('claude', named)]
+    # Each session gets its own.
+    assert relay.start_session('/project', 'again', platform='linux', agent='claude') == 'started'
+    assert len({sid for _, sid in _waiting}) == 2
+
+
+def test_a_new_session_that_did_not_start_is_not_waited_for(monkeypatch, _waiting):
+    _claude_project(monkeypatch, opened=False)
+    assert relay.start_session('/project', 'hello', platform='linux', agent='claude') != 'started'
+    assert _waiting == {}
+
+
+def test_a_new_codex_chat_is_waited_for_by_its_thread(monkeypatch, _waiting):
+    _codex_project(monkeypatch, lambda cwd, text: 'thread-new')
+    assert relay.start_session('/project', 'hello', platform='linux', agent='codex') == 'started'
+    assert list(_waiting) == [('codex', 'thread-new')]
+
+
+def test_a_codex_chat_without_the_shared_server_has_no_id_to_wait_for(monkeypatch, _waiting):
+    _codex_project(monkeypatch, lambda cwd, text: None)
+    assert relay.start_session('/project', 'hello', platform='linux', agent='codex') == 'started'
+    assert _waiting == {}
+
+
+def test_a_new_claude_session_is_kept_on_the_list_it_was_started_from(monkeypatch, _waiting):
+    """Its id goes to the list's own record, so a session Remote Control
+    does not carry still shows on the wrist that started it (2026-12-11);
+    one that never opened is not recorded."""
+    import shlex
+    import watch_dashboard
+    monkeypatch.setattr(watch_dashboard, '_STARTED_ON_WRIST', set())
+    scripts = _claude_project(monkeypatch)
+    assert relay.start_session('/project', 'hello', platform='linux', agent='claude') == 'started'
+    words = shlex.split(scripts[0].split(' && ', 1)[1])
+    assert watch_dashboard._STARTED_ON_WRIST == {words[words.index('--session-id') + 1]}
+    _claude_project(monkeypatch, opened=False)
+    relay.start_session('/project', 'again', platform='linux', agent='claude')
+    assert len(watch_dashboard._STARTED_ON_WRIST) == 1
