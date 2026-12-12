@@ -1200,7 +1200,7 @@ READ_ONLY_COMMANDS = frozenset(
     whereis type echo printf date whoami hostname uname tree du df file stat
     sort uniq diff comm basename dirname realpath readlink jq yq column less
     sw_vers system_profiler
-    more nl cut tr rev tac awk true false test id groups locale ps top
+    more nl cut tr rev tac awk true false test id groups locale ps top lsof uptime
     mypy flake8
     """.split()
 )
@@ -2408,6 +2408,41 @@ def _carried(segment):
     return out
 
 
+_PLAIN_SHELL_FLAGS = frozenset(("-c", "-lc", "-cl"))
+_PLAIN_SHELL_UNSAFE = re.compile(r"[$`<>\\\n]")
+
+
+def _plain_shell_script(command):
+    """The script of a whole command that is only `<shell> [-l] -c '<script>'`,
+    or None.
+
+    Codex runs every command as `/bin/zsh -lc "…"` (#1822). The wrapper's
+    MEDIUM floor exists because a wrapper can change what runs: `env
+    LD_PRELOAD=…`, an expansion, a redirect. When the whole line parses,
+    the shell is a plain one with -c (and at most -l, the user's own
+    profile), nothing stands before it, and the script holds no expansion,
+    redirect, escape, second line or nested shell, the line runs exactly
+    the script, so it takes the script's tier. Anything else is None and
+    keeps the old path: fail closed."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    if len(words) == 4 and words[1] == "-l" and words[2] == "-c":
+        words = [words[0], "-c", words[3]]
+    if len(words) != 3 or words[1] not in _PLAIN_SHELL_FLAGS:
+        return None
+    if os.path.basename(words[0]).lower() not in _SHELLS:
+        return None
+    script = words[2].strip()
+    if not script or _PLAIN_SHELL_UNSAFE.search(script):
+        return None
+    lead = script.split()[0]
+    if os.path.basename(lead).lower() in _SHELLS | {"eval", "exec", "env", "sudo"}:
+        return None
+    return script
+
+
 def _unwrapped(segment):
     """The command a wrapper runs, or None when the segment is not a wrapper.
 
@@ -3170,6 +3205,15 @@ def _classify_bash(command, _depth, fragment=False):
     for rule_id, pattern, level in WHOLE_LINE_RULES + SITE_RULES:
         if pattern.search(command):
             bump(rule_id, level)
+    # `/bin/zsh -lc "ps … | head"` is the script and nothing more (#1822):
+    # it takes the script's tier, never below what the line itself shows.
+    script = _plain_shell_script(command) if _depth < _WRAPPER_DEPTH else None
+    if script is not None:
+        sub_risk, sub_rules, sub_levels = _classify_bash(script, _depth + 1)
+        bump("plain-shell:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
+        for rule_id in sub_rules:
+            bump(rule_id, sub_levels.get(rule_id, sub_risk))
+        return risk, rules, levels
     # A wildcard naming a hidden file, read once over the whole command,
     # where its quotes are whole: the segment splitter cuts `grep "a\|.*b"`
     # at the `\|`, and the half it leaves showed a bare `.*` (2026-10-28).
@@ -3998,7 +4042,7 @@ BASH_VERBS = {
 # commands that can do nothing but read belong here, whatever their
 # arguments: no `find` (-exec), `rg` (--pre), `date` (-s), `env` (runs
 # what follows) or `sort` (-o). TestPlainCardWords holds every entry to
-# SAFE or LOW (lsof and uptime wait on that: both read MEDIUM today).
+# SAFE or LOW.
 # Anything not here keeps "Run command?" and its caution,
 # because a wrong sentence on an approval card is worse than code
 # (design/codex-card-layout.md).
@@ -4016,6 +4060,8 @@ READ_ONLY_WORDS = {
     "which": "Find where a program lives",
     "whoami": "Show the user name",
     "uname": "Show the system type",
+    "lsof": "List open files and ports",
+    "uptime": "Show how long the computer has been on",
 }
 
 # What may follow a READ_ONLY_WORDS command after a `|`, and how that reads.
