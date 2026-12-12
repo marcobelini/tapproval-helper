@@ -2035,3 +2035,10 @@ def test_presentation_redacts_credentials_and_caps_code():
     card = command_card("./" + token + ".sh")
     assert token not in json.dumps(card["facts"])
     assert len(classifier._approval_code("x" * (classifier.DETAIL_CHARS + 100))) == classifier.DETAIL_CHARS
+
+
+def test_a_codex_look_around_is_rated_like_the_bare_command():
+    # #1822: Codex wraps every command in `/bin/zsh -lc "…"`; the wrapper
+    # alone must not raise a read to MEDIUM.
+    command = '/bin/zsh -lc "ps -axo pid,ppid,etime,comm | grep -i codex | head -20"'
+    assert approval_card(request(command=command))["tier"] == "SAFE"
