@@ -36822,3 +36822,40 @@ class TestSignHelperRelease:
                     "stranger" if case == "a stranger's key" else "owner")
         assert reply.returncode != 0, case
         assert run.git("tag", "--list") == before, case
+
+
+class TestWrapperNeverLowers:
+    """A wrapped command never rates below the same command typed bare
+    (#1830). The segment splitter knows no quotes, so it cut a wrapped
+    script at its own `|` and `;` and never read it whole: a hidden-file
+    wildcard, a substitution or a heredoc was missed, and the line fell to
+    the wrapper's MEDIUM floor."""
+
+    SHAPES = [
+        "ls .eslintrc* 2>/dev/null; grep -n x eslint.config.* | head",
+        "git status --short && ls .tmp-*.mjs 2>/dev/null; echo done",
+        'echo "v$(git push -q)"; git log --oneline -2',
+        "cd /tmp && W=$(rm -rf / ); echo $W | head",
+        "grep -n x a.txt | head; P=$(ls -d .venv*/lib | head -1); echo $P",
+        "python3 - <<'EOF'\nprint(1)\nEOF\nls *(e:'rm -rf ~':)",
+    ]
+
+    @pytest.mark.parametrize("bare", SHAPES)
+    @pytest.mark.parametrize("wrap", ["/bin/zsh -lc {}", "bash -c {}", "sh -c {} extra"])
+    def test_a_wrapped_command_is_never_below_bare(self, bare, wrap):
+        import shlex
+        bare_tier, _ = crc.classify_bash(bare)
+        wrapped_tier, rules = crc.classify_bash(wrap.format(shlex.quote(bare)))
+        assert wrapped_tier >= bare_tier, (bare_tier, wrapped_tier, rules)
+
+    def test_the_wrapper_keeps_its_own_floor(self):
+        tier, rules = crc.classify_bash("/bin/zsh -lc 'echo $HOME | head'")
+        assert tier >= crc.Risk.MEDIUM
+        assert "wrapper" in rules
+
+    @pytest.mark.parametrize("command", [
+        "bash -c", "zsh --login -c 'ls'", "zsh -l", "python3 -c 'print(1)'",
+        "bash -c 'unclosed",
+    ])
+    def test_only_a_shell_with_c_and_a_script_is_read_whole(self, command):
+        assert crc._shell_c_script(command) is None

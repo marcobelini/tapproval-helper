@@ -749,7 +749,14 @@ class SessionCatalog:
         with self.lock:
             if not self.busy and (self.checked is None or time.monotonic() - self.checked >= 4):
                 self.busy = True
-                threading.Thread(target=self.refresh, name="codex-chat-list", daemon=True).start()
+                try:
+                    threading.Thread(target=self.refresh, name="codex-chat-list", daemon=True).start()
+                except RuntimeError:
+                    # No worker will reach refresh's finally block. Keep the
+                    # last snapshot read-only and retry after the normal delay.
+                    self.busy = False
+                    self.checked = time.monotonic()
+                    self._status("unavailable")
             rows = [dict(row) for row in self.rows]
             if self.status != "ready":
                 for row in rows:

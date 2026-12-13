@@ -2443,6 +2443,29 @@ def _plain_shell_script(command):
     return script
 
 
+def _shell_c_script(command):
+    """The script of a whole command that is `<shell> [flags] -c '<script>' …`,
+    whatever the script holds, or None.
+
+    The segment splitter knows no quotes, so it cuts a wrapped script at
+    its own `|`, `;` and `&&` and never reads it whole (#1830). Read whole,
+    the script is judged as if typed bare, and the wrapper keeps its own
+    floor on top: a wrapper may only raise what it wraps."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    if len(words) < 3 or os.path.basename(words[0]).lower() not in _SHELLS:
+        return None
+    for i in range(1, len(words) - 1):
+        word = words[i]
+        if not word.startswith("-") or word.startswith("--"):
+            return None
+        if "c" in word[1:]:
+            return words[i + 1]
+    return None
+
+
 def _unwrapped(segment):
     """The command a wrapper runs, or None when the segment is not a wrapper.
 
@@ -3214,6 +3237,12 @@ def _classify_bash(command, _depth, fragment=False):
         for rule_id in sub_rules:
             bump(rule_id, sub_levels.get(rule_id, sub_risk))
         return risk, rules, levels
+    # Any other `<shell> -c '<script>'`: the script read whole, as if typed
+    # bare, under the wrapper's own floor below (#1830).
+    script = _shell_c_script(command) if _depth < _WRAPPER_DEPTH else None
+    if script is not None and script.strip():
+        sub_risk, sub_rules, _ = _classify_bash(script, _depth + 1)
+        bump("shell-script:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
     # A wildcard naming a hidden file, read once over the whole command,
     # where its quotes are whole: the segment splitter cuts `grep "a\|.*b"`
     # at the `\|`, and the half it leaves showed a bare `.*` (2026-10-28).
