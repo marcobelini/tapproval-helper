@@ -2443,6 +2443,29 @@ def _plain_shell_script(command):
     return script
 
 
+def _shell_c_script(command):
+    """The script of a whole command that is `<shell> [flags] -c '<script>' …`,
+    whatever the script holds, or None.
+
+    The segment splitter knows no quotes, so it cuts a wrapped script at
+    its own `|`, `;` and `&&` and never reads it whole (#1830). Read whole,
+    the script is judged as if typed bare, and the wrapper keeps its own
+    floor on top: a wrapper may only raise what it wraps."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    if len(words) < 3 or os.path.basename(words[0]).lower() not in _SHELLS:
+        return None
+    for i in range(1, len(words) - 1):
+        word = words[i]
+        if not word.startswith("-") or word.startswith("--"):
+            return None
+        if "c" in word[1:]:
+            return words[i + 1]
+    return None
+
+
 def _unwrapped(segment):
     """The command a wrapper runs, or None when the segment is not a wrapper.
 
@@ -3214,6 +3237,12 @@ def _classify_bash(command, _depth, fragment=False):
         for rule_id in sub_rules:
             bump(rule_id, sub_levels.get(rule_id, sub_risk))
         return risk, rules, levels
+    # Any other `<shell> -c '<script>'`: the script read whole, as if typed
+    # bare, under the wrapper's own floor below (#1830).
+    script = _shell_c_script(command) if _depth < _WRAPPER_DEPTH else None
+    if script is not None and script.strip():
+        sub_risk, sub_rules, _ = _classify_bash(script, _depth + 1)
+        bump("shell-script:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
     # A wildcard naming a hidden file, read once over the whole command,
     # where its quotes are whole: the segment splitter cuts `grep "a\|.*b"`
     # at the `\|`, and the half it leaves showed a bare `.*` (2026-10-28).
@@ -4196,6 +4225,37 @@ def _short_targets(raw, budget):
     return _fit(" ".join(os.path.basename(t.rstrip("/\\")) or t for t in targets), budget)
 
 
+# `<<PY`, `<<'PY'`, `<<-"EOF"`; never the here-string `<<<`.
+_HEREDOC = re.compile(r"(?<!<)<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+
+# An interpreter that reads its script from a here-document, by name.
+_SCRIPT_LANGUAGES = {"python": "Python", "python3": "Python", "node": "Node",
+                     "ruby": "Ruby", "perl": "Perl", "bash": "shell",
+                     "sh": "shell", "zsh": "shell"}
+
+
+def _without_heredocs(command):
+    """``(text, counts)``: the command with each here-document's body
+    taken out, and each body's line count in order. For the card's words
+    only: a body is the script a command reads, not more commands (owner's
+    photo, 2026-12-13: "Run <<'PY' +13 more"). A marker with no closing
+    line is not a here-document and keeps what follows it."""
+    lines = str(command or "").split("\n")
+    kept, counts, i = [], [], 0
+    while i < len(lines):
+        line = lines[i]
+        kept.append(line)
+        i += 1
+        for match in _HEREDOC.finditer(line):
+            delimiter, end = match.group(3), i
+            while end < len(lines) and lines[end].strip() != delimiter:
+                end += 1
+            if end < len(lines):
+                counts.append(end - i)
+                i = end + 1
+    return "\n".join(kept), counts
+
+
 def _bash_headline(command, limit):
     described = _command_words(command)
     if described:
@@ -4203,15 +4263,27 @@ def _bash_headline(command, limit):
     # The script a wrapper runs, not the wrapper, and its parts counted as
     # the shell counts them: `zsh -lc "ps | grep x"` is one command with a
     # filter, not "+6 more" (owner's photo, 2026-12-11).
-    command = _peeled(command)
+    command, bodies = _without_heredocs(_peeled(command))
     parts = _shell_parts(command)
     segments = [" ".join(s) for s in parts[0]] if parts else _segments(command)
     if not segments:
         return _fit(command, limit)
+    # `cd somewhere && …`: the card names what runs there.
+    while len(segments) > 1 and _first_token(segments[0]) == "cd":
+        segments = segments[1:]
     head = segments[0]
     extra = " +%d more" % (len(segments) - 1) if len(segments) > 1 else ""
     budget = limit - len(extra)
     token = os.path.basename(_first_token(head)).lower()
+
+    # Skipped segments are `cd`s, which carry no here-document, so a body
+    # that is the head's own comes first.
+    language = _SCRIPT_LANGUAGES.get(token)
+    if language and bodies and _HEREDOC.search(head):
+        return _fit("Run a %s script (%d line%s)" % (
+            language, bodies[0], "" if bodies[0] == 1 else "s"), budget) + extra
+    if bodies:
+        head = _HEREDOC.sub("", head).strip() or head
 
     rm_match = RM_RE.search(head) if token == "rm" else None
     if rm_match:

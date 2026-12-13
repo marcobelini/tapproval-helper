@@ -36822,3 +36822,93 @@ class TestSignHelperRelease:
                     "stranger" if case == "a stranger's key" else "owner")
         assert reply.returncode != 0, case
         assert run.git("tag", "--list") == before, case
+
+
+class TestWrapperNeverLowers:
+    """A wrapped command never rates below the same command typed bare
+    (#1830). The segment splitter knows no quotes, so it cut a wrapped
+    script at its own `|` and `;` and never read it whole: a hidden-file
+    wildcard, a substitution or a heredoc was missed, and the line fell to
+    the wrapper's MEDIUM floor."""
+
+    SHAPES = [
+        "ls .eslintrc* 2>/dev/null; grep -n x eslint.config.* | head",
+        "git status --short && ls .tmp-*.mjs 2>/dev/null; echo done",
+        'echo "v$(git push -q)"; git log --oneline -2',
+        "cd /tmp && W=$(rm -rf / ); echo $W | head",
+        "grep -n x a.txt | head; P=$(ls -d .venv*/lib | head -1); echo $P",
+        "python3 - <<'EOF'\nprint(1)\nEOF\nls *(e:'rm -rf ~':)",
+    ]
+
+    @pytest.mark.parametrize("bare", SHAPES)
+    @pytest.mark.parametrize("wrap", ["/bin/zsh -lc {}", "bash -c {}", "sh -c {} extra"])
+    def test_a_wrapped_command_is_never_below_bare(self, bare, wrap):
+        import shlex
+        bare_tier, _ = crc.classify_bash(bare)
+        wrapped_tier, rules = crc.classify_bash(wrap.format(shlex.quote(bare)))
+        assert wrapped_tier >= bare_tier, (bare_tier, wrapped_tier, rules)
+
+    def test_the_wrapper_keeps_its_own_floor(self):
+        tier, rules = crc.classify_bash("/bin/zsh -lc 'echo $HOME | head'")
+        assert tier >= crc.Risk.MEDIUM
+        assert "wrapper" in rules
+
+    @pytest.mark.parametrize("command", [
+        "bash -c", "zsh --login -c 'ls'", "zsh -l", "python3 -c 'print(1)'",
+        "bash -c 'unclosed",
+    ])
+    def test_only_a_shell_with_c_and_a_script_is_read_whole(self, command):
+        assert crc._shell_c_script(command) is None
+
+
+class TestHereDocumentHeadlines:
+    """A here-document is the script its command reads, not more commands
+    (owner's photo, 2026-12-13: a card that read "Run <<'PY' +13 more").
+    These are the headline's words only; the exact command stays the
+    detail, and no tier depends on them."""
+
+    SCRIPT = ("python3 - <<'PY'\nimport json\nfrom pathlib import Path\n"
+              "data = json.loads(Path('x.json').read_text())\n"
+              "for key in data:\n    print(key)\nPY")
+
+    def headline(self, command):
+        return crc.wrist_card("Bash", {"command": command}, Risk.MEDIUM)["headline"]
+
+    def test_a_python_here_document_reads_as_a_script(self):
+        assert self.headline(self.SCRIPT) == "Run a Python script (5 lines)"
+
+    def test_the_photos_shape_never_counts_script_lines_as_commands(self):
+        assert "more" not in self.headline(self.SCRIPT)
+        assert "<<" not in self.headline(self.SCRIPT)
+
+    def test_a_leading_cd_is_skipped(self):
+        assert self.headline("cd /repo && " + self.SCRIPT) == \
+            "Run a Python script (5 lines)"
+
+    def test_a_wrapped_here_document_reads_the_same(self):
+        wrapped = "/bin/zsh -lc %s" % shlex.quote(self.SCRIPT)
+        assert self.headline(wrapped) == "Run a Python script (5 lines)"
+
+    def test_a_shell_and_a_node_script_are_named(self):
+        assert self.headline("bash <<EOF\necho hi\nEOF") == \
+            "Run a shell script (1 line)"
+        assert self.headline("node <<'JS'\nconsole.log(1)\nconsole.log(2)\nJS") == \
+            "Run a Node script (2 lines)"
+
+    def test_real_commands_after_the_script_still_count(self):
+        command = self.SCRIPT + "\nls -la\necho done"
+        assert self.headline(command) == "Run a Python script (5 lines) +2 more"
+
+    def test_a_here_document_into_another_command_does_not_show_its_marker(self):
+        headline = self.headline("cat <<'EOF' > notes.txt\nhello\nEOF")
+        assert "more" not in headline
+
+    def test_cd_alone_is_still_named(self):
+        assert self.headline("cd /repo") == "cd /repo"
+
+    def test_the_command_stays_the_detail(self):
+        card = crc.wrist_card("Bash", {"command": self.SCRIPT}, Risk.MEDIUM)
+        assert card["detail"] == crc._fit_lines(self.SCRIPT, crc.DETAIL_CHARS)
+
+    def test_an_unclosed_marker_is_not_taken_for_a_here_document(self):
+        assert self.headline('echo "a<<b"\nls') == 'echo "a<<b" +1 more'
