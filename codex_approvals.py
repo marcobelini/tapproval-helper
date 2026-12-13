@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import json
 import os
 import socket
@@ -30,6 +31,23 @@ APPROVAL_METHODS = {
     "item/permissions/requestApproval",
     "mcpServer/elicitation/request",
 }
+
+
+def _status_callback(callback):
+    """Adapt the old one-argument seam without retrying a callback's exception."""
+    callback = callback or (lambda error: None)
+    try:
+        inspect.signature(callback).bind(None, scope=None, title=None)
+        detailed = True
+    except (TypeError, ValueError):
+        detailed = False
+
+    def report(error, scope=None, title=None):
+        if detailed:
+            callback(error, scope=scope, title=title)
+        else:
+            callback(error)
+    return report
 
 
 class LocalWebSocket:
@@ -615,7 +633,7 @@ class ApprovalSync:
         self.connect = connect or (lambda: LocalWebSocket(self.socket_path, skip_oversized=True))
         self._custom_connect = connect is not None
         self.card_title = card_title or (lambda card: card)
-        self.status = status or (lambda error: None)
+        self.status = _status_callback(status)
         self._lock = threading.RLock()
         self._rpc_lock = threading.RLock()
         self._socket = None
@@ -623,6 +641,7 @@ class ApprovalSync:
         self._attached = set()
         self._failed_attachments = set()
         self._seen_loaded = set()
+        self._titles = {}
         self._generations = {}
         self._pending = {}
         self._items = {}
@@ -639,7 +658,25 @@ class ApprovalSync:
         self._last_diagnostic = None
         self.last_error = None
 
-    def _report_failure(self, error, operation, report=True):
+    def _remember_title(self, thread_id, info):
+        thread = info.get("thread") if isinstance(info, dict) else None
+        if not isinstance(thread, dict) or thread.get("id") != thread_id:
+            with self._lock:
+                self._titles.pop(thread_id, None)
+            return
+        name = thread.get("name")
+        # Only an explicit native name, never a prompt preview or error text.
+        title = (" ".join("".join(c for c in name[:512]
+                                 if c.isprintable() or c.isspace()).split())[:160]
+                 if isinstance(name, str) else "")
+        with self._lock:
+            self._titles.pop(thread_id, None)
+            if title:
+                self._titles[thread_id] = title
+            while len(self._titles) > 256:
+                self._titles.pop(next(iter(self._titles)))
+
+    def _report_failure(self, error, operation, report=True, thread_id=None):
         with self._lock:
             if self._stop.is_set():
                 return
@@ -654,7 +691,9 @@ class ApprovalSync:
                 print("codex observer: " + json.dumps(diagnostic), file=sys.stderr)
                 self._last_diagnostic = signature
             if report:
-                self.status(self.last_error)
+                self.status(self.last_error, scope="chat" if thread_id else "server",
+                            title=self._titles.get(thread_id)
+                            if thread_id and operation != "ownership" else None)
 
     def _ensure_connection(self):
         """Called under the RPC lock, never changes session configuration."""
@@ -670,6 +709,7 @@ class ApprovalSync:
             if instance != self._instance:
                 self._finished.clear()
                 self._seen_loaded.clear()
+                self._titles.clear()
                 self._instance = instance
             self._socket = sock
             threading.Thread(target=self._read, args=(sock,),
@@ -732,6 +772,7 @@ class ApprovalSync:
                     if sid in self._seen_loaded:
                         self._finish_thread(sid)
                 self._seen_loaded = loaded | (self._seen_loaded & self._failed_attachments)
+                self._titles = {sid: title for sid, title in self._titles.items() if sid in loaded}
             for sid in loaded:
                 with self._lock:
                     attached = sid in self._attached
@@ -739,17 +780,25 @@ class ApprovalSync:
                     if self.ownership_guard and not self.ownership_guard(sid):
                         self._suspend_thread(sid)
                         self._report_failure(OSError("Codex thread ownership is unavailable"),
-                                             "ownership")
+                                             "ownership", thread_id=sid)
                         return
                     continue
                 info = self._rpc("thread/read", {"threadId": sid, "includeTurns": False})
-                status = (info.get("thread") or {}).get("status") or {}
+                self._remember_title(sid, info)
+                thread = info.get("thread") if isinstance(info, dict) else None
+                status = thread.get("status") if isinstance(thread, dict) else None
+                if (not isinstance(status, dict) or thread.get("id") != sid
+                        or status.get("type") not in ("idle", "active")
+                        or not isinstance(status.get("activeFlags", []), list)
+                        or not all(isinstance(flag, str) for flag in status.get("activeFlags", []))
+                        or (status.get("type") == "idle" and status.get("activeFlags"))):
+                    raise ValueError("Codex returned an invalid loaded-thread status")
                 if any(flag in status.get("activeFlags", [])
                        for flag in ("waitingOnApproval", "waitingOnUserInput")):
                     if self.ownership_guard and not self.ownership_guard(sid):
                         self._suspend_thread(sid)
                         self._report_failure(OSError("Codex thread ownership is unavailable"),
-                                             "ownership")
+                                             "ownership", thread_id=sid)
                         return
                     if not self.attach(sid):
                         return  # attach already reported failure; do not clear it
@@ -802,6 +851,7 @@ class ApprovalSync:
             self._finished.popitem(last=False)
 
     def _finish_thread(self, thread_id):
+        self._titles.pop(thread_id, None)
         for key in list(self._pending):
             if key[0] == thread_id:
                 self._finish(key)
@@ -870,7 +920,7 @@ class ApprovalSync:
                 else:
                     self._failed_attachments.add(thread_id)
                     self._report_failure(OSError("Thread is not loaded on this Codex server"),
-                                         "attach")
+                                         "attach", thread_id=thread_id)
                     return False
                 # No config/model/permission overrides: join the live session.
                 # Register the lease before sending: resume can replay a request
@@ -879,7 +929,8 @@ class ApprovalSync:
                 with self._lock:
                     self._attached.add(thread_id)
                     self._generations[thread_id] = self._generations.get(thread_id, 0) + 1
-                self._rpc("thread/resume", {"threadId": thread_id, "excludeTurns": True})
+                info = self._rpc("thread/resume", {"threadId": thread_id, "excludeTurns": True})
+                self._remember_title(thread_id, info)
                 with self._lock:
                     if self._socket is None:
                         self._failed_attachments.add(thread_id)
@@ -889,7 +940,9 @@ class ApprovalSync:
             except (OSError, ValueError, EOFError, TypeError, KeyError, AttributeError) as error:
                 self.close()
                 self._failed_attachments.add(thread_id)
-                self._report_failure(error, "attach")
+                affected = (thread_id if isinstance(error, _RpcError)
+                            and error.method == "thread/resume" else None)
+                self._report_failure(error, "attach", thread_id=affected)
                 return False
 
     def owns(self, thread_id):
@@ -902,6 +955,37 @@ class ApprovalSync:
                         self._seen_loaded.add(thread_id)
                     return True
             return False
+
+    def _retire_idle(self, thread_id):
+        """Forget a failed attachment only after this server confirms idle.
+
+        The hub has just verified unique ownership. A live subscription or
+        pending card is never retired by a status snapshot; its native
+        resolution still owns that lifecycle.
+        """
+        with self._rpc_lock:
+            with self._lock:
+                sock = self._socket
+                if (sock is None or self._stop.is_set() or thread_id in self._attached
+                        or any(key[0] == thread_id for key in self._pending)):
+                    return False
+            try:
+                result = self._rpc("thread/read", {"threadId": thread_id, "includeTurns": False})
+                thread = result.get("thread") if isinstance(result, dict) else None
+                status = thread.get("status") if isinstance(thread, dict) else None
+                if (not isinstance(status, dict) or thread.get("id") != thread_id
+                        or status.get("type") != "idle" or status.get("activeFlags", []) != []):
+                    return False
+            except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError):
+                return False
+            with self._lock:
+                if (self._socket is not sock or self._stop.is_set()
+                        or thread_id in self._attached
+                        or any(key[0] == thread_id for key in self._pending)):
+                    return False
+                self._finish_thread(thread_id)
+                self._healthy = None  # server recovery still needs a complete poll
+                return True
 
     def _read(self, sock):
         try:
@@ -1132,22 +1216,33 @@ class ApprovalHub:
     # many.
     TARGET_ERROR_SECONDS = 300
     TARGET_ERRORS_MAX = 32
+    RECONNECT_WAIT_SECONDS = 8
+    RECONNECT_UNAVAILABLE = "Codex is still not reachable. Open Codex on your computer."
+    RECONNECT_WAITING = "Still checking Codex. Try again shortly."
+    RECONNECT_STOPPED = "Tapproval's Codex connection has stopped. Restart the helper."
 
     def __init__(self, queue, card_title=None, status=None, paths=None):
         from codex_desktop import server_sockets
         self.queue, self.card_title = queue, card_title
-        self.status = status or (lambda error: None)
+        self.status = _status_callback(status)
         self.paths = paths or server_sockets
         self._lock = threading.RLock()
         self._syncs = {}
         self._tokens = {}
         self._states = {}
+        self._state_context = {}
         self._target_errors = {}
+        self._target_context = {}
         self._recovering = {}
         self._known_owners = {}
         self._target_at = {}
+        self._target_tokens = {}
         self._clock = time.monotonic
         self._reported = object()
+        self._wake = threading.Event()
+        self._reconnect_request = None
+        self._reconnect_error = None
+        self._poll_tokens = None
         self._stop = threading.Event()
         self._monitor = None
         self.last_error = None
@@ -1157,18 +1252,44 @@ class ApprovalHub:
         # no server operation is performed while this lock is held.
         # A server's own state first: when the server is down, that is the
         # news, not one chat of it (2026-11-21 review).
-        errors = list(self._states.values()) + list(self._target_errors.values())
-        error = next((value for value in errors if value), None)
+        errors = []
+        for path, error in self._states.items():
+            if not error:
+                continue
+            scope, title, instance = self._state_context.get(path, ("server", None, None))
+            owner = self._syncs.get(path)
+            if title and (owner is None or owner._instance != instance):
+                title = None
+            errors.append((error, scope, title))
+        for sid, error in self._target_errors.items():
+            if not error:
+                continue
+            title, path, token, instance = self._target_context.get(sid, (None, None, None, None))
+            owner = self._syncs.get(path)
+            if title and (owner is None or self._tokens.get(path) is not token
+                          or owner._instance != instance):
+                title = None
+            errors.append((error, "chat", title))
+        if self._reconnect_error and not errors:
+            errors.append((self._reconnect_error, "server", None))
+        servers = [row for row in errors if row[1] == "server"]
+        event = next(iter(servers or errors), (None, None, None))
+        error, scope, title = event
+        if self._reconnect_request is not None and error is None:
+            return
         self.last_error = error
-        if error != self._reported:
-            self._reported = error
-            self.status(error)
+        if event != self._reported:
+            self._reported = event
+            self.status(error, scope=scope, title=title)
 
-    def _state(self, path, token, error):
+    def _state(self, path, token, error, scope=None, title=None):
         with self._lock:
             if self._tokens.get(path) is not token or self._stop.is_set():
                 return
             self._states[path] = error
+            instance = getattr(self._syncs.get(path), "_instance", None)
+            self._state_context[path] = (("chat", title, instance) if scope == "chat"
+                                         else ("server", None, instance))
             if not error:
                 # ApprovalSync reports healthy only after its complete poll.
                 # An unrelated server cannot discharge these target failures.
@@ -1189,7 +1310,8 @@ class ApprovalHub:
                     self._tokens[path] = token
                     sync = ApprovalSync(
                         self.queue, card_title=self.card_title, socket_path=path,
-                        status=lambda error, p=path, t=token: self._state(p, t, error),
+                        status=lambda error, scope=None, title=None, p=path, t=token:
+                            self._state(p, t, error, scope, title),
                         ownership_guard=lambda sid, p=path, t=token: self._can_own(sid, p, t),
                         keep_open=True)
                     self._syncs[path] = sync
@@ -1198,6 +1320,7 @@ class ApprovalHub:
                     stops.append(self._syncs.pop(path))
                     self._tokens.pop(path, None)
                     self._states.pop(path, None)
+                    self._state_context.pop(path, None)
                     for sid, owner in list(self._recovering.items()):
                         if owner == path:
                             self._recovering.pop(sid, None)
@@ -1231,14 +1354,25 @@ class ApprovalHub:
         return owners, uncertain, verified
 
     def _problem(self, thread_id, owners, uncertain):
+        title = path = owner = instance = None
+        if not uncertain and len(owners) == 1:
+            path, owner = owners[0]
+            with owner._lock:
+                title = owner._titles.get(thread_id)
+                instance = owner._instance
         error = ("Codex server ownership could not be verified" if uncertain else
                  "Thread is loaded on multiple Codex servers" if len(owners) > 1 else
                  "Thread is not loaded on an accessible Codex server")
         with self._lock:
             if not self._stop.is_set():
+                if title and (self._syncs.get(path) is not owner or owner._instance != instance):
+                    title = None
+                token = self._tokens.get(path) if self._syncs.get(path) is owner else None
                 self._target_errors.pop(thread_id, None)
                 self._target_errors[thread_id] = error
+                self._target_context[thread_id] = (title, path, token, instance)
                 self._target_at[thread_id] = self._clock()
+                self._target_tokens[thread_id] = object()
                 self._recovering.pop(thread_id, None)
                 while len(self._target_errors) > self.TARGET_ERRORS_MAX:
                     oldest = next(iter(self._target_errors))
@@ -1249,7 +1383,9 @@ class ApprovalHub:
     def _forget_target(self, thread_id):
         # Called under the hub lock.
         self._target_errors.pop(thread_id, None)
+        self._target_context.pop(thread_id, None)
         self._target_at.pop(thread_id, None)
+        self._target_tokens.pop(thread_id, None)
         self._recovering.pop(thread_id, None)
 
     def _mark_recovering(self, thread_id, path, owner):
@@ -1293,6 +1429,7 @@ class ApprovalHub:
             with self._lock:
                 previous = set(self._known_owners.get(sid, ()))
                 since = self._target_at.get(sid)
+                target_token = self._target_tokens.get(sid)
                 if (not previous and since is not None
                         and self._clock() - since > self.TARGET_ERROR_SECONDS):
                     self._forget_target(sid)
@@ -1300,7 +1437,18 @@ class ApprovalHub:
                     continue
             owners, uncertain, verified = self._owners(sid)
             if not uncertain and len(owners) == 1:
-                self._attach_owner(sid, None, owners, uncertain)
+                path, owner = owners[0]
+                if owner._retire_idle(sid):
+                    with self._lock:
+                        # A newer hook failure or a replaced server must not
+                        # be dismissed by the earlier status read.
+                        if (not self._stop.is_set() and self._syncs.get(path) is owner
+                                and self._target_tokens.get(sid) is target_token):
+                            self._forget_target(sid)
+                            self._known_owners.pop(sid, None)
+                            self._publish()
+                else:
+                    self._attach_owner(sid, None, owners, uncertain)
             elif not owners and not uncertain and previous and previous <= verified.keys():
                 # Every previously verified owner now authoritatively lists
                 # this target as unloaded. Unknown targets cannot use this path.
@@ -1320,30 +1468,138 @@ class ApprovalHub:
             if self._monitor is None:
                 self._monitor = threading.Thread(target=self._observe,
                                                  name="codex-desktop-look", daemon=True)
-                self._monitor.start()
+                try:
+                    self._monitor.start()
+                except Exception:
+                    self._monitor = None
+                    raise
+
+    def reconnect(self):
+        """Share one recovery attempt, bounded for the caller; never answer a card."""
+        try:
+            deadline = time.monotonic() + self.RECONNECT_WAIT_SECONDS
+            if not self._lock.acquire(timeout=self.RECONNECT_WAIT_SECONDS):
+                return {"ok": False, "reason": self.RECONNECT_WAITING}
+            try:
+                if self._stop.is_set():
+                    return {"ok": False, "reason": self.RECONNECT_STOPPED}
+                if self._reconnect_request is None:
+                    self._reconnect_request = {"done": threading.Event(), "result": None}
+                request = self._reconnect_request
+                self.start()
+                self._wake.set()
+            finally:
+                self._lock.release()
+            if request["done"].wait(max(0, deadline - time.monotonic())):
+                return dict(request["result"])
+            # The existing monitor still owns this attempt. Another tap joins
+            # it rather than creating another worker or closing another socket.
+            return {"ok": False, "reason": self.RECONNECT_WAITING}
+        except Exception:
+            return {"ok": False, "reason": self.RECONNECT_UNAVAILABLE}
+
+    def _reset_connections(self):
+        with self._lock:
+            syncs = list(self._syncs.values())
+            for sid in list(self._target_errors):
+                self._forget_target(sid)
+            self._recovering.clear()
+            self._known_owners.clear()
+        for sync in syncs:
+            # Keep each observer and its resolved-request tombstones. Replacing
+            # it could replay a card whose native answer was already settled.
+            with sync._rpc_lock:
+                with sync._lock:
+                    sync.close()
+                    sync._failed_attachments.clear()
+                    sync._healthy = None
+
+    def _poll_once(self):
+        syncs = self._refresh()
+        absent = set()
+        for sync in syncs:
+            if self._stop.is_set():
+                return False
+            try:
+                sync.reconcile()
+            except (OSError, ValueError, EOFError, TypeError, KeyError, AttributeError) as error:
+                sync.close()
+                sync._report_failure(error, "observe", report=sync._ever_connected)
+                if (isinstance(error, (FileNotFoundError, ConnectionRefusedError))
+                        and not sync._ever_connected):
+                    absent.add(sync)
+        self._retry_targets()
+        observed, healthy = False, True
+        for sync in syncs:
+            if sync in absent:
+                continue  # a default socket that has never existed is optional
+            with sync._lock:
+                observed = True
+                healthy = healthy and (sync._healthy is True and sync._socket is not None
+                                       and not sync._stop.is_set())
+        with self._lock:
+            healthy = (observed and healthy and not self._stop.is_set()
+                       and set(syncs) == set(self._syncs.values())
+                       and not self._target_errors and not any(self._states.values()))
+            if healthy:
+                self._reconnect_error = None
+            self._poll_tokens = dict(self._tokens) if healthy else None
+            self._publish()
+            return healthy
 
     def _observe(self):
         while not self._stop.is_set():
-            # One reconciler avoids cross-server RPC lock cycles during the
-            # ownership census; each native reader remains independent.
-            for sync in self._refresh():
-                if self._stop.is_set():
-                    return
-                try:
-                    sync.reconcile()
-                except (OSError, ValueError, EOFError, TypeError, KeyError, AttributeError) as error:
-                    sync.close()
-                    sync._report_failure(error, "observe", report=sync._ever_connected)
-            self._retry_targets()
-            self._stop.wait(1)
+            self._wake.clear()
+            with self._lock:
+                request = self._reconnect_request
+            healthy = False
+            try:
+                # One reconciler handles resets and ownership censuses. Native
+                # readers and watch answers remain independent of its RPC work.
+                if request is not None:
+                    self._reset_connections()
+                healthy = self._poll_once()
+            except Exception as error:
+                print("codex observer: " + json.dumps({"event": "unavailable",
+                      "operation": "reconnect" if request else "observe",
+                      "error_type": type(error).__name__}), file=sys.stderr)
+                with self._lock:
+                    self._reconnect_error = self.RECONNECT_UNAVAILABLE
+            finally:
+                with self._lock:
+                    if request is not None and self._reconnect_request is request:
+                        # A native reader or discovery may have changed state
+                        # after the poll released the hub lock. Never return an
+                        # older success over a newly reported failure or server.
+                        healthy = (healthy and not self._stop.is_set()
+                                   and self._poll_tokens == self._tokens
+                                   and not self._target_errors and not any(self._states.values()))
+                        if not healthy:
+                            self._reconnect_error = self.RECONNECT_UNAVAILABLE
+                        request["result"] = ({"ok": True} if healthy else
+                                             {"ok": False, "reason": self.RECONNECT_UNAVAILABLE})
+                        self._reconnect_request = None
+                        try:
+                            self._publish()
+                        finally:
+                            request["done"].set()
+                    else:
+                        self._publish()
+            self._wake.wait(1)
 
     def stop(self):
         self._stop.set()
+        self._wake.set()
         with self._lock:
+            request, self._reconnect_request = self._reconnect_request, None
+            if request is not None:
+                request["result"] = {"ok": False, "reason": self.RECONNECT_STOPPED}
+                request["done"].set()
             syncs = list(self._syncs.values())
             self._syncs.clear()
             self._tokens.clear()
             self._states.clear()
+            self._state_context.clear()
             self._recovering.clear()
         for sync in syncs:
             sync.stop()
