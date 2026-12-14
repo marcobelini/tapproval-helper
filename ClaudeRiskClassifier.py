@@ -113,7 +113,7 @@ class Risk(IntEnum):
 # One number the whole install can be identified by. Surfaced by --status
 # and by the relay's /health, so a support question ("what are you
 # running?") has an answer that does not depend on the user knowing.
-__version__ = "1.1.160"
+__version__ = "1.1.161"
 
 # The project's own public page. Not a deployment hostname — those belong
 # in site-rules.json — but a constant of the project itself, the same way
@@ -337,7 +337,179 @@ _HIDDEN_GLOB_BARE = re.compile(r"(?:^|[\s=/])(?:%s|\.[*?])" % _HIDDEN_NAME_GLOB)
 _HIDDEN_GLOB_WORD = re.compile(r"(?:[\w./-]*/)?%s" % _HIDDEN_NAME_GLOB)
 _QUOTED = re.compile(r"'([^']*)'|\"((?:\\.|[^\"\\])*)\"")
 # A heredoc's marker: group 1 the `-` that strips tabs, group 3 the delimiter.
-_HEREDOC = re.compile(r"<<(-?)[ \t]*(['\"]?)([\w.@:+-]+)\2")
+# Never a here-string (`<<<word`), which has no body, and never a delimiter
+# with something glued on (`<<q"y"`, `<<q$y`): the shell's delimiter is then
+# another word than the one read here.
+_HEREDOC = re.compile(r"(?<!<)<<(?!<)(?P<tabs>-?)[ \t]*(?:(?P<bs>\\)|(?P<q>['\"]?))"
+                      r"(?P<word>[\w.@:+-]+)(?(q)(?P=q))(?=[\s;&|)<>]|$)")
+
+
+def _heredoc_word(match):
+    """``(delimiter, quoted, tabs)`` of a `_HEREDOC` match: `<<\\EOF` is
+    quoted like `<<'EOF'`."""
+    return (match.group("word"), bool(match.group("bs") or match.group("q")),
+            bool(match.group("tabs")))
+# What makes a line too clever to read heredocs from: parameter expansion,
+# arithmetic, ANSI-C quoting, backticks, case. Copying the shell's grammar
+# fails open at every gap, because a wrong heredoc hides real commands from
+# the secret checks; so after any of these, no marker counts and nothing is
+# hidden (Ted's second pass, 2026-12-13).
+_HEREDOC_TAINT = re.compile(r"\$\{|\$\[|\(\(|\$'|`|\bcase\b")
+
+
+def _heredoc_marks(line, open_=(), tainted=False):
+    """``(marks, open_, tainted, unknown)``: the heredoc markers on one line that the
+    shell takes as such, what is still open at its end (quotes, `$(`), and
+    whether a shape in it or before it (`_HEREDOC_TAINT`) means no later
+    marker counts, all to carry into the next line. A marker counts only
+    on a plain line: one with none of those shapes before it. A marker
+    inside quotes, a comment or `$((…))`
+    is text, not a heredoc (Ted's review, 2026-12-13: `echo "<<x"` hid
+    every line after it from the secret checks); `$(` reopens the shell
+    even inside double quotes, so `--body "$(cat <<'EOF'` is one."""
+    stack, marks, escaped, j, unknown = list(open_), [], False, 0, False
+    while j < len(line):
+        c, top = line[j], (stack[-1] if stack else None)
+        if escaped:
+            escaped = False
+        elif c == "\\" and top != "'":
+            escaped = True
+        elif top == "'":
+            if c == "'":
+                stack.pop()
+        elif top == "((":
+            if line.startswith("))", j):
+                stack.pop()
+                j += 2
+                continue
+            if c == "(":
+                stack.append("(")
+        elif line.startswith("$((", j) and top != "'":
+            stack.append("((")
+            j += 3
+            continue
+        elif line.startswith("$(", j):
+            stack.append("(")
+            j += 2
+            continue
+        elif top == '"':
+            if c == '"':
+                stack.pop()
+        elif c in "'\"":
+            stack.append(c)
+        elif c == "(" and top == "(":
+            stack.append("(")
+        elif c == ")" and top == "(":
+            stack.pop()
+        elif c == "#" and (j == 0 or line[j - 1] in " \t;&|()<>"):
+            # A comment: nothing after it counts. A `#` in quotes is text;
+            # if the quotes here were read wrong, either a marker inside
+            # them is skipped or this ends the line early: both hide
+            # nothing (`(echo hi)#<<q` is a comment in bash and zsh).
+            break
+        elif line.startswith("<<<", j):
+            j += 3
+            continue
+        elif line.startswith("<<", j):
+            match = _HEREDOC.match(line, j)
+            if not match:
+                # A heredoc this reader does not know (`<<E'OF'`, `<<$x`):
+                # its body would be read as commands and throw the quotes
+                # off, so from here on no marker counts (Ted, fourth pass).
+                tainted = unknown = True
+                j += 2
+                continue
+            plain = not (tainted or _HEREDOC_TAINT.search(line, 0, j))
+            if plain:
+                marks.append((match, tuple(stack)))
+            j = match.end()
+            continue
+        j += 1
+    # A backslash at the end joins the next line to this one before the
+    # shell reads either, which can glue a shape the check knows out of
+    # two (`$\` then `{x…}`): from here on, no marker counts. After a space
+    # it glues nothing (`gh pr create \`), so that one is plain.
+    bare = line.rstrip("\\")
+    joined = (len(line) - len(bare)) % 2 == 1
+    if joined:
+        # The command goes on past this line, and a body starts only after
+        # it ends: a marker here would hide the next line, which runs.
+        marks = []
+    continued = joined and not (bare and bare[-1] in " \t")
+    return marks, tuple(stack), \
+        tainted or continued or bool(_HEREDOC_TAINT.search(line)), unknown
+
+
+def _heredoc_lines(text):
+    """``(lines, bodies)`` of `_heredoc_reading`."""
+    lines, bodies, _astray = _heredoc_reading(text)
+    return lines, bodies
+
+
+def _heredoc_reading(text):
+    """``(lines, bodies)``: the text's lines, and ``(first, end, quoted,
+    at, column)`` for each heredoc the shell would read: its body is
+    ``lines[first:end]``, ``lines[end]`` its closing line and ``lines[at]``
+    the line its marker is on, at ``column``. Quotes carry over line breaks. A
+    marker whose closing line never comes keeps the lines after it, so the
+    checks still read them: fail closed. ``astray`` says the reading may
+    have lost track of the quotes (a heredoc it does not know, one that
+    never closes, carriage returns): a reader that tracks quotes of its
+    own must not trust them then."""
+    lines = str(text).split("\n")
+    # A carriage return is a line end to some shells and text to others.
+    bodies, open_, tainted, i, waiting = [], (), "\r" in str(text), 0, []
+    astray = tainted and "<<" in str(text)
+    while i < len(lines):
+        at = i
+        marks, open_, tainted, unknown = _heredoc_marks(lines[i], open_, tainted)
+        astray = astray or unknown
+        i += 1
+        # The shell reads a body after the newline that ends its marker's
+        # command: once a line ends with no more open than at the marker.
+        # A line that ends inside a `$(` gives the bodies of the markers
+        # inside it, and the ones before it wait until it closes (bash and
+        # zsh: `cat <<'A' "$(cat <<'B'` reads B's body first, and the line
+        # with the closing `)` runs, 2026-12-14); a quote left open after a
+        # marker carries its command onto the next line, which runs.
+        waiting += [(match, stack, at) for match, stack in marks]
+        ready = [mark for mark in waiting if mark[1][:len(open_)] == open_]
+        waiting = [mark for mark in waiting if mark[1][:len(open_)] != open_]
+        for match, stack, at in ready:
+            in_substitution = "(" in stack
+            delimiter, quoted, tabs = _heredoc_word(match)
+            end = i
+            while end < len(lines) and \
+                    (lines[end].lstrip("\t") if tabs else lines[end]) != delimiter:
+                end += 1
+            # One whose closing line never comes keeps the lines after it;
+            # in bash 3.2 a `$(` ends at a body line that starts with `)`,
+            # which runs what follows. Either way the reading has gone
+            # astray, so from here on no marker counts.
+            if end == len(lines) or (in_substitution and any(
+                    lines[k].lstrip().startswith(")") for k in range(i, end))):
+                tainted = astray = True
+                break
+            bodies.append((i, end, quoted, at, match.start()))
+            i = end + 1
+    return lines, bodies, astray
+
+
+def _heredoc_starts(text):
+    """Where in ``text`` each heredoc marker the shell would read starts:
+    the one set of decisions every reader takes, so the substitution
+    reader cannot leave out lines the secret checks read (a `$(rm -rf ~)`
+    under `true # <<'q'` read MEDIUM, 2026-12-14)."""
+    lines, bodies, astray = _heredoc_reading(text)
+    if astray:
+        # The substitution reader tracks quotes of its own, which the same
+        # body would throw off: unread is the worst it could be.
+        raise _Unread()
+    offsets, at = [], 0
+    for line in lines:
+        offsets.append(at)
+        at += len(line) + 1
+    return frozenset(offsets[at] + column for _f, _e, _q, at, column in bodies)
 
 
 def _without_heredoc_bodies(text, quoted_only=False):
@@ -346,19 +518,13 @@ def _without_heredoc_bodies(text, quoted_only=False):
     `.env*` in its code read HIGH, 2026-10-28). With ``quoted_only``, only
     the bodies whose delimiter is quoted: the shell expands variables in
     the others."""
-    kept, pending = [], []
-    for line in text.split("\n"):
-        if pending:
-            delimiter, tabs, drop = pending[0]
-            if (line.lstrip("\t") if tabs else line) == delimiter:
-                pending.pop(0)
-            elif not drop:
-                kept.append(line)
-            continue
-        kept.append(line)
-        pending = [(m.group(3), bool(m.group(1)), bool(m.group(2)) or not quoted_only)
-                   for m in _HEREDOC.finditer(line)]
-    return "\n".join(kept)
+    lines, bodies = _heredoc_lines(text)
+    dropped = set()
+    for first, end, quoted, _at, _column in bodies:
+        if quoted or not quoted_only:
+            dropped.update(range(first, end))
+        dropped.add(end)
+    return "\n".join(line for k, line in enumerate(lines) if k not in dropped)
 
 
 def _one_line_strings(text):
@@ -1686,14 +1852,15 @@ def _substitutions(text):
     quotes or a heredoc, and called 944 of the owner's commands CRITICAL
     unread (2026-10-28)."""
     found = []
-    _scan(text, 0, None, found)
+    _scan(text, 0, None, found, _heredoc_starts(text))
     return found
 
 
-def _scan(text, i, closer, found):
+def _scan(text, i, closer, found, starts):
     """Read from ``i`` to ``closer`` (`)` or None for the end), adding the
     inner text of each substitution met at this level to ``found`` (None:
-    only skip them). Returns the index after ``closer``."""
+    only skip them). A heredoc opens only at one of ``starts``
+    (`_heredoc_starts`). Returns the index after ``closer``."""
     n, quote, depth, heredocs = len(text), None, 0, []
     while i < n:
         c = text[i]
@@ -1733,21 +1900,21 @@ def _scan(text, i, closer, found):
         if opens:
             if text.startswith("$((", i):
                 # Arithmetic: its own substitutions count, its text does not.
-                end = _scan(text, i + 3, ")", None)
+                end = _scan(text, i + 3, ")", None, starts)
                 if found is not None:
                     found.extend(_substitutions(text[i + 3:end - 1]))
                 i = end + (1 if text.startswith(")", end) else 0)
                 continue
             start = i + 2
-            end = _scan(text, start, ")", None)
+            end = _scan(text, start, ")", None, starts)
             if found is not None:
                 found.append(text[start:end - 1])
             i = end
             continue
         if quote is None:
-            if c == "<" and _HEREDOC.match(text, i) and not text.startswith("<<<", i):
+            if c == "<" and i in starts:
                 match = _HEREDOC.match(text, i)
-                heredocs.append((match.group(3), bool(match.group(2)), bool(match.group(1))))
+                heredocs.append(_heredoc_word(match))
                 i = match.end()
                 continue
             if c == "(":
@@ -2441,6 +2608,29 @@ def _plain_shell_script(command):
     if os.path.basename(lead).lower() in _SHELLS | {"eval", "exec", "env", "sudo"}:
         return None
     return script
+
+
+def _shell_c_script(command):
+    """The script of a whole command that is `<shell> [flags] -c '<script>' …`,
+    whatever the script holds, or None.
+
+    The segment splitter knows no quotes, so it cuts a wrapped script at
+    its own `|`, `;` and `&&` and never reads it whole (#1830). Read whole,
+    the script is judged as if typed bare, and the wrapper keeps its own
+    floor on top: a wrapper may only raise what it wraps."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    if len(words) < 3 or os.path.basename(words[0]).lower() not in _SHELLS:
+        return None
+    for i in range(1, len(words) - 1):
+        word = words[i]
+        if not word.startswith("-") or word.startswith("--"):
+            return None
+        if "c" in word[1:]:
+            return words[i + 1]
+    return None
 
 
 def _unwrapped(segment):
@@ -3214,6 +3404,12 @@ def _classify_bash(command, _depth, fragment=False):
         for rule_id in sub_rules:
             bump(rule_id, sub_levels.get(rule_id, sub_risk))
         return risk, rules, levels
+    # Any other `<shell> -c '<script>'`: the script read whole, as if typed
+    # bare, under the wrapper's own floor below (#1830).
+    script = _shell_c_script(command) if _depth < _WRAPPER_DEPTH else None
+    if script is not None and script.strip():
+        sub_risk, sub_rules, _ = _classify_bash(script, _depth + 1)
+        bump("shell-script:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
     # A wildcard naming a hidden file, read once over the whole command,
     # where its quotes are whole: the segment splitter cuts `grep "a\|.*b"`
     # at the `\|`, and the half it leaves showed a bare `.*` (2026-10-28).
@@ -4196,6 +4392,64 @@ def _short_targets(raw, budget):
     return _fit(" ".join(os.path.basename(t.rstrip("/\\")) or t for t in targets), budget)
 
 
+# An interpreter that reads its script from a here-document, by name.
+_SCRIPT_LANGUAGES = {"python": "Python", "python3": "Python", "node": "Node",
+                     "ruby": "Ruby", "perl": "Perl", "bash": "shell",
+                     "sh": "shell", "zsh": "shell"}
+
+
+# Flags after which an interpreter's script is not its standard input.
+_NOT_A_STDIN_SCRIPT = {"-c", "-e", "-E", "-m", "-p", "-r", "--eval", "--print"}
+
+
+def _without_heredocs(command):
+    """``(text, counts)``: the command with each heredoc's body and closing
+    line taken out, and each body's line count in order. For the card's
+    words only: a body is the script a command reads, not more commands
+    (owner's photo, 2026-12-13: "Run <<'PY' +13 more"). The same parser
+    as the secret checks', so the two never disagree about a body."""
+    lines, bodies = _heredoc_lines(command or "")
+    dropped = set()
+    for first, end, _quoted, at, _column in bodies:
+        dropped.update(range(first, end + 1))
+        # `--body "$(cat <<'EOF'` … `EOF` then `)"`: the line that closes
+        # the substitution belongs to the marker's line, not a command.
+        if end + 1 < len(lines) and end + 1 not in dropped \
+                and lines[end + 1].lstrip().startswith(")"):
+            lines[at] += " " + lines[end + 1].strip()
+            dropped.add(end + 1)
+    kept = "\n".join(line for k, line in enumerate(lines) if k not in dropped)
+    return kept, [end - first for first, end, _quoted, _at, _column in bodies]
+
+
+def _without_marks(segment):
+    """``(text, marked)``: the segment with its real heredoc markers cut
+    out, and whether it had one."""
+    marks, _open, _tainted, _unknown = _heredoc_marks(segment)
+    for match, _in_substitution in reversed(marks):
+        segment = segment[:match.start()] + segment[match.end():]
+    return " ".join(segment.split()), bool(marks)
+
+
+def _reads_its_script_from_stdin(rest):
+    """Whether an interpreter's arguments (after its name) leave its
+    standard input as the script: no script file, no inline code."""
+    words, skip = rest.split(), False
+    for word in words:
+        if skip:
+            skip = False
+        elif re.match(r"^\d*[<>]", word):
+            skip = re.fullmatch(r"\d*[<>]+&?", word) is not None
+        elif word in ("-", "-s"):
+            return True     # the rest are the script's own arguments
+        elif word in _NOT_A_STDIN_SCRIPT or not word.startswith("-"):
+            return False
+        elif not word.startswith("--") and (word[1] in "cemEpr" or (
+                word[1:].isalpha() and set(word[1:]) & set("cem"))):
+            return False    # `-c"print(1)"`, `-Im json.tool`: inline code
+    return True
+
+
 def _bash_headline(command, limit):
     described = _command_words(command)
     if described:
@@ -4203,15 +4457,33 @@ def _bash_headline(command, limit):
     # The script a wrapper runs, not the wrapper, and its parts counted as
     # the shell counts them: `zsh -lc "ps | grep x"` is one command with a
     # filter, not "+6 more" (owner's photo, 2026-12-11).
-    command = _peeled(command)
+    command, bodies = _without_heredocs(_peeled(command))
     parts = _shell_parts(command)
     segments = [" ".join(s) for s in parts[0]] if parts else _segments(command)
     if not segments:
         return _fit(command, limit)
+    # `cd somewhere && …`: the card names what runs there. Never a cd
+    # that itself runs a command.
+    while len(segments) > 1 and _first_token(segments[0]) == "cd" \
+            and "$(" not in segments[0] and "`" not in segments[0]:
+        segments = segments[1:]
     head = segments[0]
     extra = " +%d more" % (len(segments) - 1) if len(segments) > 1 else ""
     budget = limit - len(extra)
     token = os.path.basename(_first_token(head)).lower()
+
+    # Skipped segments are `cd`s, which carry no here-document, so a body
+    # that is the head's own comes first.
+    language = _SCRIPT_LANGUAGES.get(token)
+    unmarked, marked = _without_marks(head)
+    words = unmarked.split()
+    while words and re.match(r"^[A-Za-z_]\w*=", words[0]):
+        words = words[1:]
+    if language and bodies and marked and _reads_its_script_from_stdin(" ".join(words[1:])):
+        return _fit("Run a %s script (%d line%s)" % (
+            language, bodies[0], "" if bodies[0] == 1 else "s"), budget) + extra
+    if marked:
+        head = unmarked or head
 
     rm_match = RM_RE.search(head) if token == "rm" else None
     if rm_match:

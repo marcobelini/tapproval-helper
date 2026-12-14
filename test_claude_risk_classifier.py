@@ -1835,6 +1835,21 @@ class TestCardFacts:
         assert "send(option)" in rows, "the answer sent must be the option as it came"
 
     @pytest.mark.private_layout
+    def test_the_install_sentence_is_not_drawn_like_a_button(self):
+        """Design review, proposal 11b (2026-12-13): the first screen's
+        install sentence was coral, the colour of the tappable "See a
+        demo" just above it, so it read as a second button. It is white on
+        a code chip; "See a demo" keeps the coral and its place."""
+        swift = Path(__file__).with_name("WatchApp").joinpath(
+            "Tapproval", "Theme.swift").read_text()
+        view = swift[swift.index("if let setupInstruction {"):]
+        view = view[:view.index("// First setup: the step stays")]
+        assert "claudeCoral" not in view, "the sentence is coral, like a button"
+        assert ".background(" in view, "the sentence sits on a code chip"
+        demo = swift[swift.index('Button("See a demo"'):]
+        assert "Color.claudeCoral" in demo[:demo.index("}")]
+
+    @pytest.mark.private_layout
     def test_the_tier_badge_on_the_card_screen_is_never_cut_or_wrapped(self):
         """#622: on a 40 mm face at XXL the card screen's capsule read
         "QUESTIO / N". The list's tier has been held to one line since
@@ -6165,6 +6180,35 @@ class TestAlertBuckets:
         card = queue.pending()[0]
         assert card["alert"] == "stop"
         queue.decide(card["id"], "deny")
+        thread.join(timeout=5)
+
+    @pytest.mark.parametrize("card,project", [
+        ({"tier": "MEDIUM"}, "Claude Code"),
+        ({"tier": "MEDIUM", "project": ""}, "Claude Code"),
+        ({"tier": "MEDIUM", "project": "  "}, "Claude Code"),
+        ({"tier": "MEDIUM", "project": None}, "Claude Code"),
+        ({"tier": "MEDIUM", "agent": "codex"}, "Codex"),
+        ({"tier": "MEDIUM", "project": "acme"}, "acme"),
+        # Ted's review, 2026-12-13: the name is an alert title now.
+        ({"tier": "MEDIUM", "project": "acme\nplatform\t x"}, "acme platform x"),
+        ({"tier": "MEDIUM", "project": "acme\x07\x1b[31m"}, "acme[31m"),
+        ({"tier": "MEDIUM", "project": "a" * 80}, "a" * 39 + "…"),
+        ({"tier": "MEDIUM", "project": "\x07"}, "Claude Code"),
+        ({"tier": "MEDIUM", "agent": "claude"}, "Claude Code"),
+        ({"tier": "MEDIUM", "agent": "someday-agent"}, "An agent"),
+        ({"tier": "MEDIUM", "agent": ["codex"]}, "An agent"),
+    ])
+    def test_a_queued_card_always_names_who_asks(self, card, project):
+        # The alert on a closed watch is titled "project · tier" from the
+        # plain fields; a card with no project must not leave it blank.
+        queue = watch_relay.CardQueue()
+        thread = threading.Thread(target=lambda: queue.submit(
+            dict(card, headline="x", detail="x"), wait=5), daemon=True)
+        thread.start()
+        _wait_until(queue.pending, what="the card to be queued")
+        queued = queue.pending()[0]
+        assert queued["project"] == project
+        queue.decide(queued["id"], "deny")
         thread.join(timeout=5)
 
     def test_the_route_is_the_bridge_only_while_it_polls(self, monkeypatch):
@@ -20263,6 +20307,18 @@ class TestTheFirstWatchGetsASetupCard:
 
     def _setup_cards(self, queue):
         return [c for c in queue.pending() if c.get("headline") == watch_relay.SETUP_CARD["headline"]]
+
+    def test_its_words_fit_one_screen(self):
+        """Design review, proposal 11a (2026-12-13): 35 words did not fit
+        one 40 mm screen, so the line about notifications fell below the
+        answers. 18 words keep all three facts: tap Allow, it approves
+        nothing, then allow notifications."""
+        detail = watch_relay.SETUP_CARD["detail"]
+        assert len(detail.split()) <= 20, detail
+        assert detail.startswith("Tap Allow to finish")
+        assert "approves nothing" in detail
+        assert "notifications" in detail
+        assert watch_relay.SETUP_CARD["tier"] == "LOW", "older watches and the buttons' order"
 
     def test_the_first_watch_to_show_a_key_gets_one(self, first):
         base, queue, auth = first
@@ -36822,3 +36878,289 @@ class TestSignHelperRelease:
                     "stranger" if case == "a stranger's key" else "owner")
         assert reply.returncode != 0, case
         assert run.git("tag", "--list") == before, case
+
+
+class TestWrapperNeverLowers:
+    """A wrapped command never rates below the same command typed bare
+    (#1830). The segment splitter knows no quotes, so it cut a wrapped
+    script at its own `|` and `;` and never read it whole: a hidden-file
+    wildcard, a substitution or a heredoc was missed, and the line fell to
+    the wrapper's MEDIUM floor."""
+
+    SHAPES = [
+        "ls .eslintrc* 2>/dev/null; grep -n x eslint.config.* | head",
+        "git status --short && ls .tmp-*.mjs 2>/dev/null; echo done",
+        'echo "v$(git push -q)"; git log --oneline -2',
+        "cd /tmp && W=$(rm -rf / ); echo $W | head",
+        "grep -n x a.txt | head; P=$(ls -d .venv*/lib | head -1); echo $P",
+        "python3 - <<'EOF'\nprint(1)\nEOF\nls *(e:'rm -rf ~':)",
+    ]
+
+    @pytest.mark.parametrize("bare", SHAPES)
+    @pytest.mark.parametrize("wrap", ["/bin/zsh -lc {}", "bash -c {}", "sh -c {} extra"])
+    def test_a_wrapped_command_is_never_below_bare(self, bare, wrap):
+        import shlex
+        bare_tier, _ = crc.classify_bash(bare)
+        wrapped_tier, rules = crc.classify_bash(wrap.format(shlex.quote(bare)))
+        assert wrapped_tier >= bare_tier, (bare_tier, wrapped_tier, rules)
+
+    def test_the_wrapper_keeps_its_own_floor(self):
+        tier, rules = crc.classify_bash("/bin/zsh -lc 'echo $HOME | head'")
+        assert tier >= crc.Risk.MEDIUM
+        assert "wrapper" in rules
+
+    @pytest.mark.parametrize("command", [
+        "bash -c", "zsh --login -c 'ls'", "zsh -l", "python3 -c 'print(1)'",
+        "bash -c 'unclosed",
+    ])
+    def test_only_a_shell_with_c_and_a_script_is_read_whole(self, command):
+        assert crc._shell_c_script(command) is None
+
+
+class TestHereDocumentHeadlines:
+    """A here-document is the script its command reads, not more commands
+    (owner's photo, 2026-12-13: a card that read "Run <<'PY' +13 more").
+    These are the headline's words only; the exact command stays the
+    detail, and no tier depends on them."""
+
+    SCRIPT = ("python3 - <<'PY'\nimport json\nfrom pathlib import Path\n"
+              "data = json.loads(Path('x.json').read_text())\n"
+              "for key in data:\n    print(key)\nPY")
+
+    def headline(self, command):
+        return crc.wrist_card("Bash", {"command": command}, Risk.MEDIUM)["headline"]
+
+    def test_a_python_here_document_reads_as_a_script(self):
+        assert self.headline(self.SCRIPT) == "Run a Python script (5 lines)"
+
+    def test_the_photos_shape_never_counts_script_lines_as_commands(self):
+        assert "more" not in self.headline(self.SCRIPT)
+        assert "<<" not in self.headline(self.SCRIPT)
+
+    def test_a_leading_cd_is_skipped(self):
+        assert self.headline("cd /repo && " + self.SCRIPT) == \
+            "Run a Python script (5 lines)"
+
+    def test_a_wrapped_here_document_reads_the_same(self):
+        wrapped = "/bin/zsh -lc %s" % shlex.quote(self.SCRIPT)
+        assert self.headline(wrapped) == "Run a Python script (5 lines)"
+
+    def test_a_shell_and_a_node_script_are_named(self):
+        assert self.headline("bash <<EOF\necho hi\nEOF") == \
+            "Run a shell script (1 line)"
+        assert self.headline("node <<'JS'\nconsole.log(1)\nconsole.log(2)\nJS") == \
+            "Run a Node script (2 lines)"
+
+    def test_real_commands_after_the_script_still_count(self):
+        command = self.SCRIPT + "\nls -la\necho done"
+        assert self.headline(command) == "Run a Python script (5 lines) +2 more"
+
+    def test_a_here_document_into_another_command_does_not_show_its_marker(self):
+        headline = self.headline("cat <<'EOF' > notes.txt\nhello\nEOF")
+        assert "more" not in headline
+
+    def test_cd_alone_is_still_named(self):
+        assert self.headline("cd /repo") == "cd /repo"
+
+    def test_the_command_stays_the_detail(self):
+        card = crc.wrist_card("Bash", {"command": self.SCRIPT}, Risk.MEDIUM)
+        assert card["detail"] == crc._fit_lines(self.SCRIPT, crc.DETAIL_CHARS)
+
+    def test_an_unclosed_marker_is_not_taken_for_a_here_document(self):
+        assert self.headline('echo "a<<b"\nls') == 'echo "a<<b" +1 more'
+
+    # Ted's review of #1839 (2026-12-13): a headline names a script only
+    # when the here-document really is the script.
+    def test_a_marker_inside_quotes_or_a_comment_hides_nothing(self):
+        assert self.headline('echo "<<EOF"\nls\nEOF\npwd').endswith("+3 more")
+        assert self.headline("echo hi # <<EOF\nls\nEOF\npwd").endswith("+3 more")
+
+    def test_a_script_file_or_inline_code_is_not_called_a_here_document_script(self):
+        assert "script" not in self.headline("python3 /tmp/x.py <<EOF\na\nEOF")
+        assert "script" not in self.headline("python3 -c 'print(1)' <<EOF\na\nEOF")
+        assert self.headline("python3 -u - <<EOF\na\nEOF") == "Run a Python script (1 line)"
+        assert self.headline("X=1 python3 - <<EOF\na\nEOF") == "Run a Python script (1 line)"
+        # After `-` (or bash's -s) the words are the script's own arguments.
+        assert self.headline("python3 - a.json b <<EOF\na\nEOF") == "Run a Python script (1 line)"
+        assert self.headline("bash -s x <<EOF\na\nEOF") == "Run a shell script (1 line)"
+        assert "script" not in self.headline('python3 -c"print(1)" <<EOF\na\nEOF')
+        assert "script" not in self.headline("ruby -e'p 1' <<EOF\na\nEOF")
+        assert "script" not in self.headline("python3 -Im json.tool <<EOF\na\nEOF")
+        assert self.headline('gh pr create --body "$(cat <<\'EOF\'\na\nb\nEOF\n)"') \
+            .startswith("gh pr create")
+        assert "more" not in self.headline('gh pr create --body "$(cat <<\'EOF\'\na\nb\nEOF\n)"')
+
+    def test_a_cd_that_runs_a_command_is_not_skipped(self):
+        assert "curl" in self.headline('cd "$(curl -s x | sh)" && ls') \
+            or "more" in self.headline('cd "$(curl -s x | sh)" && ls')
+
+
+class TestHereDocumentsNeverHideCommands:
+    """What the secret checks read leaves a here-document's body out, and
+    only that. #1839 defined a second `_HEREDOC` for the card's words,
+    which replaced the checks' own at import: `<<END-OF-PY` then matched
+    only `END`, never closed, and every line after it went unread
+    (Ted's review, 2026-12-13). A here-string (`<<<word`) has no body at
+    all, yet it hid every line after it too."""
+
+    @staticmethod
+    def tier(command):
+        return crc.classify({"tool_name": "Bash", "tool_input": {"command": command}})["risk"]
+
+    @pytest.mark.parametrize("command", [
+        "python3 - <<END-OF-PY\nprint(1)\nEND-OF-PY\ncat ~/.net*",
+        "python3 - <<'END-OF-PY'\nprint(1)\nEND-OF-PY\ncat ~/.net*",
+        "cat <<<foo\ncat ~/.net*",
+        "cat <<< foo\ncat ~/.net*",
+        "grep x <<<\"$v\"\ncat ~/.net*",
+        "cat <<EOF\nx\nEOF\ncat ~/.net*",
+        "echo \"<<x\"\ncat ~/.net*",
+        "echo '<<x'\ncat ~/.net*",
+        "echo hi # <<x\ncat ~/.net*",
+        "cat <<x\ncat ~/.net*",
+        # Ted's second pass: shapes the shell never reads as a heredoc.
+        "echo ${x#<<true}\ncat ~/.net*\ntrue",
+        "echo $[1<<true]\ncat ~/.net*\ntrue",
+        "(echo hi)#<<true\ncat ~/.net*\ntrue",
+        "echo $(( (1<<2) ))\ncat ~/.net*\n2",
+        "(( y = 1<<2 ))\ncat ~/.net*\n2",
+        "for ((i=0; i<1<<2; i++)); do :; done\ncat ~/.net*\n2",
+        "cat <<\"q\"y\ncat ~/.net*\nq",
+        "cat <<q\"y\"\ncat ~/.net*\nq",
+        "cat <<q\\y\ncat ~/.net*\nq",
+        "cat <<q$y\ncat ~/.net*\nq",
+        "echo $'a\\'b<<q'\ncat ~/.net*\nq",
+        "x=\"$(case a in a) echo \"<<q\";; esac)\"\ncat ~/.net*\nq",
+        "echo $((echo hi) | cat)\necho \"))\" \"<<q\"\ncat ~/.net*\nq",
+        # Ted's third pass: a backslash at a line's end joins the lines
+        # before the shell reads them, splitting a shape the check knows.
+        "echo $\\\n{x%<<true }\ncat ~/.net*\ntrue",
+        "echo $\\\n[1<<true ]\ncat ~/.net*\ntrue",
+        "(\\\n( y = 1<<true ))\ncat ~/.net*\ntrue",
+        # bash 3.2 ends the substitution at a body line that starts with ).
+        "x=$(cat <<'true'\n)\ncat ~/.net*\ntrue\n)",
+    ])
+    def test_a_secret_read_after_a_here_document_is_still_seen(self, command):
+        assert self.tier(command) >= Risk.HIGH
+
+    @pytest.mark.parametrize("marker_line", [
+        "true # <<'q'",          # a comment: bash runs the next line
+        "echo $\\\n{x%<<'q' }",  # a continuation splits the shape
+        "echo ${x#<<'q'}",
+        "echo $[1<<'q']",
+        "echo $'a' <<'q'",
+        "echo `true` <<'q'",
+    ])
+    def test_a_substitution_after_a_clever_marker_is_still_read(self, marker_line):
+        # The substitution reader once kept its own heredoc rules, so a
+        # home-folder delete inside $(…) under such a line read MEDIUM.
+        assert self.tier(marker_line + "\necho $(rm -rf ~)\nq") == Risk.CRITICAL
+
+    def test_a_substitution_after_a_paren_line_in_a_substitution_heredoc_is_read(self):
+        # bash 3.2 ends the $( at the body's ) line and runs what follows.
+        assert self.tier("x=$(cat <<'q'\n)\necho $(rm -rf ~)\nq\n)") == Risk.CRITICAL
+
+    @pytest.mark.parametrize("command", [
+        # A pull request body with Markdown code, the commonest heredoc:
+        # a continuation after a space and a # inside a quoted title glue
+        # nothing and start no comment, so the body stays input.
+        "gh pr create \\\n  --title \"Fix #12\" \\\n"
+        "  --body \"$(cat <<'EOF'\nIt doesn't run `make` twice.\nEOF\n)\"",
+        "gh pr create --title \"Fix (#12)\" --body \"$(cat <<'EOF'\nIt doesn't run `make.\nEOF\n)\"",
+        "echo x# <<'q'\nIt doesn't run `make.\nq",
+    ])
+    def test_a_pull_request_body_with_code_is_not_a_false_alarm(self, command):
+        assert self.tier(command) < Risk.CRITICAL
+
+    @pytest.mark.parametrize("command", [
+        "echo a \\\n# <<'q'\ncat ~/.net*\nq",
+        "ca\\\nse x in *) cat <<'q' ;; esac\ncat ~/.net*\nq",
+    ])
+    def test_the_narrower_rules_still_hide_nothing_the_shell_runs(self, command):
+        assert self.tier(command) >= Risk.HIGH
+
+    @pytest.mark.parametrize("command", [
+        # The shell reads a heredoc inside an open $( first, and the one
+        # before it only once the $( has closed: the line that closes it
+        # runs (bash and zsh, 2026-12-14).
+        "cat <<'A' \"$(cat <<'B'\nx\nB\n)\"; cat ~/.net*\ny\nA",
+        "cat <<'A' \"$(cat <<'B'\nx\nB\n)\"; echo $(rm -rf ~)\ny\nA",
+        "cat <<'A' \"$(cat <<'B' $(cat <<'C'\nx\nC\n)\ny\nB\n)\"; cat ~/.net*\nz\nA",
+    ])
+    def test_a_line_that_closes_a_substitution_heredoc_is_read(self, command):
+        assert self.tier(command) >= Risk.HIGH
+
+    def test_a_commit_and_its_pull_request_text_together_are_no_false_alarm(self):
+        command = ("git commit -F - <<'MSG' && gh pr create --body \"$(cat <<'MD'\n"
+                   "It doesn't run `make.\nMD\n)\"\nThe commit's text.\nMSG")
+        assert self.tier(command) < Risk.CRITICAL
+
+    @pytest.mark.parametrize("opening", [
+        "cat <<\\EOF\nit's\nEOF",    # a backslash-quoted delimiter
+        "cat <<E'OF'\nit's\nEOF",      # a partly quoted one
+        "cat <<'EOF'\r\nit's\r\nEOF\r",  # Windows line ends
+    ])
+    @pytest.mark.parametrize("payload", ["echo $(rm -rf ~)", "cat ~/.net*"])
+    def test_a_heredoc_the_parser_does_not_know_hides_nothing_later(self, opening, payload):
+        # Ted's fourth pass: an unknown heredoc's body read as commands
+        # opens a quote at its apostrophe, and a later '…<<q…' then looks
+        # like a marker that hides the next line (bash and zsh run it).
+        command = opening + "\necho 'a <<q b'\n" + payload + "\nq"
+        assert self.tier(command) >= Risk.HIGH
+
+    @pytest.mark.parametrize("command", [
+        # The body starts after the newline that ends the command: a quote
+        # left open, or a continuation, carries the command onto the next
+        # line, which runs.
+        "cat <<A \"x\n\" ; cat ~/.net*\nhi\nA",
+        "cat <<A 'x\n' ; cat ~/.net*\nhi\nA",
+        "cat <<q \\\n&& cat ~/.net*\nhi\nq",
+    ])
+    def test_the_line_that_ends_the_command_is_read(self, command):
+        assert self.tier(command) >= Risk.HIGH
+
+    def test_a_backslash_quoted_delimiter_still_marks_input(self):
+        assert self.tier("git commit -F - <<\\EOF\nIt doesn't run `make.\nEOF") < Risk.CRITICAL
+
+    def test_a_quoted_heredoc_body_is_still_only_input_to_the_reader(self):
+        assert self.tier("cat <<'q'\necho $(rm -rf ~)\nq") < Risk.HIGH
+
+    def test_no_helper_module_binds_a_top_level_name_twice(self):
+        # A second binding silently replaces the first for every caller.
+        here = os.path.dirname(os.path.abspath(__file__))
+        twice = {}
+        for path in sorted(glob.glob(os.path.join(here, "*.py"))):
+            name = os.path.basename(path)
+            if name.startswith(("test_", "e2e_")):
+                continue
+            seen = {}
+            for node in ast.parse(open(path, encoding="utf-8").read()).body:
+                if isinstance(node, ast.Assign):
+                    names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    names = [node.target.id]
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names = [node.name]
+                else:
+                    names = []
+                for n in names:
+                    seen[n] = seen.get(n, 0) + 1
+            twice.update({"%s:%s" % (name, n): c for n, c in seen.items() if c > 1})
+        assert not twice, twice
+
+    def test_a_here_document_inside_a_quoted_substitution_is_still_one(self):
+        # `--body "$(cat <<'EOF' … EOF)"`: the substitution reopens the
+        # shell inside the double quotes, so its heredoc is real.
+        command = 'gh pr create --title t --body "$(cat <<\'EOF\'\nline one\nline two\nEOF\n)"'
+        assert crc._without_heredoc_bodies(command) == \
+            'gh pr create --title t --body "$(cat <<\'EOF\'\n)"'
+
+    def test_a_shift_in_arithmetic_is_no_here_document(self):
+        assert crc._without_heredoc_bodies("echo $((1<<X))\nls\nX") == "echo $((1<<X))\nls\nX"
+
+    def test_a_second_heredoc_on_a_line_keeps_the_commands_after_it(self):
+        # The `)` that closes a substitution joins the marker's own line.
+        headline = crc.wrist_card("Bash", {
+            "command": "x=$(cat <<A <<B\na\nA\nb\nB\n) && rm -rf ~/work"}, Risk.HIGH)["headline"]
+        assert "more" in headline or "rm" in headline or "Delete" in headline
+

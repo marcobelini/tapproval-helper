@@ -601,7 +601,6 @@ def _read_catalog(client_factory=None, endpoints=None, database_reader=None, ope
         try:
             cursor, seen, server_rows, server_paths = None, set(), {}, {}
             deadline = time.monotonic() + 15
-            background_deadline = time.monotonic() + BACKGROUND_BUDGET_SECONDS
             background_spent, background_ok = 0.0, True
             for _page in range(64):
                 # The list's own time: the background lookups have theirs.
@@ -617,6 +616,9 @@ def _read_catalog(client_factory=None, endpoints=None, database_reader=None, ope
                     if row is not None:
                         if background_ok and row["live"] and row["state"] == "idle":
                             started = time.monotonic()
+                            # List pages spend the list's allowance, not the
+                            # time left for checking background work.
+                            background_deadline = started + BACKGROUND_BUDGET_SECONDS - background_spent
                             if not _background_runtime(client, row, background_deadline):
                                 # Never read from it again: reopen for the
                                 # list, and ask no more background questions.
@@ -718,12 +720,14 @@ class SessionCatalog:
             self.checked = None
 
     def refresh(self):
+        started = time.monotonic()
         try:
             rows, paths = self.reader()
             with self.lock:
-                now = time.monotonic()
+                # A slow read cannot outlive an archive made while it ran.
+                # Only a read begun after the grace period can expire it.
                 self.forgotten = {sid: at for sid, at in self.forgotten.items()
-                                  if now - at < FORGET_SECONDS}
+                                  if started - at < FORGET_SECONDS}
                 rows = [row for row in rows if row.get("session_id") not in self.forgotten]
                 paths = {sid: path for sid, path in paths.items() if sid not in self.forgotten}
                 self.rows, self.paths, self._by_real = rows, paths, None
@@ -749,7 +753,14 @@ class SessionCatalog:
         with self.lock:
             if not self.busy and (self.checked is None or time.monotonic() - self.checked >= 4):
                 self.busy = True
-                threading.Thread(target=self.refresh, name="codex-chat-list", daemon=True).start()
+                try:
+                    threading.Thread(target=self.refresh, name="codex-chat-list", daemon=True).start()
+                except RuntimeError:
+                    # No worker will reach refresh's finally block. Keep the
+                    # last snapshot read-only and retry after the normal delay.
+                    self.busy = False
+                    self.checked = time.monotonic()
+                    self._status("unavailable")
             rows = [dict(row) for row in self.rows]
             if self.status != "ready":
                 for row in rows:

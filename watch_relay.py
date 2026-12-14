@@ -1660,6 +1660,31 @@ def alert_bucket(card):
         card.get("tier") if isinstance(card.get("tier"), str) else None, "stop")
 
 
+ASKER_NAME_CHARS = 40
+AGENT_NAMES = {None: "Claude Code", "claude": "Claude Code", "codex": "Codex"}
+
+
+def asker_name(card):
+    """Who asks, never blank: the alert on a closed watch is titled
+    "tier · project" from the card's plain fields, and a card with no
+    project would leave half of it empty. Codex's cards already fall back
+    to "Codex"; Claude Code's get its name the same way, and an agent this
+    relay does not know is never given another's name. One line of
+    printable text, capped: it is an alert title (Ted's review,
+    2026-12-13)."""
+    project = card.get("project")
+    if isinstance(project, str):
+        project = " ".join("".join(c for c in project if c.isprintable() or c.isspace()).split())
+        if len(project) > ASKER_NAME_CHARS:
+            project = project[:ASKER_NAME_CHARS - 1] + "…"
+        if project:
+            return project
+    agent = card.get("agent")
+    if agent is not None and not isinstance(agent, str):
+        return "An agent"
+    return AGENT_NAMES.get(agent, "An agent")
+
+
 def _log(line):
     """A line for the relay log that can never cost a card: with the disk
     full, the "queued" line raised before the card's cleanup was armed, and
@@ -1767,6 +1792,7 @@ class CardQueue:
         # Always recomputed: the bucket is the relay's to decide, never the
         # poster's, so a card cannot ask for a looser notification.
         entry["alert"] = alert_bucket(entry)
+        entry["project"] = asker_name(entry)
         deadline = time.monotonic() + wait
         # The monotonic clock stops while a Mac sleeps, so on its own a 24 h
         # wait could hold a card for days of calendar time (six, for one
@@ -8765,10 +8791,12 @@ def _classified_card(command):
 # came unannounced. And it is not lost: until it is answered, it comes
 # back the next time the watch is here (SETUP_PENDING).
 SETUP_CARD = {"tier": "LOW", "headline": "Tapproval is set up", "kind": "setup",
-              "detail": ("Tap Allow to finish. This card only checks that "
-                         "your answers reach your computer; it approves nothing. "
-                         "The watch then asks to send notifications: allow them, "
-                         "so a question reaches you with the app closed."),
+              # 18 words, one 40 mm screen (design review, proposal 11a,
+              # 2026-12-13): the 35 before pushed the notifications line
+              # below the answers. Two sentences, not a semicolon (persona
+              # review).
+              "detail": ("Tap Allow to finish. This approves nothing. Then allow "
+                         "notifications, so questions reach you with the app closed."),
               "project": "Tapproval"}
 SETUP_CARD_WAIT = 1800      # half an hour on the wrist, then it goes
 # Beside the key file while a setup card has been sent and not answered.
