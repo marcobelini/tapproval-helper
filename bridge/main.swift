@@ -858,13 +858,28 @@ if seeding || probing {
     exit(0)
 }
 
-// --check-alerts: can this iCloud account's Production database hold the
-// watch's alert subscriptions? Lists the ones it has, then saves and deletes
-// a probe of exactly their shape — a predicate that can never match, so it
-// never fires. Build 144 reported "attempting to create a subscription in a
-// production container" once (2026-10-01); a schema never deployed from
-// Development refuses every time, a moment's refusal does not, and this
-// says which. Run it from a Production-signed copy (RELEASING.md).
+// --check-alerts: can this iCloud account's database hold the watch's alert
+// subscriptions? Lists the ones it has, then saves and deletes a probe of
+// each shape the watch saves, with a predicate that can never match, so it
+// never fires. CloudKit keeps a subscription's title in a schema of its own,
+// with one field per title argument, and Production refuses a shape it has
+// not been given. Until 2026-12-16 this tried the one-part title only, and
+// said OK while build 245's two-part title ("MEDIUM · project") was refused
+// and the old alerts went with it. The shapes are held equal to the watch's
+// Alerts.swift by test_the_alert_check_asks_with_the_watchs_own_shapes.
+// Run by Bridge/seed-development.sh, against either environment.
+let alertShapes: [(name: String, recordType: String, predicate: NSPredicate,
+                   titleKey: String, titleArgs: [String], textArgs: [String],
+                   category: String, desiredKeys: [String]?)] = [
+    ("card", "Card", NSPredicate(format: "alert == %@", "probe-never-matches"),
+     "%1$@ · %2$@", ["tier", "project"], ["headline"], "careful", nil),
+    ("question", "Card", NSPredicate(format: "alert == %@", "probe-never-matches"),
+     "%1$@", ["project"], ["headline"], "ask", nil),
+    ("card, plain title", "Card", NSPredicate(format: "alert == %@", "probe-never-matches"),
+     "%1$@", ["tier"], ["headline"], "careful", nil),
+    ("finished", "Finished", NSPredicate(format: "marker == -1"),
+     "%1$@", ["heading"], ["title"], "finished", ["sessionId", "agent"]),
+]
 if CommandLine.arguments.contains("--check-alerts") {
     var ok = true
     do {
@@ -877,36 +892,39 @@ if CommandLine.arguments.contains("--check-alerts") {
         ok = false
         print("listing subscriptions FAILED: \(error.localizedDescription)")
     }
-    let probeID = "probe-alerts-\(Int(Date().timeIntervalSince1970))"
-    let probe = CKQuerySubscription(
-        recordType: "Card",
-        predicate: NSPredicate(format: "alert == %@", "probe-never-matches"),
-        subscriptionID: probeID, options: [.firesOnRecordCreation])
-    let info = CKSubscription.NotificationInfo()   // as the watch's Alerts.swift
-    info.titleLocalizationKey = "%1$@"
-    info.titleLocalizationArgs = ["tier"]
-    info.alertLocalizationKey = "%1$@"
-    info.alertLocalizationArgs = ["headline"]
-    info.category = "careful"
-    info.soundName = "default"
-    probe.notificationInfo = info
-    do {
-        _ = try await cloud { try await $0.save(probe) }
-        print("probe save: OK — this environment can create the alert subscription")
-    } catch {
-        ok = false
-        let code = (error as? CKError).map { " [CKError \($0.code.rawValue)]" } ?? ""
-        print("probe save: REFUSED\(code): \(error.localizedDescription)")
+    for (index, shape) in alertShapes.enumerated() {
+        let probeID = "probe-alerts-\(Int(Date().timeIntervalSince1970))-\(index)"
+        let probe = CKQuerySubscription(
+            recordType: shape.recordType, predicate: shape.predicate,
+            subscriptionID: probeID, options: [.firesOnRecordCreation])
+        let info = CKSubscription.NotificationInfo()
+        info.titleLocalizationKey = shape.titleKey
+        info.titleLocalizationArgs = shape.titleArgs
+        info.alertLocalizationKey = "%1$@"
+        info.alertLocalizationArgs = shape.textArgs
+        info.category = shape.category
+        info.desiredKeys = shape.desiredKeys
+        info.soundName = "default"
+        probe.notificationInfo = info
+        do {
+            _ = try await cloud { try await $0.save(probe) }
+            print("probe save (\(shape.name)): OK")
+        } catch {
+            ok = false
+            let code = (error as? CKError).map { " [CKError \($0.code.rawValue)]" } ?? ""
+            print("probe save (\(shape.name)): REFUSED\(code): \(error.localizedDescription)")
+        }
+        do {
+            _ = try await cloud { try await $0.deleteSubscription(withID: probeID) }
+        } catch let error as CKError where error.code == .unknownItem {
+            // Refused above, so there is nothing to delete.
+        } catch {
+            ok = false
+            print("probe delete FAILED, remove \(probeID) by hand: \(error.localizedDescription)")
+        }
     }
-    do {
-        _ = try await cloud { try await $0.deleteSubscription(withID: probeID) }
-        print("probe delete: OK")
-    } catch let error as CKError where error.code == .unknownItem {
-        print("probe delete: nothing to delete")
-    } catch {
-        ok = false
-        print("probe delete FAILED, remove \(probeID) by hand: \(error.localizedDescription)")
-    }
+    print(ok ? "alert check: OK — this environment can hold every alert the watch asks for"
+             : "alert check: FAILED")
     exit(ok ? 0 : 1)
 }
 

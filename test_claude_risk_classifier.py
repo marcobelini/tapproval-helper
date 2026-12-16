@@ -1860,10 +1860,16 @@ class TestCardFacts:
         swift = Path(__file__).with_name("WatchApp").joinpath(
             "Tapproval", "Cards.swift").read_text()
         detail = swift[swift.index("struct CardDetail"):]
+        # Every card's risk is drawn by RiskMark since the design review's
+        # proposal 5 (2026-12-13); the card screen's badge is one, so the
+        # one-line, uncut rule is held there.
         badge = detail[detail.index("private var badge: some View"):]
-        badge = badge[:badge.index(".background(")]
-        assert ".lineLimit(1)" in badge
-        assert ".fixedSize()" in badge
+        badge = badge[:badge.index("}")]
+        assert "RiskMark(card: card)" in badge
+        mark = swift[swift.index("struct RiskMark"):]
+        mark = mark[:mark.index(".accessibilityElement(")]
+        assert ".lineLimit(1)" in mark
+        assert ".fixedSize()" in mark
         header = detail[detail.index("ViewThatFits(in: .horizontal)"):]
         header = header[:header.index("placeLine")]
         # Three ways to lay the row out: all on one line, the chip on its

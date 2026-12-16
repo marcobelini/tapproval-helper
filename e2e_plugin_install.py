@@ -52,6 +52,7 @@ before and after, and must not change. Standard library only, Python 3.9.
 """
 import argparse
 import hashlib
+import http.server
 import json
 import os
 import queue
@@ -254,7 +255,9 @@ def find_codex():
 
 
 def run(argv, env, cwd, timeout=180):
-    done = subprocess.run(argv, env=env, cwd=cwd, capture_output=True, timeout=timeout)
+    # No input: `codex exec` reads a pipe left open behind it, and waits.
+    done = subprocess.run(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=timeout)
     return (done.returncode, done.stdout.decode("utf-8", "replace"),
             done.stderr.decode("utf-8", "replace"))
 
@@ -707,6 +710,50 @@ def arm_c(arm, sabotage=None):
 
 # --- arm B: the Codex plugin ----------------------------------------------------
 
+class RefusingModel(http.server.BaseHTTPRequestHandler):
+    """A model that needs no sign-in and refuses every turn at once.
+
+    The throwaway home is signed out, and since the Codex update of
+    2026-12-15 `codex exec` stops at "Not logged in" before it starts a
+    session, so no SessionStart hook ran. Only the session start is wanted
+    here, never an answer. It refuses rather than being absent: Codex waits
+    for ever for an address nobody answers on.
+    """
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.do_GET()
+
+    def do_GET(self):
+        body = b'{"error": {"message": "no model in this check", "type": "invalid_request_error"}}'
+        self.send_response(400)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def start_a_codex_session(codex, env, home):
+    """`codex exec` on RefusingModel, so Codex itself runs the start hooks."""
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RefusingModel)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    provider = "model_providers.refusing."
+    settings = ['model_provider="refusing"', provider + 'name="refusing"',
+                provider + 'base_url="http://127.0.0.1:%d/v1"' % server.server_address[1],
+                provider + 'wire_api="responses"', provider + "requires_openai_auth=false"]
+    argv = [codex, "exec"]
+    for setting in settings:
+        argv += ["-c", setting]
+    try:
+        return run(argv + ["--skip-git-repo-check", "say hello"], env, home, timeout=240)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def install_codex_plugin(arm, codex, env, home, tree):
     code, out, err = run([codex, "plugin", "marketplace", "add", tree, "--json"], env, home)
     arm.check(code == 0 and (last_json(out) or {}).get("marketplaceName") == "tapproval",
@@ -799,8 +846,7 @@ def arm_b(arm, sabotage=None):
                   "and so do we")
 
         arm.say("the first session start, by Codex itself")
-        code, out, err = run([codex, "exec", "--skip-git-repo-check", "say hello"],
-                             env, home, timeout=240)
+        start_a_codex_session(codex, env, home)
         helper = os.path.join(home, ".tapproval", "ClaudeRiskClassifier.py")
         arm.check(os.path.isfile(helper) and os.path.isdir(os.path.join(home, ".tapproval", ".git")),
                   "Codex's session start fetched the helper into ~/.tapproval, as a checkout")
