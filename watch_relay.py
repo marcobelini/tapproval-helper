@@ -391,7 +391,7 @@ _CONDITION_EXPIRES = {}
 CRASH_ROW_SECONDS = 3600     # a crashed request's row, after the last one
 
 
-def note_condition(key, detail, tone="needs_you", expires_in=None):
+def note_condition(key, detail, tone="needs_you", expires_in=None, repair=None):
     """Record something degraded, and say it on stderr the first time.
 
     Re-noting the same detail is silent: a warning that repeats on every
@@ -402,6 +402,10 @@ def note_condition(key, detail, tone="needs_you", expires_in=None):
     for a problem that is over once it happened (a request that crashed).
     It never shortens one that stays until cleared: that one is kept as it
     was.
+
+    ``repair``: the sentence for a watch that has a Repair button, set only
+    where ``/repair`` can put this right. A watch without the button shows
+    ``detail``, which says what to do without it.
     """
     if tone not in CONDITION_TONES:
         tone = "needs_you"
@@ -420,7 +424,7 @@ def note_condition(key, detail, tone="needs_you", expires_in=None):
         # the wrist can say how long a problem has stood (2026-11-19: a
         # Codex warning stood six hours and read as if it were new).
         since = before[2] if before is not None else time.time()
-        _CONDITIONS[key] = (detail, tone, since)
+        _CONDITIONS[key] = (detail, tone, since, repair)
     if not repeated:
         print("relay: %s" % detail, file=sys.stderr)
 
@@ -445,8 +449,9 @@ def conditions():
     """Everything currently wrong, key order, for /health and the tests."""
     with _CONDITIONS_LOCK:
         _drop_expired_conditions()
-        return [{"key": key, "detail": detail, "tone": tone, "since": int(since)}
-                for key, (detail, tone, since) in sorted(_CONDITIONS.items())]
+        return [dict({"key": key, "detail": detail, "tone": tone, "since": int(since)},
+                     **({"repair": repair} if repair else {}))
+                for key, (detail, tone, since, repair) in sorted(_CONDITIONS.items())]
 
 
 # The admin routes that only say something about this relay, or take it
@@ -474,6 +479,25 @@ ADMIN_CONDITIONS = {
         "stuck",
         "Tapproval on this computer can no longer update itself, so it "
         "will miss fixes. Ask Claude Code to reinstall Tapproval."),
+    # The same, when the helper's own files are what is in the way: the
+    # watch's Repair button can put that right (2026-12-16).
+    "/admin/update-repairable": lambda: note_condition(
+        "stuck",
+        "Tapproval on this computer can no longer update itself, so it "
+        "will miss fixes. Ask Claude Code to reinstall Tapproval.",
+        repair="Tapproval on this computer can no longer update itself, so it "
+               "will miss fixes."),
+    # What a tap on Repair came to, when it did not work. A repair that
+    # worked withdraws the condition (/admin/update-unstuck).
+    "/admin/repair-offline": lambda: note_condition(
+        "stuck",
+        "Tapproval on this computer could not reach the internet to repair "
+        "itself. It tries to update again within the hour.",
+        repair="The repair could not reach the internet. Try again in a moment."),
+    "/admin/repair-failed": lambda: note_condition(
+        "stuck",
+        "The repair did not work, and nothing was lost. Ask Claude Code to "
+        "reinstall Tapproval."),
     "/admin/update-unstuck": lambda: clear_condition("stuck"),
     # Signed updates (ADR-2, #717). A release tag newer than this helper
     # did not carry the developer's signature, so the updater kept the
@@ -1322,12 +1346,17 @@ def _fetch_release_tags(here):
                 timeout=60)
 
 
-def _signed_update(here, ours):
+def _signed_update(here, ours, repair=False):
     """Enforce mode: move to the newest release tag above ``ours`` that a
     pinned key signed. Returns (moved, admin calls, a line for the log).
 
     Every way out says something: a network blip only in the log (it
-    passes by itself); the rest to the relay too."""
+    passes by itself); the rest to the relay too.
+
+    ``repair`` is the wearer's tap on Repair. Every check is the same; it
+    differs only once a signed, newer release is in hand and this
+    checkout's own state is in its way: that state is kept aside and the
+    checkout put on the release (``_put_on_release``)."""
     if not _git_can_verify(here):
         return False, ["/admin/update-unverifiable"], (
             "this git cannot check signatures (2.34 or newer is needed); "
@@ -1363,10 +1392,139 @@ def _signed_update(here, ours):
     merge = _git(here, "merge", "--ff-only", "--quiet", target[1], timeout=60)
     if merge.returncode != 0:
         why = ((merge.stderr or "").strip().splitlines()[-1:] or [""])[0]
-        return False, calls + ["/admin/update-stuck"], said + (
-            "signed %s does not fast-forward: %s" % (target[0], why))
+        if not repair:
+            return False, calls + ["/admin/update-repairable"], said + (
+                "signed %s does not fast-forward: %s" % (target[0], why))
+        why = _put_on_release(here, target[1])
+        if why:
+            return False, calls + ["/admin/update-stuck"], said + (
+                "signed %s could not be put in place: %s" % (target[0], why))
     return True, calls + ["/admin/update-unstuck"], said + (
         "helper updated to %s, signed by a pinned key" % target[0])
+
+
+# A git that died mid-step leaves its lock behind, and every later one
+# refuses. Older than this, nobody is holding it.
+_STALE_GIT_LOCK = 600.0
+
+
+def _put_on_release(here, commit):
+    """Put this checkout on ``commit``, a release whose signature has just
+    been checked, whatever state it is in. Returns "" or why not.
+
+    Nothing is thrown away first: the commit it was on and any edits to
+    the helper's files are kept under refs/tapproval/ in the checkout, and
+    a loose file lying where the release puts one is moved into
+    repair-<time>/. Files the release does not know (the key file, data/,
+    the logs) are not touched."""
+    def last(reply):
+        return ((reply.stderr or "").strip().splitlines()[-1:] or ["git said no"])[0]
+
+    lock = os.path.join(here, ".git", "index.lock")
+    try:
+        if time.time() - os.path.getmtime(lock) > _STALE_GIT_LOCK:
+            os.remove(lock)
+    except OSError:
+        pass
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    kept = _git(here, "update-ref", "refs/tapproval/before-" + stamp, "HEAD")
+    if kept.returncode != 0:
+        return last(kept)
+    edits = _git(here, "-c", "user.name=Tapproval", "-c", "user.email=repair@localhost",
+                 "stash", "create", "before a repair")
+    dirty = _git(here, "diff", "--quiet", "HEAD").returncode != 0
+    if dirty:
+        # An unmerged index cannot be stashed: then nothing is moved.
+        if edits.returncode != 0 or not edits.stdout.strip():
+            return "the edits here could not be kept: " + last(edits)
+        kept = _git(here, "update-ref", "refs/tapproval/edits-" + stamp, edits.stdout.strip())
+        if kept.returncode != 0:
+            return last(kept)
+    ours = _git(here, "ls-files", "-z", "--others")
+    theirs = _git(here, "ls-tree", "-r", "-z", "--name-only", commit)
+    if ours.returncode != 0 or theirs.returncode != 0:
+        return last(ours if ours.returncode != 0 else theirs)
+    aside = os.path.join(here, "repair-" + stamp)
+    for name in sorted(set(filter(None, ours.stdout.split("\0")))
+                       & set(theirs.stdout.split("\0"))):
+        try:
+            os.makedirs(os.path.dirname(os.path.join(aside, name)), mode=0o700, exist_ok=True)
+            os.replace(os.path.join(here, name), os.path.join(aside, name))
+        except OSError as error:
+            return "%s could not be moved aside (%s)" % (name, type(error).__name__)
+    if dirty:
+        reset = _git(here, "reset", "--hard", "--quiet", "HEAD", timeout=60)
+        if reset.returncode != 0:
+            return last(reset)
+    # Onto main, where the installer put it, so the next update is an
+    # ordinary one. No --force: anything still in the way stops it here.
+    move = _git(here, "checkout", "--quiet", "--no-track", "-B", "main", commit, timeout=60)
+    if move.returncode != 0:
+        return last(move)
+    return ""
+
+
+def start_repair():
+    """The wrist asked for a repair: (status, answer). Only where the relay
+    has just said one can help, so the route is no way to move a helper
+    that is fine."""
+    if not any(c["key"] == "stuck" and c.get("repair") for c in conditions()):
+        return 200, {"ok": True, "status": "fine"}
+    failed = _spawn_detached(
+        [sys.executable, os.path.abspath(__file__), "--repair"], RELAY_LOG)
+    if failed:
+        print("relay: the repair could not start (%s)" % failed, file=sys.stderr)
+        return 500, {"error": "Your computer could not start the repair."}
+    print("relay: repairing the helper, asked from the watch", file=sys.stderr)
+    return 200, {"ok": True, "status": "repairing"}
+
+
+# How long a finished repair waits for the cards to be answered before it
+# leaves the swap to the next session start, and how often it looks.
+REPAIR_CARD_WAIT = 1800.0
+REPAIR_CARD_LOOK = 5.0
+
+
+def run_repair():
+    """The repair itself (``--repair``), detached from the relay it will
+    replace. Signed releases only, newer than this helper only. Says on the
+    wrist what came of it. Never raises."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    with _process_lock(_UPDATE_STAMP + ".worker.lock", wait=90) as claimed:
+        if not claimed:
+            # An update is at work; the wrist hears from that one.
+            print("relay: repair not started, an update is running", file=sys.stderr)
+            return 1
+        try:
+            moved, calls, said = _signed_update(here, _version_tuple(HELPER_VERSION),
+                                                repair=True)
+        except Exception as error:  # noqa: BLE001 — never raises, see above
+            moved, calls, said = False, ["/admin/update-stuck"], (
+                "the repair failed (%s)" % type(error).__name__)
+        print("relay: repair: %s" % said, file=sys.stderr)
+        if not calls:
+            calls = ["/admin/repair-offline"]
+        for call in calls:
+            _admin_call("/admin/repair-failed" if call == "/admin/update-stuck" else call,
+                        timeout=2)
+        if moved:
+            _swap_once_answered()
+    return 0 if "/admin/update-unstuck" in calls else 1
+
+
+def _swap_once_answered():
+    """Replace the relay now, or as soon as no card waits: somebody asked
+    for this one, so it does not wait for the next session start."""
+    ensure_running(updated=True)       # defers, and says so, while a card waits
+    end = time.time() + REPAIR_CARD_WAIT
+    waited = False
+    while (_probe_relay() or {}).get("pending"):
+        if time.time() > end:
+            return
+        waited = True
+        time.sleep(REPAIR_CARD_LOOK)
+    if waited:
+        ensure_running(updated=True)
 
 
 def _signing_report(here):
@@ -5587,6 +5745,8 @@ LIMITS = _Limits()
 # log, which keeps one older file and no more.
 DIAGNOSTIC_REPORTS = 20
 DIAGNOSTIC_WINDOW = 600
+REPAIR_TRIES = 5
+REPAIR_WINDOW = 600
 # A retried /archive reads the Claude app's own record of the session no
 # oftener than this, as the session list does.
 ARCHIVE_REPLAY_READ_EVERY = 3
@@ -6207,6 +6367,9 @@ class RelayHandler(BaseHTTPRequestHandler):
             "/stop": ("_post_stop", dict(token=True, no_simulator=True)),
             "/restore": ("_post_restore", dict(token=True, no_simulator=True)),
             "/auto-update": ("_post_auto_update", dict(token=True, no_simulator=True)),
+            # The wrist's Repair button. token and no_simulator, like
+            # /auto-update: it moves the helper's own files.
+            "/repair": ("_post_repair", dict(token=True, no_simulator=True)),
             # The wrist's Sign in button. token, like /new: a local process
             # must not open sign-in pages on this computer in the watch's
             # name, and no_simulator, so a test tap never reaches a real one.
@@ -6224,6 +6387,9 @@ class RelayHandler(BaseHTTPRequestHandler):
             "/admin/rotate": ("_post_admin", _ADMIN_ROUTE),
             "/admin/update-deferred": ("_post_admin", _ADMIN_ROUTE),
             "/admin/update-stuck": ("_post_admin", _ADMIN_ROUTE),
+            "/admin/update-repairable": ("_post_admin", _ADMIN_ROUTE),
+            "/admin/repair-offline": ("_post_admin", _ADMIN_ROUTE),
+            "/admin/repair-failed": ("_post_admin", _ADMIN_ROUTE),
             "/admin/update-unstuck": ("_post_admin", _ADMIN_ROUTE),
             "/admin/update-unsigned": ("_post_admin", _ADMIN_ROUTE),
             "/admin/update-unverifiable": ("_post_admin", _ADMIN_ROUTE),
@@ -6949,6 +7115,18 @@ class RelayHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": why}, 500)
             else:
                 self._send_json({"ok": True, "on": state})
+
+    def _post_repair(self, path, query):
+        """The watch's Repair button, under "can no longer update itself".
+        Starts the repair and answers at once; what came of it is the
+        condition itself, gone or with a new sentence."""
+        self._read_json()
+        who = self._presented() or self.client_address[0]
+        if self._over_limit("repair", who, REPAIR_TRIES, REPAIR_WINDOW,
+                            "Too many tries. Wait a few minutes."):
+            return
+        status, reply = start_repair()
+        self._send_json(reply, status)
 
     def _post_diagnostic(self, path, query):
         """The watch telling this computer something went wrong on it.
@@ -8918,6 +9096,7 @@ def _build_parser():
                         help="start the relay in the background if it is "
                              "not already running, then exit")
     parser.add_argument("--update", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--repair", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--bridge-update", action="store_true",
                         help=argparse.SUPPRESS)
     parser.add_argument("--pair", action="store_true",
@@ -9293,6 +9472,8 @@ def main(argv=None):
             if claimed and _pull_update():
                 ensure_running(updated=True)
         return 0
+    if args.repair:
+        return run_repair()
     if args.bridge_update:
         return run_bridge_update()
     if args.pair or args.pair_reset or args.rotate_token:
