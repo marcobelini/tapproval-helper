@@ -455,5 +455,130 @@ class TestRecoveryIntegration(unittest.TestCase):
         self.assert_recovery_is_complete()
 
 
+class TestTerminalSharedStart(unittest.TestCase):
+    """The ordinary interactive launcher must expose native approval ownership."""
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        import codex_desktop as desktop
+        self.desktop = desktop
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.cli = Path(folder.name) / 'codex'
+        self.cli.touch()
+        self.calls = []
+        patches = [
+            patch('codex_desktop.host.native_windows', return_value=False),
+            patch('codex_desktop.sys.stdin.isatty', return_value=True),
+            patch('codex_desktop.sys.stdout.isatty', return_value=True),
+            patch('codex_desktop.subprocess.run', return_value=SimpleNamespace(
+                returncode=0, stdout='  --remote <ADDR>\n', stderr='')),
+            patch('codex_desktop.subprocess.call', side_effect=lambda argv, **kw:
+                  self.calls.append((argv, kw)) or 7),
+            patch('codex_talk._shared_client'),
+            patch('codex_talk.shared_socket', return_value='/private/test socket/rpc.sock'),
+        ]
+        self.mocks = []
+        for item in patches:
+            self.mocks.append(item.start())
+            self.addCleanup(item.stop)
+        self.probe, self.shared = self.mocks[3], self.mocks[5]
+
+    def run_args(self, args):
+        self.calls.clear()
+        self.probe.reset_mock()
+        self.shared.reset_mock()
+        original = list(args)
+        self.assertEqual(self.desktop.run(str(self.cli), args), 7)
+        self.assertEqual(args, original)
+        return self.calls[-1][0][1:]
+
+    def test_normal_terminal_and_resume_join_shared_server_preserving_policy(self):
+        for args in ([], ['Explain this project'], ['hello'], ['resume', 'id'],
+                     ['fork', '--last'], ['agents'],
+                     ['-c', 'approvals_reviewer="user"', '-a', 'on-request'],
+                     ['resume', 'id', '-s', 'workspace-write', '-a', 'on-request'],
+                     ['-C', '/folder with spaces', 'resume', '--last']):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_args(args),
+                                 list(args) + ['--remote', 'unix:///private/test socket/rpc.sock'])
+                self.shared.assert_called_once()
+                self.shared.return_value.close.assert_called()
+
+    def test_user_route_and_noninteractive_commands_are_passed_through(self):
+        for args in (['--remote', 'wss://chosen'], ['resume', 'id', '--remote=unix:///chosen'],
+                     ['--remote-auth-token-env', 'MY_TOKEN'], ['--no-daemon'],
+                     ['--cloud'], ['resume', 'id', '--env', 'cloud-id'],
+                     ['exec', 'prompt'], ['e', 'prompt'], ['review'], ['queue', '--thread', 'id'],
+                     ['login'], ['logout'], ['update'], ['doctor'], ['help'], ['--help'],
+                     ['resume', '--help'], ['--version'], ['features', 'list'],
+                     ['app-server', 'daemon', 'start'], ['--future-unknown-option'],
+                     ['-m'], ['--model='], ['-c']):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_args(args), list(args))
+                self.shared.assert_not_called()
+                self.probe.assert_not_called()
+
+    def test_option_values_are_not_reinterpreted_as_commands_or_route_switches(self):
+        for args in (['-m', 'exec'], ['-p', '--remote'], ['--model=exec'],
+                     ['-c', 'notice="--no-daemon"'], ['--cd', '--help'],
+                     ['-mexec'], ['--', '--remote']):
+            with self.subTest(args=args):
+                offset = args.index('--') if '--' in args else len(args)
+                expected = args[:offset] + ['--remote', 'unix:///private/test socket/rpc.sock'] + args[offset:]
+                self.assertEqual(self.run_args(args), expected)
+                self.shared.assert_called_once()
+
+    def test_double_dash_option_value_is_not_a_literal_input_separator(self):
+        args = ['-p', '--', 'hello']
+        self.assertEqual(self.run_args(args),
+                         args + ['--remote', 'unix:///private/test socket/rpc.sock'])
+        args = ['-p', '--', '--', '--remote']
+        self.assertEqual(self.run_args(args), args[:2] + [
+            '--remote', 'unix:///private/test socket/rpc.sock'] + args[2:])
+
+    def test_capability_probe_timeout_does_not_prevent_native_launch(self):
+        import subprocess
+        self.probe.side_effect = subprocess.TimeoutExpired('codex --help', 5)
+        self.assertEqual(self.run_args(['resume', 'id']), ['resume', 'id'])
+        self.shared.assert_not_called()
+
+    def test_redirected_io_and_windows_do_not_start_a_shared_server(self):
+        for target in ('codex_desktop.sys.stdin.isatty', 'codex_desktop.sys.stdout.isatty'):
+            with self.subTest(target=target), patch(target, return_value=False):
+                self.assertEqual(self.run_args([]), [])
+                self.shared.assert_not_called()
+        with patch('codex_desktop.host.native_windows', return_value=True):
+            self.assertEqual(self.run_args([]), [])
+            self.shared.assert_not_called()
+
+    def test_missing_native_remote_support_keeps_original_launch(self):
+        self.probe.return_value.stdout = 'Older CLI help'
+        self.assertEqual(self.run_args(['resume', 'id']), ['resume', 'id'])
+        self.shared.assert_not_called()
+
+    def test_failed_preflight_keeps_original_launch_and_explains_watch_unavailable(self):
+        import io
+        from contextlib import redirect_stderr
+        self.shared.side_effect = OSError('unreachable')
+        output = io.StringIO()
+        with redirect_stderr(output):
+            self.assertEqual(self.run_args(['resume', 'id']), ['resume', 'id'])
+        self.assertIn('watch', output.getvalue().lower())
+        self.assertEqual(len(self.calls), 1)
+
+    def test_daemon_start_does_not_inherit_desktop_bindings(self):
+        import os
+        with patch.dict(os.environ, {'TAPPROVAL_CODEX_REAL_CLI': 'wrapper',
+                                    'CODEX_APP_TOOLS_PIPE_PATH': 'desktop-only'}):
+            self.run_args([])
+        service = self.shared.call_args.kwargs['env']
+        self.assertNotIn('TAPPROVAL_CODEX_REAL_CLI', service)
+        self.assertNotIn('CODEX_APP_TOOLS_PIPE_PATH', service)
+        self.assertEqual(service['CODEX_CLI_PATH'], str(self.cli.resolve()))
+
+
 if __name__ == '__main__':
     unittest.main()
