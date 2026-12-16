@@ -1860,10 +1860,16 @@ class TestCardFacts:
         swift = Path(__file__).with_name("WatchApp").joinpath(
             "Tapproval", "Cards.swift").read_text()
         detail = swift[swift.index("struct CardDetail"):]
+        # Every card's risk is drawn by RiskMark since the design review's
+        # proposal 5 (2026-12-13); the card screen's badge is one, so the
+        # one-line, uncut rule is held there.
         badge = detail[detail.index("private var badge: some View"):]
-        badge = badge[:badge.index(".background(")]
-        assert ".lineLimit(1)" in badge
-        assert ".fixedSize()" in badge
+        badge = badge[:badge.index("}")]
+        assert "RiskMark(card: card)" in badge
+        mark = swift[swift.index("struct RiskMark"):]
+        mark = mark[:mark.index(".accessibilityElement(")]
+        assert ".lineLimit(1)" in mark
+        assert ".fixedSize()" in mark
         header = detail[detail.index("ViewThatFits(in: .horizontal)"):]
         header = header[:header.index("placeLine")]
         # Three ways to lay the row out: all on one line, the chip on its
@@ -19284,6 +19290,8 @@ class TestTheRelayRefusesASimulator:
         ("/auto-update", {"on": True}),
         # Nor open a sign-in page on the owner's computer.
         ("/signin", {"agent": "claude"}),
+        # Nor move the owner's helper to another version.
+        ("/repair", {}),
     ]
 
     @pytest.fixture
@@ -19307,6 +19315,8 @@ class TestTheRelayRefusesASimulator:
                             lambda on: ran.append("auto-update") or (on, None))
         monkeypatch.setattr(watch_relay, "start_signin",
                             lambda agent, **k: ran.append("signin") or {"ok": True, "status": "opened"})
+        monkeypatch.setattr(watch_relay, "start_repair",
+                            lambda: ran.append("repair") or (200, {"ok": True}))
         allow = getattr(request, "param", False)
         server, _ = watch_relay.serve(port=0, auth=_known_watch(fresh_auth),
                                       allow_simulator=allow)
@@ -19381,7 +19391,7 @@ class TestTheRelayRefusesASimulator:
         post = watch_relay.RelayHandler.ROUTES["POST"]
         guarded = {p for p, (_, rules) in post.items() if rules.get("no_simulator")}
         assert guarded == {"/decision", "/say", "/new", "/new-agent", "/end", "/archive",
-                           "/stop", "/restore", "/auto-update", "/signin"}
+                           "/stop", "/restore", "/auto-update", "/signin", "/repair"}
 
     @pytest.mark.parametrize("tag", ["1", "yes"])
     @pytest.mark.parametrize("path,body", GUARDED)
@@ -19608,7 +19618,8 @@ class TestLocalMeansLocal:
                                       "/admin/pair-relight", "/admin/update-deferred",
                                       "/admin/update-stuck", "/admin/update-unstuck",
                                       "/admin/update-unsigned", "/admin/update-unverifiable",
-                                      "/admin/update-verified",
+                                      "/admin/update-verified", "/admin/update-repairable",
+                                      "/admin/repair-offline", "/admin/repair-failed",
                                       "/admin/bridge-failed", "/admin/bridge-ok",
                                       "/bridge-status"])
     def test_acting_on_the_relay_takes_the_key_file(self, relay, monkeypatch, path):
@@ -24818,6 +24829,43 @@ class TestSilentFailuresStayLoud:
             relay_call(base + "/admin/update-unstuck", token="bootstraptoken", method="POST")
             _status, body = relay_call(base + "/health", token="devicetoken")
             assert body["conditions"] == []
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_repair_is_offered_where_it_can_help_and_only_there(self, fresh_auth, monkeypatch):
+        """The watch draws the button from the condition's `repair` words,
+        so a helper too old for the route never shows one, and the route
+        starts nothing on a helper that is fine."""
+        watch_relay.LIMITS.reset()
+        started = []
+        monkeypatch.setattr(watch_relay, "_spawn_detached",
+                            lambda command, log, cwd=None: started.append(command) or "")
+        server, _queue = watch_relay.serve(port=0, auth=_known_watch(fresh_auth))
+        _serve(server)
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+
+        def say(path):
+            assert relay_call(base + path, token="bootstraptoken", method="POST")[0] == 200
+            listed = relay_call(base + "/health", token="devicetoken")[1]["conditions"]
+            return [c for c in listed if c["key"] == "stuck"]
+
+        def tap(token="devicetoken"):
+            return relay_call(base + "/repair", token=token, method="POST", body={})
+        try:
+            assert tap() == (200, {"ok": True, "status": "fine"})
+            assert "repair" not in say("/admin/update-stuck")[0]
+            assert tap()[1]["status"] == "fine"
+            assert started == []
+            stuck = say("/admin/update-repairable")[0]
+            assert "reinstall" in stuck["detail"], "for a watch without the button"
+            assert "reinstall" not in stuck["repair"]
+            assert tap(token=None)[0] == 403, "a local process is not the wearer"
+            assert tap() == (200, {"ok": True, "status": "repairing"})
+            assert [c[-1] for c in started] == ["--repair"]
+            assert "internet" in say("/admin/repair-offline")[0]["repair"]
+            assert "repair" not in say("/admin/repair-failed")[0], "a second try would fail too"
+            assert say("/admin/update-unstuck") == []
         finally:
             server.shutdown()
             server.server_close()
@@ -33055,6 +33103,19 @@ class TestEveryHost:
         assert options == [(socket.SOL_SOCKET,
                             getattr(socket, "SO_EXCLUSIVEADDRUSE", -5), 1)]
 
+    @pytest.mark.parametrize("error, held", [
+        (ConnectionResetError, True), (ConnectionAbortedError, True),
+        (socket.timeout, True), (ConnectionRefusedError, False)])
+    def test_a_port_that_resets_its_callers_is_still_held(self, monkeypatch, error, held):
+        """2026-12-16: a relay on its way out reset new callers while it
+        still held its ports. That read as free, so its replacement came up
+        with no encrypted port and no away route."""
+        def connect(address, timeout=None):
+            raise error()
+        monkeypatch.setattr(tapproval_host, "native_windows", lambda: False)
+        monkeypatch.setattr(socket, "create_connection", connect)
+        assert tapproval_host.something_listens(8978) is held
+
     def test_a_free_port_reads_free_and_a_held_one_held(self):
         """Natively: Windows retries a refused loopback connection for two
         seconds, so a one-second try read every free port as taken and
@@ -36713,7 +36774,115 @@ class TestSignedHelperUpdates:
         assert watch_relay._pull_update() is False
         assert world.head() != world.git(world.origin, "rev-parse", "v1.0.1^{commit}")
         assert world.head() != before   # the local commit, untouched
-        assert "/admin/update-stuck" in world.calls
+        assert "/admin/update-repairable" in world.calls, "the wrist can offer Repair"
+
+    @pytest.fixture
+    def swaps(self, world, tmp_path, monkeypatch):
+        """--repair on the temporary install, the relay's replacement counted."""
+        monkeypatch.setattr(watch_relay, "_UPDATE_STAMP", str(tmp_path / "stamp"))
+        monkeypatch.setattr(watch_relay, "_probe_relay", lambda timeout=2: {"pending": 0})
+        swaps = []
+        monkeypatch.setattr(watch_relay, "ensure_running",
+                            lambda updated=None: swaps.append(updated) or 0)
+        return swaps
+
+    @pytest.mark.parametrize("state", ["a commit of its own", "a detached test build",
+                                       "edited files", "a loose file in the way",
+                                       "a lock a crash left"])
+    def test_repair_puts_a_stuck_helper_on_the_signed_release(self, world, swaps, monkeypatch,
+                                                              state):
+        """2026-12-16: a test build left on the owner's Mac stopped every
+        update for two days. One tap on the wrist puts the signed release
+        in place, keeps what was there, and the next update is ordinary."""
+        here, kept = world.install, None
+        (here / "data").mkdir()
+        (here / "data" / "auth.json").write_text("the key file")
+        if state == "a detached test build":
+            world.git(here, "checkout", "-q", "--detach")
+        if state in ("a commit of its own", "a detached test build"):
+            (here / "ClaudeRiskClassifier.py").write_text("a test build\n")
+            world.git(here, "commit", "-q", "-am", "test build")
+            kept = "a test build"
+        elif state == "edited files":
+            (here / "ClaudeRiskClassifier.py").write_text("my edit\n")
+            kept = "my edit"
+        elif state == "a loose file in the way":
+            (here / "new_file.py").write_text("loose\n")
+            (world.origin / "new_file.py").write_text("shipped\n")
+        else:
+            lock = here / ".git" / "index.lock"
+            lock.write_text("")
+            os.utime(str(lock), (1, 1))
+        commit = world.release("1.0.1", key="owner")
+        assert watch_relay._pull_update() is False, "stuck, or there is nothing to repair"
+        assert "/admin/update-repairable" in world.calls
+        world.calls.clear()
+        assert watch_relay.main(["--repair"]) == 0
+        assert world.head() == commit
+        assert world.git(here, "status", "--porcelain", "--untracked-files=no") == ""
+        assert (here / "data" / "auth.json").read_text() == "the key file"
+        assert "/admin/update-unstuck" in world.calls
+        assert "/admin/repair-failed" not in world.calls
+        assert swaps == [True]
+        if kept:
+            refs = world.git(here, "for-each-ref", "--format=%(refname)", "refs/tapproval/")
+            texts = [world.git(here, "show", ref + ":ClaudeRiskClassifier.py")
+                     for ref in refs.splitlines()]
+            assert kept in texts, "what was there is kept"
+        if state == "a loose file in the way":
+            assert (here / "new_file.py").read_text() == "shipped\n"
+            assert [p.read_text() for p in here.glob("repair-*/new_file.py")] == ["loose\n"]
+        monkeypatch.setattr(watch_relay, "HELPER_VERSION", "1.0.1")
+        newest = world.release("1.0.2", key="owner")
+        assert watch_relay._pull_update() is True, "the next update is an ordinary one"
+        assert world.head() == newest
+
+    @pytest.mark.parametrize("how", ["unsigned", "a stranger's key", "older"])
+    def test_repair_takes_nothing_an_update_would_refuse(self, world, swaps, monkeypatch, how):
+        """The tap moves the helper's own files, so it is held to the same
+        signature, and it is no way back to an older version."""
+        world.git(world.install, "commit", "-q", "--allow-empty", "-m", "local edit")
+        before = world.head()
+        if how == "older":
+            world.release("1.0.1", key="owner")
+            monkeypatch.setattr(watch_relay, "HELPER_VERSION", "1.0.5")
+        else:
+            world.release("1.0.1", key=None if how == "unsigned" else "stranger")
+        watch_relay.main(["--repair"])
+        assert world.head() == before
+        assert swaps == []
+        assert world.git(world.install, "for-each-ref", "refs/tapproval/") == ""
+
+    def test_a_repair_without_the_internet_says_so_and_changes_nothing(self, world, swaps):
+        world.git(world.install, "commit", "-q", "--allow-empty", "-m", "local edit")
+        before = world.head()
+        shutil.rmtree(world.origin)
+        assert watch_relay.main(["--repair"]) == 1
+        assert world.calls == ["/admin/repair-offline"]
+        assert (world.head(), swaps) == (before, [])
+
+    def test_a_repair_that_cannot_finish_says_so_and_loses_nothing(self, world, swaps,
+                                                                   monkeypatch):
+        """A git someone is using now holds a fresh lock: not ours to break."""
+        (world.install / "ClaudeRiskClassifier.py").write_text("my edit\n")
+        (world.install / ".git" / "index.lock").write_text("")
+        world.release("1.0.1", key="owner")
+        before = world.head()
+        assert watch_relay.main(["--repair"]) == 1
+        assert "/admin/repair-failed" in world.calls
+        assert "/admin/update-unstuck" not in world.calls
+        assert (world.head(), swaps) == (before, [])
+        assert (world.install / "ClaudeRiskClassifier.py").read_text() == "my edit\n"
+
+    def test_a_finished_repair_waits_for_the_card_then_swaps(self, world, swaps, monkeypatch):
+        looks = iter([2, 1, 0])
+        monkeypatch.setattr(watch_relay, "_probe_relay",
+                            lambda timeout=2: {"pending": next(looks)})
+        slept = []
+        monkeypatch.setattr(watch_relay.time, "sleep", slept.append)
+        watch_relay._swap_once_answered()
+        assert swaps == [True, True], "asked at once (it defers), then when nothing waits"
+        assert len(slept) == 2
 
     def test_report_mode_still_pulls_main_and_never_says_unsigned(self, world, monkeypatch):
         """Until the switch: today's update, with the check beside it."""

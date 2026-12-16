@@ -343,6 +343,84 @@ def own_engine(cli, args, env, why):
     os.execve(cli, [cli, *args], env)
 
 
+# Interactive CLI starts with overrides can select a private server, just as
+# Desktop does. Use the CLI's own --remote transport so the existing approval
+# observer sees the same native owner. Never rewrite a caller-selected route.
+_TERMINAL_VALUE_OPTIONS = {
+    '-c', '--config', '--enable', '--disable', '-m', '--model', '-p', '--profile',
+    '-s', '--sandbox', '-a', '--ask-for-approval', '-C', '--cd', '--add-dir',
+    '-i', '--image', '--local-provider',
+}
+_TERMINAL_FLAGS = {
+    '--oss', '--approve-for-me', '--dangerously-bypass-approvals-and-sandbox',
+    '--dangerously-bypass-hook-trust', '--search', '--no-alt-screen',
+    '--strict-config', '--worktree', '--last', '--all', '--include-non-interactive',
+}
+_TERMINAL_OTHER_COMMANDS = {
+    'exec', 'e', 'review', 'login', 'logout', 'mcp', 'plugin', 'app-server',
+    'remote-control', 'app', 'completion', 'update', 'doctor', 'sandbox', 'debug',
+    'apply', 'queue', 'archive', 'delete', 'migrate-rollouts', 'migrate-nfs-db',
+    'unarchive', 'cloud', 'exec-server', 'features', 'help',
+}
+
+
+def terminal_option_offset(args):
+    """Insertion point before literal input, or None for a passthrough call."""
+    index, first_position = 0, True
+    while index < len(args):
+        arg = args[index]
+        if arg == '--':
+            break  # Every remaining token is literal positional input.
+        name, equal, value = arg.partition('=')
+        if name in _TERMINAL_VALUE_OPTIONS:
+            if equal:
+                if not value:
+                    return None
+                index += 1
+            else:
+                if index + 1 >= len(args):
+                    return None
+                index += 2
+            continue
+        if len(arg) > 2 and arg[:2] in {'-c', '-m', '-p', '-s', '-a', '-C', '-i'}:
+            index += 1
+            continue
+        if arg.startswith('-'):
+            # Includes explicit --remote/--no-daemon, cloud/auth options,
+            # help/version and future options whose value rules we do not know.
+            if arg not in _TERMINAL_FLAGS:
+                return None
+        elif first_position:
+            if arg in _TERMINAL_OTHER_COMMANDS:
+                return None
+            first_position = False
+        index += 1
+    return index
+
+
+def shared_terminal_args(cli, args, env):
+    """Join only a real local TUI; keep native settings and fallback behavior."""
+    if host.native_windows() or not sys.stdin.isatty() or not sys.stdout.isatty():
+        return args
+    offset = terminal_option_offset(args)
+    if offset is None:
+        return args
+    try:
+        help_result = subprocess.run([cli, '--help'], env=env, capture_output=True,
+                                     text=True, timeout=5)
+        if help_result.returncode or not re.search(r'(?m)^\s+--remote\s', help_result.stdout):
+            return args
+        from codex_talk import _shared_client, shared_socket
+        service_env = {key: value for key, value in env.items() if key not in DESKTOP_BINDINGS}
+        client = _shared_client(binary=cli, env=service_env)
+        client.close()
+        return args[:offset] + ['--remote', 'unix://' + shared_socket()] + args[offset:]
+    except (OSError, ValueError, EOFError, subprocess.SubprocessError) as error:
+        print('Tapproval terminal connection unavailable: %s. Starting Codex normally; '
+              'this chat may not ask on the watch.' % error, file=sys.stderr)
+        return args
+
+
 def run(cli, args):
     """Join the phone's owner; never spawn a competing Desktop app-server.
 
@@ -357,7 +435,7 @@ def run(cli, args):
     env["CODEX_CLI_PATH"] = cli
     env["CODEX_APP_RUNTIME_CLI_PATH"] = cli
     if not bridge_args(args):
-        return subprocess.call([cli, *args], env=env)
+        return subprocess.call([cli, *shared_terminal_args(cli, args, env)], env=env)
     try:
         if host.native_windows():
             raise ValueError("The Desktop socket adapter currently requires a POSIX host")

@@ -511,8 +511,13 @@ def something_listens(port, host="127.0.0.1", timeout=1.0):
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return True
-    except socket.timeout:
-        return True                     # the maybe: something is there, slowly
+    except (socket.timeout, ConnectionResetError, ConnectionAbortedError):
+        # The maybe: something is there, slowly, or too full to take the
+        # call. A relay on its way out resets new callers while it still
+        # holds the port, and that read as free: its replacement started
+        # beside it without the encrypted port or the away route
+        # (2026-12-16).
+        return True
     except OSError:
         return False                    # refused: nothing is listening
 
