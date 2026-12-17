@@ -363,6 +363,65 @@ def _catalog_row(thread):
                          or _catalog_delivery_path(thread) is not None)}
 
 
+def _open_database():
+    """Codex's own database, opened to read only, with two seconds to use
+    it. Raises OSError or sqlite3.Error; the caller closes it."""
+    import sqlite3
+    from urllib.parse import quote
+    home = os.path.realpath(_home())
+    candidates = [(int(match.group(1)), name) for name in os.listdir(home)
+                  if (match := re.fullmatch(r"state_(\d+)\.sqlite", name))]
+    if not candidates:
+        raise OSError("Codex catalog is unavailable")
+    path = os.path.join(home, max(candidates)[1])
+    if os.path.islink(path):
+        raise OSError("Codex catalog is unavailable")
+    deadline = time.monotonic() + 2
+    address = "file:" + quote(path.replace(os.sep, "/"), safe="/:") + "?mode=ro"
+    db = None
+    try:
+        db = sqlite3.connect(address, uri=True, timeout=0.25)
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA table_info(threads)").fetchall()
+    except sqlite3.OperationalError:
+        # Codex keeps this database in write-ahead mode. On the owner's
+        # Mac (2026-11-16), with Codex not holding it open and its two
+        # side files gone, the read-only open answered "unable to open
+        # database file" and the wrist said "Codex chats are
+        # unavailable" for three days. With neither side file there,
+        # nothing is unwritten and nobody is writing, so the file is
+        # read as it stands; this second open creates nothing.
+        if db is not None:
+            db.close()
+        if os.path.lexists(path + "-wal") or os.path.lexists(path + "-shm"):
+            raise
+        db = sqlite3.connect(address + "&immutable=1", uri=True, timeout=0.25)
+        db.execute("PRAGMA query_only=ON")
+    db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+    return db
+
+
+def stored_thread(thread_id):
+    """What Codex has on record about one chat: {"name": its own name or
+    None}, or None when it never kept one, because nothing was ever said in
+    it. Raises OSError when the record cannot be read."""
+    import sqlite3
+    try:
+        db = _open_database()
+        try:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
+            if "id" not in columns:
+                raise OSError("Codex catalog schema is unavailable")
+            name = "substr(name,1,4096)" if "name" in columns else "NULL"
+            row = db.execute("SELECT " + name + " FROM threads WHERE id = ?",
+                             (thread_id,)).fetchone()
+        finally:
+            db.close()
+    except (OSError, ValueError, sqlite3.Error) as error:
+        raise OSError("Codex catalog is unavailable") from error
+    return None if row is None else {"name": row[0]}
+
+
 def _read_database_catalog(open_paths=None):
     """Read the native catalog when Desktop exposes no external control socket.
 
@@ -371,39 +430,9 @@ def _read_database_catalog(open_paths=None):
     a server. It never grants a send capability or claims native ownership.
     """
     import sqlite3
-    from urllib.parse import quote
-    home = os.path.realpath(_home())
     try:
-        candidates = [(int(match.group(1)), name) for name in os.listdir(home)
-                      if (match := re.fullmatch(r"state_(\d+)\.sqlite", name))]
-        if not candidates:
-            raise OSError("Codex catalog is unavailable")
-        path = os.path.join(home, max(candidates)[1])
-        if os.path.islink(path):
-            raise OSError("Codex catalog is unavailable")
-        deadline = time.monotonic() + 2
-        address = "file:" + quote(path.replace(os.sep, "/"), safe="/:") + "?mode=ro"
-        db = None
+        db = _open_database()
         try:
-            db = sqlite3.connect(address, uri=True, timeout=0.25)
-            db.execute("PRAGMA query_only=ON")
-            db.execute("PRAGMA table_info(threads)").fetchall()
-        except sqlite3.OperationalError:
-            # Codex keeps this database in write-ahead mode. On the owner's
-            # Mac (2026-11-16), with Codex not holding it open and its two
-            # side files gone, the read-only open answered "unable to open
-            # database file" and the wrist said "Codex chats are
-            # unavailable" for three days. With neither side file there,
-            # nothing is unwritten and nobody is writing, so the file is
-            # read as it stands; this second open creates nothing.
-            if db is not None:
-                db.close()
-            if os.path.lexists(path + "-wal") or os.path.lexists(path + "-shm"):
-                raise
-            db = sqlite3.connect(address + "&immutable=1", uri=True, timeout=0.25)
-            db.execute("PRAGMA query_only=ON")
-        try:
-            db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
             columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
             required = {"id", "cwd", "rollout_path", "source", "title", "updated_at", "archived"}
             if not required <= columns:
@@ -784,6 +813,19 @@ def catalog_snapshot():
             _CATALOG, _CATALOG_HOME = SessionCatalog(), home
         catalog = _CATALOG
     return catalog.snapshot()
+
+
+def catalog_reread():
+    """Read the chat list now and say what came of it: "ready" or
+    "unavailable". Waits for the read; never on an HTTP thread."""
+    catalog_snapshot()              # this home's catalog exists from here on
+    with _CATALOG_LOCK:
+        catalog = _CATALOG if _CATALOG_HOME == _home() else None
+    if catalog is None:
+        return "ready"              # no Codex here: nothing to read
+    catalog.refresh()
+    with catalog.lock:
+        return catalog.status
 
 
 def forget_chat(session_id):

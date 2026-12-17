@@ -53,11 +53,10 @@ def deny(message):
     return {"behavior": "deny", "message": message}
 
 
-def allow(crc, tool_input, mode=None):
+def allow(crc, tool_input):
     """An allow, built by the classifier's one decision builder
     (``_permission_output``), as the hook's are."""
-    return crc._permission_output("allow", mode=mode,
-                                  updated_input=tool_input)["decision"]
+    return crc._permission_output("allow", updated_input=tool_input)["decision"]
 
 
 def decide(tool_name, tool_input, crc=None, cwd=None):
@@ -98,84 +97,42 @@ def _decide(tool_name, tool_input, crc, cwd):
         if not str(policy.get("relay") or "").strip():
             return deny("Tapproval has no relay address configured, so there "
                         "is no watch to ask. Answer this at the keyboard.")
-        result = crc.classify({"tool_name": tool_name, "tool_input": tool_input,
-                               "cwd": cwd})
-        # The same threshold the hook obeys, for the same reason: a wrist
-        # that is asked about every `ls` stops reading the cards. With the
-        # default "NONE" nothing is waved through and every prompt travels
-        # — which is the honest default, not the quiet one. CRITICAL is
-        # never auto-allowed here either; `decide` holds that.
-        verdict, reason = crc.decide(result["risk"], policy, tool=tool_name)
-        # Shadow mode allows nothing, as in the hook: the threshold was
-        # applied here whatever the mode said (2026-09-30 review).
-        if verdict == "allow" and str(policy.get("mode", "shadow")).lower() != "enforce":
-            verdict = "escalate"
-        if verdict == "allow":
+        # The hook's own reading, card and decision (#848): its threshold,
+        # its shadow mode, the user's own "ask" rules. The copies kept here
+        # drifted apart from it more than once. Claude Code hands this tool
+        # only the tool's name, input and id (2.1.301, read 2026-10-16): no
+        # session and no suggestions, so its card offers no "don't ask
+        # again", and a plan is found from the input alone (#578).
+        event = {"tool_name": tool_name, "tool_input": tool_input, "cwd": cwd}
+        _response, audit, card = crc.build_response(event, policy)
+        if audit["effective"] == "allow":
             return allow(crc, tool_input)
-        if verdict == "deny":
-            return deny(reason or "Blocked by your Tapproval policy.")
+        if audit["decision"] == "deny":
+            # Blocked by the policy, in shadow mode too: the hook leaves a
+            # shadow deny to the terminal, and here there is none.
+            return deny("Blocked by your Tapproval policy: classified %s."
+                        % audit["tier"])
         if tool_name == "AskUserQuestion" and crc.questions_need_typing(tool_input):
             # The wrist only chooses, and this run has no terminal to leave
             # a typed answer to: say so, so Claude can ask it another way.
             return deny("This question wants a typed answer, and the watch "
                         "can only choose among options. Ask it again with "
                         "options to choose from.")
-        shown = tool_input
-        if tool_name == "ExitPlanMode" and not tool_input.get("plan"):
-            # As the hook does (build_response): the plan sits in a file,
-            # and a card without it read "Claude has a plan" with nothing
-            # to read (#578, 2026-10-16). Claude Code hands this tool only
-            # tool_name, input and tool_use_id — no transcript path
-            # (2.1.301, read 2026-10-16) — so the plan is found from the
-            # input alone: the `plan` 2.1.295+ injects from disk, else the
-            # `planFilePath` it names, read inside the plans folder. A
-            # plan neither leads to stays unread, and the wrist still
-            # decides. The call itself goes ahead unchanged.
-            shown = dict(tool_input, plan=crc.plan_text(tool_input))
-        # The policy's card budgets, as the hook's build_response applies
-        # them: a wrist-sent run ignored headline_chars and detail_chars
-        # (2026-10-21 /simplify review).
-        card = crc.wrist_card(tool_name, shown, result["risk"],
-                              *crc._card_budgets(policy),
-                              auto_mode=(tool_name == "ExitPlanMode"
-                                         and crc.auto_mode_seen({})))
-        if tool_name == "AskUserQuestion":
-            verdict, answer = crc.ask_questions(card, tool_input, policy,
-                                                ask=crc.ask_watch)
-        else:
-            verdict, answer = crc.ask_watch(card, policy)
+        output, note = crc.wrist_decision(event, card, policy,
+                                          project=audit.get("project"))
     except Exception as error:                          # never a stack trace
         return deny("Tapproval could not ask your watch (%s). Answer this at "
                     "the keyboard." % error)
-    if verdict == "answer" and answer:
-        # The wrist answered a question or a plan. This was thrown away and
-        # the run told the watch had not answered (2026-09-30 review).
-        if card.get("plan_card"):
-            behavior, message, mode = crc.plan_decision(answer, card.get("options") or [])
-            if behavior is None:
-                # A row the card never offered: nothing is guessed, and
-                # there is no terminal to leave it to.
-                return deny("Your watch answered with a choice this plan did "
-                            "not offer. Nothing was run.")
-            if behavior == "allow":
-                # The row's mode, as the terminal's would set it; a
-                # permission-prompt tool's allow takes updatedPermissions
-                # like a hook's (2.1.300, FMe).
-                return allow(crc, tool_input, mode)
-            return deny(message)
-        # Every question answered: the call goes ahead with its answers,
-        # as the hook's does. 2.1.300's admitter for a permission-prompt
-        # tool takes exactly this — the shown input plus "answers".
-        if isinstance(answer, dict):
-            return allow(crc, dict(tool_input, answers=answer))
-        return deny("The user answered from their watch: %s" % answer)
-    # A permission-prompt tool is not sent Claude Code's suggestions, so its
-    # cards carry no "don't ask again" row; a "dont_ask" that arrives anyway
-    # allows this once.
-    if verdict in ("allow", "dont_ask"):
-        return allow(crc, tool_input)
-    if verdict == "deny":
-        return deny("You denied this on your watch.")
+    if output:
+        decision = output["decision"]
+        if decision["behavior"] == "allow":
+            # A permission-prompt tool's allow must say what it allows; the
+            # hook's may leave it out.
+            decision.setdefault("updatedInput", tool_input)
+        return decision
+    if note["watch"] == "unoffered-answer":
+        return deny("Your watch answered with a choice this plan did "
+                    "not offer. Nothing was run.")
     return deny("Your watch did not answer in time, and a message sent from "
                 "the wrist has no terminal to fall back to. Nothing was run.")
 
