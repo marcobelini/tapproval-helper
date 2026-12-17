@@ -5512,13 +5512,10 @@ def _input_digests(tool, tool_input):
     return digests
 
 
-def build_response(event, policy, agent=None):
-    """Classify one event; returns ``(response_dict, audit_entry, card)``.
-
-    The card returned here is the one the relay shows: run_hook must not
-    rebuild it, or the audit log and the wrist could silently disagree.
-    """
-    result = classify(event)
+def card_for(event, policy, agent, result):
+    """The card the wrist shows for one permission question: the one place
+    it is built (#848), for the hook and for a run sent from the watch.
+    ``result`` is classify(event)."""
     risk = result["risk"]
     shown = result["tool_input"]
     if result["tool"] == "ExitPlanMode" and isinstance(shown, dict) and not shown.get("plan"):
@@ -5568,6 +5565,18 @@ def build_response(event, policy, agent=None):
         row = dont_ask_row(event)
         if row:
             card["always_label"] = row[0]
+    return card
+
+
+def build_response(event, policy, agent=None):
+    """Classify one event; returns ``(response_dict, audit_entry, card)``.
+
+    The card returned here is the one the relay shows: no caller rebuilds
+    it, or the audit log and the wrist could silently disagree.
+    """
+    result = classify(event)
+    risk = result["risk"]
+    card = card_for(event, policy, agent, result)
     decision, reason = decide(risk, policy, tool=result["tool"])
     # The user's own "ask" rule means a person answers: --quiet allowed a
     # SAFE call Claude Code had been told to ask about (2026-11-22b review).
@@ -6169,6 +6178,79 @@ def _plan_input(event, card):
     return tool_input if isinstance(tool_input, dict) else {}
 
 
+def wrist_decision(event, card, policy, project=None):
+    """Ask the wrist about ``card`` and turn its answer into a decision.
+    Returns what decision_for does."""
+    if event.get("tool_name") == "AskUserQuestion":
+        verdict, chosen = ask_questions(card, event.get("tool_input"), policy,
+                                        project=project)
+    else:
+        verdict, chosen = ask_watch(card, policy, project=project)
+    return decision_for(verdict, chosen, event, card)
+
+
+def decision_for(verdict, chosen, event, card):
+    """The wrist's answer as a decision: the one place it is read (#848),
+    for the hook and for a run sent from the watch.
+
+    Returns ``(output, note)``. ``output`` is the hookSpecificOutput block
+    that carries the answer, or None when the wrist decided nothing: the
+    hook then leaves the question at the terminal, and a run with no
+    terminal refuses. ``note`` is what the audit log says of it."""
+    note = {"watch": verdict}
+    if verdict == "answer" and chosen and card.get("plan_card"):
+        # A plan answered on the wrist: approve into the mode the
+        # terminal's row names, or keep planning with the user's
+        # words. The approval carries the call's own input, unchanged,
+        # or Claude Code ignores it (_permission_output).
+        behavior, message, mode = plan_decision(chosen, card.get("options") or [])
+        note["answer"] = chosen
+        if behavior is None:
+            # A row this card never offered: nothing is guessed.
+            note["watch"] = "unoffered-answer"
+            return None, note
+        note["effective"] = behavior
+        return _permission_output(behavior, message, mode=mode,
+                                  updated_input=_plan_input(event, card)), note
+    if verdict == "answer" and isinstance(chosen, dict):
+        # Every question answered on the wrist: the call goes ahead
+        # with the answers filled in, as the terminal's dialog runs
+        # it, and Claude reads "Your questions have been answered".
+        # The shown fields go back unchanged (2.1.300 refuses an
+        # answer that alters them).
+        note.update(effective="allow", answer=_answers_in_words(chosen))
+        return _permission_output(
+            "allow", updated_input=dict(event["tool_input"], answers=chosen)), note
+    if verdict == "answer" and chosen:
+        # Words where a yes or no was asked: deny-with-reason is the
+        # channel that carries them back, and Claude proceeds on them.
+        note.update(effective="deny", answer=chosen)
+        return _permission_output(
+            "deny", "The user answered from their watch: %s" % chosen), note
+    if verdict == "dont_ask":
+        # The terminal's row: allow, and apply what it would apply.
+        # Re-derived from this same event, never taken from the
+        # watch; a row that cannot be rebuilt allows this once. So
+        # does one the card never showed, and any CRITICAL card:
+        # a lasting rule is written only where the wrist offered
+        # those very words (2026-10-16 review, S5).
+        row = dont_ask_row(event)
+        if (card.get("tier") == Risk.CRITICAL.name or not row
+                or row[0] != card.get("always_label")):
+            row = None
+        note["effective"] = "allow"
+        if row:
+            note["updates"] = row[1]
+        return _permission_output(
+            "allow", updated_permissions=row[1] if row else None,
+            updated_input=_plan_input(event, card)), note
+    if verdict in ("allow", "deny"):
+        note["effective"] = verdict
+        return _permission_output(verdict, "Denied from the watch.",
+                                  updated_input=_plan_input(event, card)), note
+    return None, note
+
+
 def prepare_codex_sync(event, policy):
     """Let Codex show its native prompt only after the relay has joined it.
 
@@ -6283,70 +6365,11 @@ def run_hook(stdin=None, stdout=None, agent=None):
             audit["watch"] = "skipped-typed-answer"
             wants_wrist = False
         if wants_wrist:
-            if event.get("tool_name") == "AskUserQuestion":
-                verdict, chosen = ask_questions(card, event.get("tool_input"), policy,
-                                                project=audit.get("project"))
-            else:
-                verdict, chosen = ask_watch(card, policy,
-                                            project=audit.get("project"))
-            audit["watch"] = verdict
-            if verdict == "answer" and chosen and card.get("plan_card"):
-                # A plan answered on the wrist: approve into the mode the
-                # terminal's row names, or keep planning with the user's
-                # words. The approval carries the call's own input, unchanged,
-                # or Claude Code ignores it (_permission_output).
-                behavior, message, mode = plan_decision(chosen, card.get("options") or [])
-                audit["answer"] = chosen
-                if behavior is None:
-                    # A row this card never offered: the terminal asks.
-                    audit["watch"] = "unoffered-answer"
-                else:
-                    audit["effective"] = behavior
-                    response["hookSpecificOutput"] = _permission_output(
-                        behavior, message, mode=mode,
-                        updated_input=_plan_input(event, card))
-            elif verdict == "answer" and isinstance(chosen, dict) and agent != "codex":
-                # Every question answered on the wrist: the call goes ahead
-                # with the answers filled in, as the terminal's dialog runs
-                # it, and Claude reads "Your questions have been answered".
-                # The shown fields go back unchanged (2.1.300 refuses an
-                # answer that alters them).
-                audit["effective"] = "allow"
-                audit["answer"] = _answers_in_words(chosen)
-                response["hookSpecificOutput"] = _permission_output(
-                    "allow", updated_input=dict(event["tool_input"], answers=chosen))
-            elif verdict == "answer" and chosen:
-                # Codex was never seen to take updatedInput: deny-with-reason
-                # is the channel that carries the user's words back, and
-                # Claude proceeds on them.
-                words = (_answers_in_words(chosen) if isinstance(chosen, dict)
-                         else chosen)
-                audit["effective"] = "deny"
-                audit["answer"] = words
-                response["hookSpecificOutput"] = _permission_output(
-                    "deny", "The user answered from their watch: %s" % words)
-            elif verdict == "dont_ask":
-                # The terminal's row: allow, and apply what it would apply.
-                # Re-derived from this same event, never taken from the
-                # watch; a row that cannot be rebuilt allows this once. So
-                # does one the card never showed, and any CRITICAL card:
-                # a lasting rule is written only where the wrist offered
-                # those very words (2026-10-16 review, S5).
-                row = dont_ask_row(event)
-                if (audit["tier"] == Risk.CRITICAL.name or not row
-                        or row[0] != card.get("always_label")):
-                    row = None
-                audit["effective"] = "allow"
-                if row:
-                    audit["updates"] = row[1]
-                response["hookSpecificOutput"] = _permission_output(
-                    "allow", updated_permissions=row[1] if row else None,
-                    updated_input=_plan_input(event, card))
-            elif verdict in ("allow", "deny"):
-                audit["effective"] = verdict
-                response["hookSpecificOutput"] = _permission_output(
-                    verdict, "Denied from the watch.",
-                    updated_input=_plan_input(event, card))
+            output, note = wrist_decision(event, card, policy,
+                                          project=audit.get("project"))
+            audit.update(note)
+            if output:
+                response["hookSpecificOutput"] = output
         write_audit(audit, policy)
     except Exception as error:  # fail closed to the human, never crash the session
         print("ClaudeRiskClassifier: %s" % error, file=sys.stderr)

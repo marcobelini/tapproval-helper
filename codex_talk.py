@@ -433,6 +433,12 @@ def _shared_client(binary=None, connect=None, env=None):
                              "check the connection before trying again") from error
 
 
+def ensure_shared_service():
+    """Codex's shared server answers, started if it was not running; never
+    restarted. Raises ValueError with words when it does not."""
+    _shared_client().close()
+
+
 def _thread_defaults(cwd):
     """Same permissions for a wrist-created thread and a closed-thread resume."""
     return {"approvalPolicy": "on-request", "approvalsReviewer": "user",
