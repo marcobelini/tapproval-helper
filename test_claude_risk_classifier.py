@@ -43,6 +43,7 @@ import threading
 import urllib.error
 import uuid
 import urllib.request
+from unittest import mock
 
 import bridge_install
 import crash_report
@@ -7887,6 +7888,49 @@ class TestTheTravelAddressSurvivesARestart:
             "not-cloudflared": "python3 -m http.server 8978",
         }.get(why))
         assert watch_relay._adoptable_tunnel(8978) is None
+
+    def test_a_test_relay_keeps_its_address_in_a_file_of_its_own(self, monkeypatch, tmp_path):
+        """2026-12-17: a test relay on travel port 18998 shared the owner's
+        home folder and wrote its address over his, so the next restart
+        would have opened a new one."""
+        monkeypatch.delenv("TAPPROVAL_TUNNEL_STATE", raising=False)
+        monkeypatch.setattr(watch_relay, "TUNNEL_LOG", str(tmp_path / "tunnel.log"))
+        watch_relay._own_tunnel_files(watch_relay.TUNNEL_PORT)
+        assert watch_relay.TUNNEL_STATE == str(self.state), "the owner's own relay"
+        watch_relay._own_tunnel_files(18998)
+        assert watch_relay.TUNNEL_STATE == str(tmp_path / "tunnel-18998.json")
+        assert watch_relay.TUNNEL_LOG == str(tmp_path / "tunnel-18998.log")
+
+    def _watched(self, monkeypatch, sleep, checks):
+        monkeypatch.setattr(watch_relay, "TUNNEL_URL", self.URL + "/t/tok")
+        monkeypatch.setattr(watch_relay, "_tunnel_alive", lambda handle: True)
+        probes = []
+        monkeypatch.setattr(watch_relay, "_tunnel_answers",
+                            lambda url, token: probes.append(url) or True)
+        watch_relay.watch_tunnel(watch_relay._AdoptedTunnel(4242), 8978, "tok",
+                                 sleep=sleep, checks=checks)
+        return probes
+
+    @pytest.mark.parametrize("stray", [None, {"pid": 7, "port": 18998,
+                                              "url": "https://not-ours.trycloudflare.com"}])
+    def test_the_relay_puts_its_own_record_back(self, monkeypatch, stray):
+        self._process(monkeypatch)
+        if stray:
+            self.state.write_text(json.dumps(stray))
+        self._watched(monkeypatch, lambda _s: None, watch_relay.TUNNEL_PROBE_EVERY)
+        assert json.loads(self.state.read_text()) == {
+            "pid": 4242, "url": self.URL, "port": 8978}
+
+    def test_a_tap_on_repair_looks_at_once(self, monkeypatch):
+        self._process(monkeypatch)
+        assert self._watched(monkeypatch, lambda _s: None, 1) == [], "the first minute only looks"
+        watch_relay.note_condition("tunnel", "off", repair="off")
+        assert watch_relay.start_repair("tunnel") == (200, {"ok": True, "status": "repairing"})
+        started = time.monotonic()
+        assert self._watched(monkeypatch, watch_relay._tunnel_pause, 1) == [self.URL]
+        assert time.monotonic() - started < 5
+        assert watch_relay.conditions() == []
+        assert not watch_relay._TUNNEL_ASKED.is_set(), "one tap, one look"
 
     def test_a_restart_keeps_the_address(self, monkeypatch):
         self._remember()
@@ -17263,50 +17307,31 @@ class TestTheWristAnswersAHeadlessSend:
     tool instead; this is that tool."""
 
     class _Fake:
-        """Enough of the classifier to answer, without a relay. `decide`
-        is the real one: the point of these tests is that the headless
-        path obeys the same policy as the hook, so stubbing it would be
-        testing the stub."""
-        def __init__(self, verdict, relay="http://127.0.0.1:8977", risk=None, answer=None):
+        """The real classifier with a wrist that gives one answer, and no
+        relay. Only the policy and the wrist are stand-ins: the point of
+        these tests is that the headless path obeys what the hook obeys,
+        so stubbing the reading would be testing the stub."""
+        def __init__(self, verdict, relay="http://127.0.0.1:8977", answer=None):
             self.verdict, self.relay, self.answer = verdict, relay, answer
-            self.risk = risk if risk is not None else crc.Risk.HIGH
             self.asked, self.policy_extra = [], {}
             self.asked_the_watch = False
 
-        Risk = crc.Risk
-        decide = staticmethod(crc.decide)
-        plan_decision = staticmethod(crc.plan_decision)
-        # The real reader: the point of the plan tests is that the plan
-        # is found from what the CLI hands this tool, not from a stub.
-        plan_text = staticmethod(crc.plan_text)
-
-        @staticmethod
-        def ask_questions(*args, **kwargs):
-            return crc.ask_questions(*args, **kwargs)
         questions_need_typing = staticmethod(crc.questions_need_typing)
+        asks_the_user = staticmethod(crc.asks_the_user)
         _permission_output = staticmethod(crc._permission_output)
-
-        @staticmethod
-        def auto_mode_seen(event):
-            return False
 
         def load_policy(self):
             policy = {"relay": self.relay, "relay_wait": 6.0, "mode": "enforce"}
             policy.update(self.policy_extra)
             return policy
 
-        def classify(self, event):
+        def build_response(self, event, policy):
             self.asked.append(event)
-            return {"risk": self.risk, "project": "acme"}
+            return crc.build_response(event, policy)
 
-        _card_budgets = staticmethod(crc._card_budgets)
-
-        def wrist_card(self, tool, tool_input, risk, *budgets, auto_mode=False):
-            card = {"headline": tool, "tier": risk.name,
-                    "plan_card": tool == "ExitPlanMode"}
-            if card["plan_card"]:
-                card["options"] = crc.plan_options(auto_mode)
-            return card
+        def wrist_decision(self, event, card, policy, project=None):
+            with mock.patch.object(crc, "ask_watch", self.ask_watch):
+                return crc.wrist_decision(event, card, policy, project=project)
 
         def ask_watch(self, card, policy, project=None):
             self.asked_the_watch = True
@@ -17400,7 +17425,6 @@ class TestTheWristAnswersAHeadlessSend:
         path = plans / "fuzzy-allen.md"
         path.write_text("# Move the bridge\n\n- Step one\n- Step two\n")
         fake = self._Fake("answer", answer=crc.PLAN_MANUAL)
-        fake.wrist_card = crc.wrist_card
         out = wpt.decide("ExitPlanMode", {"planFilePath": str(path)}, crc=fake)
         assert fake.card["plan_card"]
         assert fake.card["headline"] == "Plan: Move the bridge"
@@ -17423,7 +17447,6 @@ class TestTheWristAnswersAHeadlessSend:
         if "planFilePath" in tool_input:
             tool_input = {"planFilePath": str(tmp_path / "elsewhere.md")}
         fake = self._Fake("deny")
-        fake.wrist_card = crc.wrist_card
         out = wpt.decide("ExitPlanMode", tool_input, crc=fake)
         assert fake.asked_the_watch
         assert fake.card["headline"] == "Claude has a plan"
@@ -17441,7 +17464,7 @@ class TestTheWristAnswersAHeadlessSend:
     def test_shadow_mode_never_auto_allows_here_either(self):
         """The hook allows nothing in shadow mode; this applied the
         threshold whatever the mode said."""
-        fake = self._Fake("deny", risk=crc.Risk.SAFE)
+        fake = self._Fake("deny")
         fake.policy_extra = {"auto_allow_at_or_below": "LOW", "mode": "shadow"}
         out = wpt.decide("Bash", {"command": "ls"}, crc=fake)
         assert fake.asked_the_watch and out["behavior"] == "deny"
@@ -17462,7 +17485,7 @@ class TestTheWristAnswersAHeadlessSend:
     def test_a_tool_input_that_is_not_an_object_is_denied(self, tool_input):
         # Read as {}, it was judged as an empty call, which a threshold
         # could allow (2026-10-24 review).
-        fake = self._Fake("allow", risk=crc.Risk.SAFE)
+        fake = self._Fake("allow")
         fake.policy_extra = {"auto_allow_at_or_below": "LOW", "mode": "enforce"}
         out = wpt.decide("Bash", tool_input, crc=fake)
         assert out["behavior"] == "deny" and not fake.asked_the_watch
@@ -17473,7 +17496,7 @@ class TestTheWristAnswersAHeadlessSend:
         turned an empty string, list, zero or null into {} before the
         object check, so only a *truthy* wrong shape was refused and
         `{"input": ""}` was allowed at a LOW threshold (2026-10-25 review)."""
-        fake = self._Fake("allow", risk=crc.Risk.SAFE)
+        fake = self._Fake("allow")
         fake.policy_extra = {"auto_allow_at_or_below": "LOW", "mode": "enforce"}
         reply = wpt.handle({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
                             "params": {"name": "approve", "arguments": {
@@ -17483,7 +17506,7 @@ class TestTheWristAnswersAHeadlessSend:
         assert not fake.asked and not fake.asked_the_watch
 
     def test_a_missing_tool_input_is_denied(self):
-        fake = self._Fake("allow", risk=crc.Risk.SAFE)
+        fake = self._Fake("allow")
         fake.policy_extra = {"auto_allow_at_or_below": "LOW", "mode": "enforce"}
         reply = wpt.handle({"jsonrpc": "2.0", "id": 8, "method": "tools/call",
                             "params": {"name": "approve", "arguments": {"tool_name": "Read"}}},
@@ -17492,7 +17515,7 @@ class TestTheWristAnswersAHeadlessSend:
         assert decision["behavior"] == "deny", decision
 
     def test_the_other_spelling_of_the_input_still_works(self):
-        fake = self._Fake("allow", risk=crc.Risk.SAFE)
+        fake = self._Fake("allow")
         fake.policy_extra = {"auto_allow_at_or_below": "LOW", "mode": "enforce"}
         reply = wpt.handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
                             "params": {"name": "approve", "arguments": {
@@ -17502,12 +17525,12 @@ class TestTheWristAnswersAHeadlessSend:
         assert decision["behavior"] == "allow", decision
         assert fake.asked[0]["tool_input"] == {"file_path": "a.txt"}
 
-    def test_reading_the_wrists_answer_cannot_raise(self):
+    def test_reading_the_wrists_answer_cannot_raise(self, monkeypatch):
         fake = self._Fake("answer", answer=crc.PLAN_ACCEPT_EDITS)
 
         def broken(*args, **kwargs):
             raise RuntimeError("boom")
-        fake.plan_decision = broken
+        monkeypatch.setattr(crc, "plan_decision", broken)
         out = wpt.decide("ExitPlanMode", {"plan": "x"}, crc=fake)
         assert out["behavior"] == "deny" and "boom" in out["message"]
 
@@ -17548,14 +17571,146 @@ class TestTheWristAnswersAHeadlessSend:
         """A wrist asked about every `ls` stops reading the cards. With a
         raised threshold the harmless ones are answered here, exactly as
         the hook answers them at the keyboard — and CRITICAL never is."""
-        fake = self._Fake("deny", risk=crc.Risk.SAFE)  # the wrist would say no
+        fake = self._Fake("deny")  # the wrist would say no
         fake.policy_extra = {"auto_allow_at_or_below": "LOW"}
         out = wpt.decide("Bash", {"command": "ls"}, crc=fake)
         assert out["behavior"] == "allow", "a SAFE call under the threshold never travels"
         assert fake.asked_the_watch is False
 
+    @pytest.mark.parametrize("rules, tool, tool_input, asked", [
+        ({"ask": ["Bash(ls:*)"]}, "Bash", {"command": "ls"}, True),
+        ({"ask": ["Bash(ls:*)"]}, "Bash", {"command": "pwd && ls"}, True),
+        ({"deny": ["Read(~/Documents/**)"]}, "Read", {"file_path": "/opt/a.md"}, True),
+        ({"ask": ["Bash(npm:*)"]}, "Bash", {"command": "ls"}, False),
+        ({}, "Bash", {"command": "ls"}, False)])
+    @pytest.mark.parametrize("where", ["user", "project"])
+    def test_the_users_own_ask_rule_reaches_the_wrist_whatever_the_threshold(
+            self, monkeypatch, tmp_path, rules, tool, tool_input, asked, where):
+        """The hook asks when the user's own ask or deny rule names a call
+        --quiet would allow (2026-11-22b review). A run sent from the watch
+        allowed it without asking (2026-12-16 tech-debt review)."""
+        user, project = tmp_path / "user.json", tmp_path / "project"
+        (project / ".claude").mkdir(parents=True)
+        path = user if where == "user" else project / ".claude" / "settings.json"
+        path.write_text(json.dumps({"permissions": rules}), encoding="utf-8")
+        monkeypatch.setenv("CLAUDE_SETTINGS_PATH", str(user))
+        cards = []
+        policy = dict(crc.DEFAULT_POLICY, relay="http://127.0.0.1:9",
+                      mode="enforce", auto_allow_at_or_below="LOW")
+        monkeypatch.setattr(crc, "load_policy", lambda *a, **k: policy)
+        monkeypatch.setattr(crc, "ask_watch",
+                            lambda card, policy, project=None: cards.append(card) or ("deny", None))
+        out = wpt.decide(tool, tool_input, crc=crc, cwd=str(project))
+        assert bool(cards) is asked
+        assert out["behavior"] == ("deny" if asked else "allow")
+        # The hook, asked the same, decides the same.
+        hook = crc.build_response({"tool_name": tool, "tool_input": tool_input,
+                                   "cwd": str(project)}, policy)[1]
+        assert (hook["effective"] == "escalate") is asked
+
+    # One request of each kind a run can stop on, and the wrist's answers
+    # to it. Both roads, the hook and this tool, must treat them the same
+    # (#848): the copies had drifted apart four times by 2026-12-16.
+    REQUESTS = {
+        "harmless": ("Bash", {"command": "ls"}),
+        "described": ("Bash", {"command": "npm test", "description": "Run the tests"}),
+        "dangerous": ("Bash", {"command": "git push --force origin main"}),
+        "write": ("Write", {"file_path": "/opt/app/a.py", "content": "x = 1\n"}),
+        "edit": ("Edit", {"file_path": "~/.ssh/config", "old_string": "a", "new_string": "b"}),
+        "mcp": ("mcp__github__create_pull_request", {"title": "A title", "repo": "acme"}),
+        "plan": ("ExitPlanMode", {"plan": "# Move it\n\n- one\n- two\n"}),
+        "question": ("AskUserQuestion", {"questions": [
+            {"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]}]}),
+    }
+
+    def _both_roads(self, monkeypatch, tmp_path, tool, tool_input, answer, **policy_extra):
+        """The same request through the hook and through this tool, with the
+        same answer from the wrist. Returns, for each, the cards shown, the
+        project named with them, and the decision."""
+        import io
+        monkeypatch.setenv("CLAUDE_SETTINGS_PATH", str(tmp_path / "none.json"))
+        policy = dict(crc.DEFAULT_POLICY, relay="http://127.0.0.1:9", mode="enforce",
+                      audit_log=str(tmp_path / "audit.jsonl"), **policy_extra)
+        monkeypatch.setattr(crc, "load_policy", lambda *a, **k: dict(policy))
+        monkeypatch.setattr(crc, "phone_would_auto_allow", lambda *a, **k: False)
+        project = tmp_path / "acme"
+        project.mkdir(exist_ok=True)
+        shown = []
+        monkeypatch.setattr(crc, "ask_watch", lambda card, policy, project=None:
+                            shown.append((card, project)) or answer)
+        out = io.StringIO()
+        crc.run_hook(stdin=io.StringIO(json.dumps({
+            "hook_event_name": "PermissionRequest", "tool_name": tool,
+            "tool_input": tool_input, "cwd": str(project)})), stdout=out)
+        hook = list(shown), json.loads(out.getvalue())["hookSpecificOutput"].get("decision")
+        del shown[:]
+        wrist = wpt.decide(tool, tool_input, crc=crc, cwd=str(project))
+        return hook, (list(shown), wrist)
+
+    @pytest.mark.parametrize("kind", sorted(REQUESTS))
+    def test_both_roads_show_the_same_card(self, monkeypatch, tmp_path, kind):
+        tool, tool_input = self.REQUESTS[kind]
+        hook, wrist = self._both_roads(monkeypatch, tmp_path, tool, tool_input, ("deny", None))
+        assert len(hook[0]) == 1, "the hook asked the wrist once"
+        assert wrist[0] == hook[0]
+        assert wrist[0][0][1] == "acme", "the card names the project it is for"
+
+    @pytest.mark.parametrize("answer", ["allow", "deny", "dont_ask", "answer"])
+    @pytest.mark.parametrize("kind", sorted(REQUESTS))
+    def test_both_roads_read_the_same_answer_alike(self, monkeypatch, tmp_path, kind, answer):
+        tool, tool_input = self.REQUESTS[kind]
+        chosen = {"plan": crc.PLAN_ACCEPT_EDITS, "question": "B"}.get(kind, "Use yarn instead")
+        hook, wrist = self._both_roads(monkeypatch, tmp_path, tool, tool_input,
+                                       (answer, chosen if answer == "answer" else None))
+        if hook[1] is None:
+            # The hook leaves it with the terminal; here there is none.
+            assert wrist[1]["behavior"] == "deny" and "watch" in wrist[1]["message"]
+            return
+        # A permission-prompt tool's allow must carry the input it allows;
+        # the hook's may leave it out. That is the one difference.
+        expected = dict(hook[1])
+        if expected["behavior"] == "allow":
+            expected.setdefault("updatedInput", tool_input)
+        assert wrist[1] == expected
+
+    def test_both_roads_answer_changes_to_a_plan_alike(self, monkeypatch, tmp_path):
+        hook, wrist = self._both_roads(monkeypatch, tmp_path, *self.REQUESTS["plan"],
+                                       answer=("answer", crc.PLAN_EDITS + " smaller steps"))
+        assert hook[1]["behavior"] == "deny" and "smaller steps" in hook[1]["message"]
+        assert wrist[1] == hook[1]
+
+    def test_a_run_from_the_wrist_never_offers_dont_ask_again(self, monkeypatch, tmp_path):
+        """Claude Code hands this tool no suggestions, so no card may offer
+        a lasting yes, and one that arrives anyway allows this once."""
+        _hook, wrist = self._both_roads(monkeypatch, tmp_path, "Bash", {"command": "npm test"},
+                                        ("dont_ask", None))
+        card = wrist[0][0][0]
+        assert card["can_always"] is False and "always_label" not in card
+        assert wrist[1] == {"behavior": "allow", "updatedInput": {"command": "npm test"}}
+
+    @pytest.mark.parametrize("kind", sorted(REQUESTS))
+    def test_silence_is_a_no_here_and_a_question_at_the_terminal(
+            self, monkeypatch, tmp_path, kind):
+        hook, wrist = self._both_roads(monkeypatch, tmp_path, *self.REQUESTS[kind],
+                                       answer=("none", None))
+        assert hook[1] is None
+        assert wrist[1]["behavior"] == "deny" and "did not answer" in wrist[1]["message"]
+
+    def test_a_plan_row_never_offered_is_refused_here(self, monkeypatch, tmp_path):
+        hook, wrist = self._both_roads(monkeypatch, tmp_path, *self.REQUESTS["plan"],
+                                       answer=("answer", crc.PLAN_AUTO))
+        assert hook[1] is None
+        assert wrist[1]["behavior"] == "deny" and "not offer" in wrist[1]["message"]
+
+    @pytest.mark.parametrize("mode", ["enforce", "shadow"])
+    def test_a_policy_that_blocks_critical_never_reaches_the_wrist(self, mode):
+        fake = self._Fake("allow")
+        fake.policy_extra = {"critical_action": "deny", "mode": mode}
+        out = wpt.decide("Bash", {"command": "git push --force origin main"}, crc=fake)
+        assert out["behavior"] == "deny" and not fake.asked_the_watch
+
     def test_critical_still_reaches_the_wrist_whatever_the_threshold(self):
-        fake = self._Fake("allow", risk=crc.Risk.CRITICAL)
+        fake = self._Fake("allow")
         fake.policy_extra = {"auto_allow_at_or_below": "CRITICAL"}
         out = wpt.decide("Bash", {"command": "git push --force origin main"}, crc=fake)
         assert fake.asked_the_watch is True
@@ -19316,7 +19471,7 @@ class TestTheRelayRefusesASimulator:
         monkeypatch.setattr(watch_relay, "start_signin",
                             lambda agent, **k: ran.append("signin") or {"ok": True, "status": "opened"})
         monkeypatch.setattr(watch_relay, "start_repair",
-                            lambda: ran.append("repair") or (200, {"ok": True}))
+                            lambda key, queue: ran.append("repair") or (200, {"ok": True}))
         allow = getattr(request, "param", False)
         server, _ = watch_relay.serve(port=0, auth=_known_watch(fresh_auth),
                                       allow_simulator=allow)
@@ -21653,6 +21808,37 @@ class TestTheInstallerEndsWithTheNextSteps:
         assert (tail.index("Next: open Tapproval") < tail.index("After that:")
                 < tail.index("Trust all") < tail.index("Claude Code: your next session sends"))
         assert text.index("$HadCodex = ") < text.index("--install --watch")
+
+
+class TestTheGuideSaysHowTheInstallingSessionJoinsIn:
+    """The guide told everyone the session they installed from stays silent.
+    After /reload-plugins that same session's question reached Tapproval, in
+    a rehearsed install against an isolated relay (2026-12-16)."""
+
+    def _guide(self, name):
+        # Mirrored to the top of the public repository, under helper/ here.
+        for parts in (("helper", name), (name,)):
+            path = os.path.join(_ROOT, *parts)
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8") as handle:
+                    return " ".join(handle.read().split())
+        pytest.skip(name + " not in this layout")
+
+    @pytest.mark.parametrize("name", ["README.md", "INSTALL.md"])
+    def test_it_names_the_command(self, name):
+        assert "/reload-plugins" in self._guide(name)
+
+    def test_it_no_longer_says_that_session_cannot(self):
+        text = self._guide("INSTALL.md")
+        assert "the session you installed from does not" not in text
+        assert "this one does not" not in text
+
+    def test_an_agent_in_a_sandbox_is_told_to_ask_first(self):
+        """Codex ran the installer inside its sandbox, could not reach the
+        internet and gave up, in two of three rehearsals (2026-12-16). Told
+        to ask for permission first, it installed every time."""
+        text = self._guide("INSTALL.md")
+        assert "Ask for permission to run it outside your sandbox" in text
 
 
 class TestTheBetaIsOfferedWherePeopleAlreadyAre:
@@ -24380,6 +24566,47 @@ class TestTheReportingItselfIsChecked:
                   "port", "signin", "signin_codex", "signin_expiring", "stuck", "tunnel",
                   "unsigned", "unverifiable", "update"}
 
+    # A trouble the wrist shows and cannot fix, each with its reason. Any
+    # other carries a Repair button, or Sign in (2026-12-17, the owner: the
+    # same for Claude Code and Codex).
+    NO_REPAIR = {
+        "signin": "Sign in is its button", "signin_codex": "Sign in is its button",
+        "signin_expiring": "a notice, days ahead", "codex": "Codex asks for trust only on the computer",
+        "bonjour": "the relay tries again by itself", "port": "another program holds the port",
+        "no_tls": "openssl is missing there", "crash": "over once it happened",
+        "pairing": "a click on the computer is the safeguard",
+        "unsigned": "a person must look", "unverifiable": "git or ssh-keygen is missing there",
+        "update": "in hand", "outdated": "the wearer turned updates off",
+        "helper": "needs a reinstall", "dashboard": "needs a reinstall",
+        "bridge": "macOS starts the bridge", "bridge_install": "tried again by itself",
+        "bridge_saves": "iCloud's own trouble", "icloud_off": "an Apple Account setting",
+        "login_item_off": "a System Settings switch",
+    }
+
+    def test_every_trouble_has_a_button_or_a_reason_it_cannot(self):
+        offered = set()
+        for node in ast.walk(self._module_source("watch_relay.py")):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == "note_condition" and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and any(word.arg == "repair" for word in node.keywords)):
+                offered.add(node.args[0].value)
+        assert offered == self.VOCABULARY - set(self.NO_REPAIR), (
+            offered ^ (self.VOCABULARY - set(self.NO_REPAIR)))
+        assert {"claude", "codex_sync", "codex_shared_service"} <= offered, "both agents"
+
+    def test_repair_looks_for_claude_code_again(self, monkeypatch):
+        answer = [False]
+        monkeypatch.setattr(watch_relay, "ensure_claude_on_path", lambda: answer[0])
+        watch_relay.note_condition("claude", "gone", repair="gone")
+        try:
+            status, reply = watch_relay.start_repair("claude")
+            assert (status, reply["ok"]) == (200, False) and "Claude Code" in reply["error"]
+            answer[0] = True
+            assert watch_relay.start_repair("claude") == (200, {"ok": True, "status": "fine"})
+        finally:
+            watch_relay.clear_condition("claude")
+
     @staticmethod
     def _module_source(name):
         with open(os.path.join(_ROOT, name), encoding="utf-8") as handle:
@@ -24850,8 +25077,8 @@ class TestSilentFailuresStayLoud:
             listed = relay_call(base + "/health", token="devicetoken")[1]["conditions"]
             return [c for c in listed if c["key"] == "stuck"]
 
-        def tap(token="devicetoken"):
-            return relay_call(base + "/repair", token=token, method="POST", body={})
+        def tap(token="devicetoken", **body):
+            return relay_call(base + "/repair", token=token, method="POST", body=body)
         try:
             assert tap() == (200, {"ok": True, "status": "fine"})
             assert "repair" not in say("/admin/update-stuck")[0]
@@ -24866,7 +25093,19 @@ class TestSilentFailuresStayLoud:
             assert "internet" in say("/admin/repair-offline")[0]["repair"]
             assert "repair" not in say("/admin/repair-failed")[0], "a second try would fail too"
             assert say("/admin/update-unstuck") == []
+            # The watch names the row it was tapped on (2026-12-17).
+            watch_relay.LIMITS.reset()
+            monkeypatch.setattr(watch_relay, "_repair_codex",
+                                lambda key, queue: started.append((key, queue)))
+            assert tap(key="codex_sync")[1]["status"] == "fine", "nothing is wrong with Codex"
+            watch_relay.note_condition("codex_sync", "gone", repair="gone")
+            assert tap(key="codex_sync") == (200, {"ok": True, "status": "repairing"})
+            _wait_until(lambda: len(started) == 2, what="the Codex repair")
+            assert started[-1] == ("codex_sync", _queue)
+            assert tap(key=["codex_sync"])[0] == 200, "a key of no known kind starts nothing"
+            assert len(started) == 2
         finally:
+            watch_relay.clear_condition("codex_sync")
             server.shutdown()
             server.server_close()
 
@@ -28001,7 +28240,7 @@ class TestTheFirstAnswerIsFinal:
         why its plan stopped (2026-11-01 review). Pinned here: the deny,
         and the sentence that says what happened."""
         fake = TestTheWristAnswersAHeadlessSend._Fake("answer", answer=said)
-        monkeypatch.setattr(fake, "auto_mode_seen", lambda event: auto_mode)
+        monkeypatch.setattr(crc, "auto_mode_seen", lambda event: auto_mode)
         out = wpt.decide("ExitPlanMode", {"plan": "x"}, crc=fake)
         assert said not in fake.card["options"], "the card must not have offered it"
         assert out == {"behavior": "deny",

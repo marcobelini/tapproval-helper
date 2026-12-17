@@ -618,8 +618,22 @@ class _RpcError(OSError):
                          "Codex did not accept %s" % method)
 
 
+class _NoAnswer(_RpcError):
+    """Codex did not reply in time: neither a refusal nor a lost connection."""
+
+
+def stored_thread(thread_id):
+    """What Codex has on record about a chat, None when it never kept one.
+    Raises OSError when that cannot be read."""
+    from codex_sessions import stored_thread as read
+    return read(thread_id)
+
+
 class ApprovalSync:
     """One local Codex connection, with Codex as the authority for resolution."""
+
+    ANSWER_SECONDS = 3          # how long one question waits for Codex
+    SILENT_AGAIN_SECONDS = 30   # how long a chat that did not answer is left alone
 
     def __init__(self, queue, connect=None, card_title=None, status=None, socket_path=None,
                  ownership_guard=None, keep_open=False):
@@ -641,6 +655,7 @@ class ApprovalSync:
         self._attached = set()
         self._failed_attachments = set()
         self._seen_loaded = set()
+        self._silent = {}       # chat -> (when to ask it again, whether to say so)
         self._titles = {}
         self._generations = {}
         self._pending = {}
@@ -709,6 +724,7 @@ class ApprovalSync:
             if instance != self._instance:
                 self._finished.clear()
                 self._seen_loaded.clear()
+                self._silent.clear()
                 self._titles.clear()
                 self._instance = instance
             self._socket = sock
@@ -773,6 +789,7 @@ class ApprovalSync:
                         self._finish_thread(sid)
                 self._seen_loaded = loaded | (self._seen_loaded & self._failed_attachments)
                 self._titles = {sid: title for sid, title in self._titles.items() if sid in loaded}
+                self._silent = {sid: kept for sid, kept in self._silent.items() if sid in loaded}
             for sid in loaded:
                 with self._lock:
                     attached = sid in self._attached
@@ -783,7 +800,15 @@ class ApprovalSync:
                                              "ownership", thread_id=sid)
                         return
                     continue
-                info = self._rpc("thread/read", {"threadId": sid, "includeTurns": False})
+                if self._is_silent(sid):
+                    continue
+                try:
+                    info = self._rpc("thread/read", {"threadId": sid, "includeTurns": False})
+                except _NoAnswer:
+                    self._note_silent(sid)
+                    continue
+                with self._lock:
+                    was_silent = self._silent.pop(sid, None) is not None
                 self._remember_title(sid, info)
                 thread = info.get("thread") if isinstance(info, dict) else None
                 status = thread.get("status") if isinstance(thread, dict) else None
@@ -802,6 +827,9 @@ class ApprovalSync:
                         return
                     if not self.attach(sid):
                         return  # attach already reported failure; do not clear it
+                elif was_silent:
+                    with self._lock:
+                        self._failed_attachments.discard(sid)
             with self._lock:
                 for sid in self._attached - loaded:
                     self._finish_thread(sid)
@@ -810,7 +838,11 @@ class ApprovalSync:
                 # the whole poll, with the same connection still available.
                 if self._socket is None:
                     raise OSError("Codex disconnected during reconciliation")
-                if not self._stop.is_set() and not self._failed_attachments:
+                quiet = next((sid for sid, (_again, said) in self._silent.items() if said), None)
+                if quiet is not None:
+                    self._report_failure(OSError("Thread is not answering on this Codex server"),
+                                         "observe", thread_id=quiet)
+                elif not self._stop.is_set() and not self._failed_attachments:
                     self.last_error = None
                     self._last_diagnostic = None
                     if self._healthy is not True:
@@ -850,6 +882,38 @@ class ApprovalSync:
             # in that second was lost (2026-11-21 review).
             self._finished.popitem(last=False)
 
+    def _is_silent(self, thread_id):
+        """Whether this chat did not answer a moment ago: asking it at every
+        look would hold up the chats that do."""
+        with self._lock:
+            kept = self._silent.get(thread_id)
+        return kept is not None and time.monotonic() < kept[0]
+
+    def _note_silent(self, thread_id):
+        """One chat did not answer. Only that chat is in doubt, once Codex
+        itself is seen to answer: on 2026-12-17 a chat nobody had ever used
+        went silent, and dropping the connection for it kept every other
+        chat's approvals off the watch. Raises when Codex is silent too.
+
+        A chat Codex never put on record has had no message, so it has
+        nothing to ask and the watch is not told. One whose record cannot be
+        read is told: never assumed empty."""
+        for _page in self._loaded_pages(self._rpc):
+            pass
+        try:
+            record = stored_thread(thread_id)
+            say = record is not None
+        except OSError:
+            record, say = None, True
+        if record and thread_id not in self._titles:
+            self._remember_title(thread_id, {"thread": {"id": thread_id, "name": record.get("name")}})
+        with self._lock:
+            first = thread_id not in self._silent
+            self._silent[thread_id] = (time.monotonic() + self.SILENT_AGAIN_SECONDS, say)
+        if first:
+            print("codex observer: one chat does not answer (%s); the others carry on"
+                  % ("in use" if say else "never used"), file=sys.stderr)
+
     def _finish_thread(self, thread_id):
         self._titles.pop(thread_id, None)
         for key in list(self._pending):
@@ -875,7 +939,8 @@ class ApprovalSync:
             self._items = {key: item for key, item in self._items.items() if key[0] != thread_id}
             self._failed_attachments.add(thread_id)
 
-    def _rpc(self, method, params, timeout=3):
+    def _rpc(self, method, params, timeout=None):
+        timeout = self.ANSWER_SECONDS if timeout is None else timeout
         with self._lock:
             self._sequence += 1
             request_id = "tapproval-%d" % self._sequence
@@ -886,7 +951,9 @@ class ApprovalSync:
             if sock is None:
                 raise OSError("Codex disconnected")
             sock.send({"id": request_id, "method": method, "params": params})
-            if not done.wait(timeout) or "result" not in result:
+            if not done.wait(timeout):
+                raise _NoAnswer(method, None)
+            if "result" not in result:
                 raise _RpcError(method, result.get("error"))
             return result["result"]
         finally:
@@ -911,6 +978,8 @@ class ApprovalSync:
                         self._generations[thread_id] += 1
                         self._failed_attachments.discard(thread_id)
                         return True
+                if approval is None and self._is_silent(thread_id):
+                    return False        # a retry, not a hook: leave it be
                 self._ensure_connection()
                 for data in self._loaded_pages(self._rpc):
                     if thread_id in data:
@@ -938,6 +1007,17 @@ class ApprovalSync:
                     self._failed_attachments.discard(thread_id)
                 return True
             except (OSError, ValueError, EOFError, TypeError, KeyError, AttributeError) as error:
+                if isinstance(error, _NoAnswer) and error.method == "thread/resume":
+                    try:
+                        self._note_silent(thread_id)
+                    except (OSError, ValueError, EOFError):
+                        pass            # Codex itself: the whole link, below
+                    else:
+                        self._suspend_thread(thread_id)
+                        self._report_failure(
+                            OSError("Thread is not answering on this Codex server"),
+                            "attach", thread_id=thread_id)
+                        return False
                 self.close()
                 self._failed_attachments.add(thread_id)
                 affected = (thread_id if isinstance(error, _RpcError)
@@ -967,6 +1047,7 @@ class ApprovalSync:
             with self._lock:
                 sock = self._socket
                 if (sock is None or self._stop.is_set() or thread_id in self._attached
+                        or self._is_silent(thread_id)
                         or any(key[0] == thread_id for key in self._pending)):
                     return False
             try:
@@ -1512,6 +1593,7 @@ class ApprovalHub:
                 with sync._lock:
                     sync.close()
                     sync._failed_attachments.clear()
+                    sync._silent.clear()
                     sync._healthy = None
 
     def _poll_once(self):

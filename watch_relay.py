@@ -1464,11 +1464,29 @@ def _put_on_release(here, commit):
     return ""
 
 
-def start_repair():
+# What Repair can put right, by condition, the same for both agents
+# (2026-12-17). A watch from before sends no key: it only knows "stuck".
+def start_repair(key="stuck", queue=None):
     """The wrist asked for a repair: (status, answer). Only where the relay
     has just said one can help, so the route is no way to move a helper
-    that is fine."""
-    if not any(c["key"] == "stuck" and c.get("repair") for c in conditions()):
+    that is fine. What came of it is the condition itself, gone or with
+    other words; only a repair done on the spot answers here."""
+    if not any(c["key"] == key and c.get("repair") for c in conditions()):
+        return 200, {"ok": True, "status": "fine"}
+    if key == "claude":
+        if ensure_claude_on_path():
+            return 200, {"ok": True, "status": "fine"}
+        return 200, {"ok": False, "error": "Claude Code still is not there. "
+                     "Open it once on your computer, then try again."}
+    if key == "tunnel":
+        _TUNNEL_ASKED.set()
+        print("relay: reopening the away address, asked from the watch", file=sys.stderr)
+        return 200, {"ok": True, "status": "repairing"}
+    if key in _CODEX_REPAIRS:
+        if queue is None or not _start_codex_repair(key, queue):
+            return 500, {"error": "Your computer could not start the repair."}
+        return 200, {"ok": True, "status": "repairing"}
+    if key != "stuck":
         return 200, {"ok": True, "status": "fine"}
     failed = _spawn_detached(
         [sys.executable, os.path.abspath(__file__), "--repair"], RELAY_LOG)
@@ -1477,6 +1495,86 @@ def start_repair():
         return 500, {"error": "Your computer could not start the repair."}
     print("relay: repairing the helper, asked from the watch", file=sys.stderr)
     return 200, {"ok": True, "status": "repairing"}
+
+
+_CODEX_REPAIRS = ("codex_sync", "codex_sessions", "codex_shared_service")
+_CODEX_REPAIRING = threading.Lock()
+CODEX_REPAIR_SECONDS = 45.0     # all its tries together
+
+
+def _start_codex_repair(key, queue):
+    """Repair Codex's link in the background. One at a time: a second tap
+    joins the one at work. False when it could not start."""
+    if not _CODEX_REPAIRING.acquire(blocking=False):
+        return True
+
+    def work():
+        try:
+            _repair_codex(key, queue)
+        finally:
+            _CODEX_REPAIRING.release()
+    try:
+        threading.Thread(target=work, name="codex-repair", daemon=True).start()
+    except RuntimeError as error:
+        _CODEX_REPAIRING.release()
+        print("relay: the Codex repair could not start (%s)" % error, file=sys.stderr)
+        return False
+    print("relay: repairing the link to Codex, asked from the watch", file=sys.stderr)
+    return True
+
+
+def _repair_codex(key, queue, seconds=None):
+    """Start Codex's background service if it is not running, then link to
+    every chat afresh. Never raises.
+
+    It never restarts a Codex that runs. On 2026-12-17 that took a minute
+    on the owner's Mac, and the ChatGPT app, finding nobody there, went on
+    with an engine of its own, whose chats cannot ask on the watch at all:
+    a repair that looked like it worked and cost more than the fault."""
+    said = "Codex is still not reachable. Open Codex on your computer."
+    end = time.monotonic() + (CODEX_REPAIR_SECONDS if seconds is None else seconds)
+    try:
+        from codex_talk import ensure_shared_service
+        ensure_shared_service()
+        clear_condition("codex_shared_service")
+        sync = codex_approval_sync(queue)
+        result = sync.reconnect()
+        while (not result.get("ok") and result.get("reason") == sync.RECONNECT_WAITING
+               and time.monotonic() < end):
+            result = sync.reconnect()
+        if key == "codex_sessions":
+            from codex_sessions import catalog_reread
+            if catalog_reread() == "ready":
+                clear_condition("codex_sessions")
+                print("relay: the Codex repair worked", file=sys.stderr)
+                return
+        elif result.get("ok"):
+            if key == "codex_sync":
+                clear_condition("codex_sync")
+            print("relay: the Codex repair worked", file=sys.stderr)
+            return
+        elif key == "codex_shared_service":
+            return                      # the service runs; codex_sync says the rest
+        elif codex_sync_is_one_chat(sync.last_error):
+            said = ("One Codex chat still does not answer. Quit Codex on your "
+                    "computer and open it again.")
+    except Exception as error:  # noqa: BLE001 — never raises, see above
+        print("relay: the Codex repair failed (%s)" % type(error).__name__, file=sys.stderr)
+    print("relay: the Codex repair did not work", file=sys.stderr)
+    _note_codex_repair(key, said)
+
+
+def _note_codex_repair(key, said):
+    """What a Codex repair that did not work leaves on the wrist: other
+    words than before, so the watch knows it is over, and another try."""
+    if any(c["key"] == key and c["detail"].startswith(said) for c in conditions()):
+        said = "Tried again. " + said       # a second failure is news too
+    if key == "codex_sync":
+        note_condition("codex_sync", said, repair=said)
+    elif key == "codex_sessions":
+        note_condition("codex_sessions", said, repair=said)
+    else:
+        note_condition("codex_shared_service", said, repair=said)
 
 
 # How long a finished repair waits for the cards to be answered before it
@@ -2314,8 +2412,11 @@ def check_dashboard_is_loaded():
 def _codex_catalog_status(status):
     """Catalog visibility and native approvals have independent health."""
     if status == "unavailable":
-        note_condition("codex_sessions", "Codex's chat list could not be read on your "
-                       "computer. Opening Codex there usually brings it back.")
+        if not any(c["key"] == "codex_sessions" for c in conditions()):
+            # Once: a repair's own words are not talked over by the next look.
+            note_condition("codex_sessions", "Codex's chat list could not be read on your "
+                           "computer. Opening Codex there usually brings it back.",
+                           repair="Codex's chat list could not be read on your computer.")
     elif status == "ready":
         clear_condition("codex_sessions")
 
@@ -2333,26 +2434,32 @@ def codex_sync_is_one_chat(error):
     return isinstance(error, str) and error.startswith(_CODEX_ONE_CHAT)
 
 
-def _codex_sync_status(error):
+def _codex_sync_status(error, scope=None, title=None):
     """The wrist's words for the approval link. One chat that cannot be
-    linked is said as one chat: on 2026-11-19 a single chat's failure told
-    the owner all of Codex's approvals were gone, for six hours, and the
-    log never said why."""
-    one_chat = codex_sync_is_one_chat(error)
+    linked is said as one chat, by its own name when it has one: on
+    2026-11-19 a single chat's failure told the owner all of Codex's
+    approvals were gone, for six hours, and the log never said why."""
+    one_chat = codex_sync_is_one_chat(error) or (bool(error) and scope == "chat")
     # The hub's own fixed words for a chat; for Codex itself only that it
     # was unreachable (the observer's line beside this one names the kind).
-    reason = None if not error else error if one_chat else "Codex unreachable"
+    reason = (None if not error else error if codex_sync_is_one_chat(error)
+              else "one chat could not be linked" if one_chat else "Codex unreachable")
     if reason and _CODEX_SYNC_SAID[0] != reason:
         print("relay: codex approvals: %s" % reason, file=sys.stderr)
     _CODEX_SYNC_SAID[0] = reason
     if not error:
         clear_condition("codex_sync")
     elif one_chat:
-        note_condition("codex_sync", "One Codex chat can't ask on the watch. "
-                       "Answer it on your computer or iPhone.")
+        name = " ".join(title.split()) if isinstance(title, str) else ""
+        name = name[:39].rstrip() + "\u2026" if len(name) > 40 else name
+        which = "The Codex chat \u201c%s\u201d" % name if name else "One Codex chat"
+        note_condition("codex_sync", which + " can't ask on the watch. "
+                       "Answer it on your computer or iPhone.",
+                       repair=which + " can't ask on the watch.")
     else:
         note_condition("codex_sync", "Codex approvals can't reach the watch right now. "
-                       "Answer on your computer or iPhone until Codex reconnects.")
+                       "Answer on your computer or iPhone until Codex reconnects.",
+                       repair="Codex approvals can't reach the watch right now.")
 
 
 def codex_approval_sync(queue):
@@ -3155,7 +3262,9 @@ def ensure_claude_on_path(environ=None, homes=None):
     note_condition("claude", "Tapproval cannot find Claude Code on your "
                              "computer, so messages from the watch cannot "
                              "be sent. Open Claude Code there once, then try "
-                             "again.")
+                             "again.",
+                   repair="Tapproval cannot find Claude Code on your computer, "
+                          "so messages from the watch cannot be sent.")
     return False
 
 
@@ -5045,7 +5154,9 @@ def start_session(path, text, projects_dir=None, platform=None, agent=None,
                 "Codex's background service is not running, so a session "
                 "started from your watch opens only in Terminal and your "
                 "iPhone cannot open it. Opening Codex once in Terminal on "
-                "your computer starts the service.")
+                "your computer starts the service.",
+                repair="Codex's background service is not running, so your "
+                       "iPhone cannot open a session started from your watch.")
             words = [program] + flags() + chosen + ["--", text]
         else:
             clear_condition("codex_shared_service")
@@ -7117,15 +7228,17 @@ class RelayHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "on": state})
 
     def _post_repair(self, path, query):
-        """The watch's Repair button, under "can no longer update itself".
+        """The watch's Repair button, under any condition that offers one
+        (``key``; an older watch sends none and means the helper's own).
         Starts the repair and answers at once; what came of it is the
         condition itself, gone or with a new sentence."""
-        self._read_json()
+        body = self._read_json()
+        key = body.get("key", "stuck") if isinstance(body, dict) else "stuck"
         who = self._presented() or self.client_address[0]
         if self._over_limit("repair", who, REPAIR_TRIES, REPAIR_WINDOW,
                             "Too many tries. Wait a few minutes."):
             return
-        status, reply = start_repair()
+        status, reply = start_repair(key, self.queue)
         self._send_json(reply, status)
 
     def _post_diagnostic(self, path, query):
@@ -8501,6 +8614,19 @@ TUNNEL_LOG = _home_path("TUNNEL_LOG")
 TUNNEL_ANNOUNCE_WAIT = 60      # seconds for cloudflared to name its address
 
 
+def _own_tunnel_files(port):
+    """A relay on a travel port of its own (a test's) keeps the away
+    address it opens in files of its own. On 2026-12-17 one wrote its
+    address over the owner's, in the home folder they shared."""
+    global TUNNEL_STATE, TUNNEL_LOG
+    if port == TUNNEL_PORT:
+        return
+    own = "-%d" % port
+    if not os.environ.get(_HOME_PATHS["TUNNEL_STATE"][1]):
+        TUNNEL_STATE = own.join(os.path.splitext(TUNNEL_STATE))
+    TUNNEL_LOG = own.join(os.path.splitext(TUNNEL_LOG))
+
+
 def _tunnel_pids(port):
     """Every cloudflared process that forwards to our tunnel port."""
     if _host.is_windows():
@@ -8719,7 +8845,9 @@ def start_tunnel(port, token):
         note_condition(
             "tunnel",
             "Answering from away is not working: the connection closed "
-            "before it opened. Answers still work on your own Wi-Fi.")
+            "before it opened. Answers still work on your own Wi-Fi.",
+            repair="Answering from away is not working. Answers still work "
+                   "on your own Wi-Fi.")
         print("relay: tunnel did not open — see %s" % log_path, file=sys.stderr)
 
     threading.Thread(target=announce, daemon=True).start()
@@ -8862,7 +8990,29 @@ def _stop_tunnel(handle):
         pass
 
 
-def watch_tunnel(handle, port, token, sleep=time.sleep, checks=None):
+# Repair on the watch, under the away address: look now, not in a minute.
+_TUNNEL_ASKED = threading.Event()
+
+
+def _tunnel_pause(seconds):
+    """Wait for the next look at the away address; True when the wearer
+    asked for it."""
+    asked = _TUNNEL_ASKED.wait(seconds)
+    _TUNNEL_ASKED.clear()
+    return asked
+
+
+def _keep_tunnel_record(handle, port):
+    """Write the running tunnel down again when the record is gone or is
+    another Tapproval's: on 2026-12-17 a test relay's address stood in it,
+    so the next restart would have opened a new one and left a watch away
+    from home on the old."""
+    url = (TUNNEL_URL or "").split("/t/")[0]
+    if url and _adoptable_tunnel(port) is None:
+        _remember_tunnel(handle.pid, url, port)
+
+
+def watch_tunnel(handle, port, token, sleep=_tunnel_pause, checks=None):
     """Keep the travel address alive for as long as the relay runs.
 
     Every minute: is cloudflared still running? Every fifth minute: does
@@ -8879,7 +9029,7 @@ def watch_tunnel(handle, port, token, sleep=time.sleep, checks=None):
     while checks is None or done < checks:
         pause = (TUNNEL_CHECK_EVERY if not failures
                  else TUNNEL_BACKOFF[min(failures, len(TUNNEL_BACKOFF)) - 1])
-        sleep(pause)
+        asked = sleep(pause) is True
         done += 1
         if handle is None:
             # It never opened (no cloudflared when the relay started), so
@@ -8900,7 +9050,7 @@ def watch_tunnel(handle, port, token, sleep=time.sleep, checks=None):
                     continue
                 why = "never announced its address"
                 _stop_tunnel(handle)
-            elif done % TUNNEL_PROBE_EVERY:
+            elif done % TUNNEL_PROBE_EVERY and not asked:
                 failures = 0
                 unannounced = 0
                 continue
@@ -8909,6 +9059,7 @@ def watch_tunnel(handle, port, token, sleep=time.sleep, checks=None):
                 failures = 0
                 unannounced = 0
                 clear_condition("tunnel")   # a changed-address notice ends here
+                _keep_tunnel_record(handle, port)
                 continue
             else:
                 why = "no longer answers"
@@ -9482,6 +9633,7 @@ def main(argv=None):
     # One machine-wide key gates every non-local caller, whichever
     # listener they arrive on. First contact from the user's own network
     # fetches it via /pair — pairing is automatic and never broadcast.
+    _own_tunnel_files(args.tunnel_port)
     auth = Auth()
     # A machine that has never paired lights the first-contact window
     # (see Auth.window_open); a paired one is left alone. This used to
