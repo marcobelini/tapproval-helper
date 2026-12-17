@@ -22765,33 +22765,26 @@ class TestCiRunsWhatTheChangeCanBreak:
         run("record", "full")
         assert len((state / "passed-trees").read_text().splitlines()) == 200
 
-    def test_a_one_face_pass_excuses_its_own_kind_and_light_but_never_full(self, tmp_path):
-        """A pull request runs the watch flows on the smallest face only
-        (2026-12-09) and records "full-smallest". That still owes the
-        largest face, so it never excuses a full run; the push to main asks
-        for it by name and runs only the flows that are left."""
+    def test_an_old_one_face_pass_never_excuses_a_full_run(self, tmp_path):
+        """From 2026-12-09 to 2026-12-17 a pull request ran the watch flows
+        on the smallest face only and recorded "full-smallest". The list
+        still holds such lines, and the largest face was never run there."""
         run, state = self._tree_repo(tmp_path)
-        assert run("record", "full-smallest", run_id="70", part="native").returncode == 0
-        assert " native:full-smallest 70 " in (state / "passed-trees").read_text()
-        assert run("check", "full", part="native").returncode == 1, "the largest face is still owed"
-        assert run("check", "full").returncode == 1
-        assert run("check", "full-smallest", part="native").returncode == 0
-        assert run("check", "light", part="native").returncode == 0, "a light run has no flows to owe"
-        run("record", "full", run_id="71", part="native")
-        assert run("check", "full-smallest", part="native").returncode == 0, "a full pass covers it"
+        assert run("record", "full", run_id="70", part="native").returncode == 0
+        passed = state / "passed-trees"
+        passed.write_text(passed.read_text().replace("native:full ", "native:full-smallest "))
+        assert run("check", "full", part="native").returncode == 1
+        assert run("record", "full-smallest", part="native").returncode == 1, "nothing writes it now"
 
-    def test_ci_local_runs_one_face_per_pull_request_and_the_other_at_the_merge(self):
+    def test_ci_local_runs_both_faces_on_a_pull_request_and_nothing_again_at_the_merge(self):
+        """Both faces run side by side, so the second costs under a minute
+        (19.9 against 19.6, 63 runs, 2026-12-17), while a run of its own at
+        the merge took a median of 24 and a place in the line."""
         (local,) = _ci_files("ci-local.sh")
-        pr = local.index("    pull_request:*)")
-        push = local.index("    push:refs/heads/main)")
-        assert "FLOW_FACES=smallest" in local[pr:push] and "RECORD_SCOPE=full-smallest" in local[pr:push]
-        after = local[push:push + 400]
-        assert "./ci-tree-cache.sh check full-smallest native" in after
-        assert "FLOW_FACES=largest" in after and "WHICH=flows" in after
-        # Only native runs of the full scope pick a face; everything else is both.
-        assert 'if [ "$CACHE_PART" = native ] && [ "$SCOPE" != light ]; then' in local
-        assert './ci-tree-cache.sh record "${RECORD_SCOPE:-$SCOPE}" "$CACHE_PART"' in local
-        assert "if wants all native watch purchase flows; then" in local, "the flows still wait their turn"
+        assert "FLOW_FACES" not in local and "RECORD_SCOPE" not in local, "a pull request leaves a face out"
+        assert "WHICH=flows" not in local, "the merge owes a face its pull request could have run"
+        assert "Watch flows (smallest and largest face)" in local
+        assert "if wants all native watch purchase; then" in local, "the flows still wait their turn"
 
     def test_a_native_pass_lets_its_merge_skip_but_never_excuses_everything(self, tmp_path):
         """Whole-repo review, 2026-12-02 (E1): the Mac mini runs `native`,
@@ -22844,7 +22837,7 @@ class TestCiRunsWhatTheChangeCanBreak:
         ask = local.index('./ci-tree-cache.sh check "$SCOPE" "$CACHE_PART"')
         assert ask < local.index("uvx --quiet --python"), "asked before any work"
         assert ('[ -n "$CACHE_PART" ] && [ "${#SKIPPED[@]}" -eq 0 ] '
-                '&& ./ci-tree-cache.sh record "${RECORD_SCOPE:-$SCOPE}" "$CACHE_PART"') in local
+                '&& ./ci-tree-cache.sh record "$SCOPE" "$CACHE_PART"') in local
         # The Mac mini's job runs `native` (tests.yml); `all` and `native`
         # are the two that ask, and nothing else does.
         assert 'all) CACHE_PART=all ;;' in local and 'native) CACHE_PART=native ;;' in local
@@ -23065,9 +23058,8 @@ class TestCiFailsSafeOnWhatItCannotRead:
         the flows and purchase tests went unrun, unremarked."""
         script = open(os.path.join(_ROOT, "ci-local.sh"), encoding="utf-8").read()
         assert '"$SCOPE" = full' not in script
-        # The flows, the purchase tests, and (2026-12-09) which face a
-        # pull request runs.
-        assert script.count('"$SCOPE" != light') == 4
+        # The flows, the purchase tests and the purchase proof.
+        assert script.count('"$SCOPE" != light') == 3
 
     @pytest.mark.private_layout
     def test_a_file_moved_out_of_watchapp_still_counts_as_a_watch_change(self, tmp_path):
@@ -30143,13 +30135,16 @@ class TestOneSimulatorRunAtATimeOnThisMac:
     # no ticket numbers. Now each waiter takes a ticket (the folder
     # "queue"), and the oldest goes next.
 
-    def _waiter(self, tmp_path, pid, what, poll, first=False):
+    def _waiter(self, tmp_path, pid, what, poll, first=False, since=None):
         """A `take` left waiting in the background, once it says it waits."""
         env = dict(os.environ, SIM_TURN_DIR=str(tmp_path / "turn"), SIM_TURN_POLL=str(poll),
                    SIM_TURN_WAIT="60")
         env.pop("SIM_TURN_FIRST", None)
+        env.pop("SIM_TURN_SINCE", None)
         if first:
             env["SIM_TURN_FIRST"] = "1"
+        if since is not None:
+            env["SIM_TURN_SINCE"] = str(since)
         proc = subprocess.Popen(
             ["bash", self.TURN, "take", str(pid), what],
             env=env,
@@ -30211,6 +30206,56 @@ class TestOneSimulatorRunAtATimeOnThisMac:
                 if proc is not None:
                     proc.kill()
                     proc.communicate()
+
+    def test_a_run_is_placed_by_when_it_began_not_by_when_it_was_ready(self, tmp_path):
+        """ci-local.sh asks for its turn only once its Python tests are
+        done, seven to nine minutes in, and a run that came to the Mac
+        meanwhile stood ahead of it. SIM_TURN_SINCE gives its ticket the
+        second it began. The turn is never held while it is not ready."""
+        holder, quick, began_first = (subprocess.Popen(["sleep", "300"]) for _ in range(3))
+        began = int(time.time()) - 400
+        early = late = None
+        try:
+            assert self._turn(tmp_path, "take", holder.pid, "the run that has it").returncode == 0
+            early = self._waiter(tmp_path, quick.pid, "asked first", poll=1)
+            late = self._waiter(tmp_path, began_first.pid, "began first", poll=4, since=began)
+            names = sorted(os.listdir(tmp_path / "turn" / "queue"))
+            assert names[0].startswith("%d." % began), names
+            time.sleep(1.5)
+            self._turn(tmp_path, "give", holder.pid)
+            assert late.wait(timeout=30) == 0
+            assert early.poll() is None, "the run that began later went ahead"
+            self._turn(tmp_path, "give", began_first.pid)
+            assert early.wait(timeout=30) == 0
+        finally:
+            for proc in (early, late, holder, quick, began_first):
+                if proc is not None:
+                    proc.kill()
+                    proc.communicate()
+
+    @pytest.mark.parametrize("since", ["", "0", "000", "soon", "-5", "99999999999"])
+    def test_a_start_time_that_cannot_be_true_is_no_way_to_the_front(self, tmp_path, since):
+        """Number 0 is main's alone (#1513); anything else unreadable, or
+        still to come, stands where it arrived."""
+        holder, waiting = (subprocess.Popen(["sleep", "300"]) for _ in range(2))
+        proc = None
+        before = int(time.time())
+        try:
+            assert self._turn(tmp_path, "take", holder.pid, "the run that has it").returncode == 0
+            proc = self._waiter(tmp_path, waiting.pid, "a run", poll=1, since=since)
+            (name,) = os.listdir(tmp_path / "turn" / "queue")
+            assert before <= int(name.split(".")[0]) <= time.time(), name
+        finally:
+            for one in (proc, holder, waiting):
+                if one is not None:
+                    one.kill()
+                    one.communicate()
+
+    def test_ci_local_says_when_it_began(self):
+        (ci,) = _ci_files("ci-local.sh")
+        assert 'SIM_TURN_SINCE="$BEGAN" WatchApp/sim-turn.sh take $$' in ci
+        assert ci.index("BEGAN=$(date +%s)") < ci.index("uvx --quiet --python"), "noted before any work"
+        assert "export SIM_TURN_SINCE" not in ci, "it would leak into the suite's own tests"
 
     def test_only_a_push_to_main_goes_first(self):
         """The front of the line is main's alone (#1513): a pull request,
