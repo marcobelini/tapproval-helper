@@ -56,6 +56,9 @@ the watch? Open the Watch app on the iPhone and tap **Install** under
 and say yes to what it asks. It installs Tapproval and starts it, so the
 watch can find the computer straight away. You can use both agents.
 
+- **Or press one button:** the
+  [setup page](https://tapproval.thoughtfulsteward.org/setup.html) opens
+  your agent with the request already written.
 - **Or one line in a terminal**, for either agent or both:
 
   ```bash
@@ -82,8 +85,9 @@ card "Tapproval is set up".** It finds the computer and pairs by itself;
 click **Allow** if the computer asks. The card proves your answers reach
 the computer, and it approves nothing else. That's it.
 
-**Then, as you work:** your next Claude Code session sends its questions
-to the wrist, marked by their risk, at home or away. Codex asks you once to
+**Then, as you work:** every new Claude Code session sends its questions
+to the wrist, marked by their risk, at home or away. To use the session you
+installed from as well, type `/reload-plugins` in it. Codex asks you once to
 trust Tapproval's hooks when it next starts: choose **Trust all**.
 
 Every other way to install (Windows, the Codex command line), and updates,

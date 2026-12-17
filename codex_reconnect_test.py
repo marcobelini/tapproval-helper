@@ -1,12 +1,17 @@
 """Reconnect uses a fresh native poll without answering or reconfiguring chats."""
 
+import os
 import queue
+import sqlite3
+import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
+import watch_relay
 from codex_approvals import ApprovalHub, ApprovalSync
+from codex_sessions import stored_thread
 from codex_status_test import NativeWire as StatusWire
 from watch_relay import CardQueue
 
@@ -51,7 +56,7 @@ class NativeWire:
         self.incoming.put(None)
 
 
-class TestReconnect(unittest.TestCase):
+class HubCase(unittest.TestCase):
     def setUp(self):
         self.wires = {'desktop': NativeWire(['target'])}
         self.events = []
@@ -83,6 +88,8 @@ class TestReconnect(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, 'synchronization did not settle')
             threading.Event().wait(.005)
 
+
+class TestReconnect(HubCase):
     def test_idle_failure_recovers_only_after_a_fresh_complete_poll(self):
         self.assertTrue(self.hub.attach('target'))
         old = self.wires['desktop']
@@ -578,6 +585,266 @@ class TestTerminalSharedStart(unittest.TestCase):
         self.assertNotIn('TAPPROVAL_CODEX_REAL_CLI', service)
         self.assertNotIn('CODEX_APP_TOOLS_PIPE_PATH', service)
         self.assertEqual(service['CODEX_CLI_PATH'], str(self.cli.resolve()))
+
+
+class SilentWire(NativeWire):
+    """A Codex where some chats never answer. 2026-12-17: a chat nobody had
+    ever used went silent on the owner's Mac, and every Codex approval
+    stayed off the watch for ten hours."""
+
+    def __init__(self, loaded=()):
+        super().__init__(loaded)
+        self.silent = {'quiet'}
+        self.deaf = False
+
+    def send(self, message):
+        sid = (message.get('params') or {}).get('threadId')
+        if message.get('method') != 'initialize' and (self.deaf or sid in self.silent):
+            self.sent.append(message)
+            return
+        super().send(message)
+
+
+class TestOneSilentChat(HubCase):
+    def setUp(self):
+        super().setUp()
+        for name, value in (('ANSWER_SECONDS', .05), ('SILENT_AGAIN_SECONDS', .05)):
+            change = patch.object(ApprovalSync, name, value)
+            change.start()
+            self.addCleanup(change.stop)
+        self.record = {'name': 'Fix the welcome screen'}
+        stored = patch('codex_approvals.stored_thread', lambda _sid: self.look())
+        stored.start()
+        self.addCleanup(stored.stop)
+        self.wire = self.wires['desktop'] = SilentWire(['asking', 'quiet'])
+        self.wire.statuses['asking'] = {'type': 'active', 'activeFlags': ['waitingOnApproval']}
+        self.wire.replay = [{'id': 7, 'method': 'item/commandExecution/requestApproval',
+                             'params': {'threadId': 'asking', 'turnId': 't', 'itemId': 'i',
+                                        'command': 'npm test', 'cwd': '/tmp/acme'}}]
+        self.said = []
+        self.hub.status = lambda error, scope=None, title=None: self.said.append((error, scope, title))
+
+    def look(self):
+        if isinstance(self.record, Exception):
+            raise self.record
+        return self.record
+
+    def wait_for(self, check, seconds=3):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if check():
+                return True
+            time.sleep(.01)
+        return check()
+
+    def test_another_chats_card_stays_up_on_the_same_connection(self):
+        for _ in range(4):
+            self.hub._poll_once()
+            self.assertTrue(self.wait_for(self.cards.pending))
+        self.assertEqual(self.connections, ['desktop'])
+        self.assertFalse(self.wire.closed)
+
+    def test_a_chat_codex_has_on_record_is_named_as_one_chat(self):
+        self.hub._poll_once()
+        error, scope, title = self.said[-1]
+        self.assertTrue(error.startswith('Thread is not answering'))
+        self.assertEqual((scope, title), ('chat', 'Fix the welcome screen'))
+
+    def test_a_chat_never_used_says_nothing_on_the_watch(self):
+        self.record = None
+        self.assertTrue(self.hub._poll_once())
+        self.assertIsNone(self.hub.last_error)
+
+    def test_a_record_that_cannot_be_read_is_said_not_assumed_empty(self):
+        self.record = OSError('Codex catalog is unavailable')
+        self.hub._poll_once()
+        self.assertEqual(self.said[-1][1:], ('chat', None))
+
+    def test_the_warning_leaves_when_the_chat_answers_again(self):
+        self.hub._poll_once()
+        self.assertTrue(self.hub.last_error)
+        self.wire.silent.clear()
+        time.sleep(.06)
+        self.assertTrue(self.hub._poll_once())
+        self.assertIsNone(self.hub.last_error)
+        self.assertEqual(self.said[-1], (None, None, None))
+
+    def test_a_silent_chat_is_not_asked_again_at_every_look(self):
+        ApprovalSync.SILENT_AGAIN_SECONDS = 60
+        for _ in range(4):
+            self.hub._poll_once()
+        asked = [m for m in self.wire.sent if m.get('method') == 'thread/read'
+                 and m['params']['threadId'] == 'quiet']
+        self.assertEqual(len(asked), 1)
+
+    def test_a_tap_on_repair_asks_the_silent_chat_at_once(self):
+        ApprovalSync.SILENT_AGAIN_SECONDS = 60
+        self.hub._poll_once()
+        self.wire.silent.clear()
+        fresh = self.wires['desktop'] = SilentWire(['quiet'])
+        fresh.silent.clear()
+        self.assertEqual(self.hub.reconnect(), {'ok': True})
+        self.assertIsNone(self.hub.last_error)
+
+    def test_a_codex_that_answers_nothing_is_still_codex_itself(self):
+        self.hub._poll_once()
+        self.wire.deaf = True
+        self.hub._poll_once()
+        self.assertEqual(self.said[-1][1], 'server')
+
+    def test_joining_a_chat_that_falls_silent_keeps_the_other_card(self):
+        self.hub._poll_once()
+        self.assertTrue(self.wait_for(self.cards.pending))
+        self.assertFalse(self.hub.attach('quiet', {'session_id': 'quiet'}))
+        self.assertTrue(self.cards.pending())
+        self.assertEqual(self.connections, ['desktop'])
+
+
+class TestStoredThread(unittest.TestCase):
+    """Whether Codex has a chat on record, from a database of its shape."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = folder.name
+        env = patch.dict(os.environ, {'CODEX_HOME': self.home})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def fill(self, *statements):
+        db = sqlite3.connect(os.path.join(self.home, 'state_5.sqlite'))
+        for words in statements:
+            db.execute(*words)
+        db.commit()
+        db.close()
+
+    def test_a_chat_on_record_comes_with_its_name_and_a_blank_one_does_not(self):
+        self.fill(('CREATE TABLE threads (id TEXT, name TEXT)',),
+                  ('INSERT INTO threads VALUES (?, ?)', ('used', 'Welcome screen')))
+        self.assertEqual(stored_thread('used'), {'name': 'Welcome screen'})
+        self.assertIsNone(stored_thread('blank'))
+
+    def test_no_readable_record_is_an_error_never_a_blank_chat(self):
+        with self.assertRaises(OSError):
+            stored_thread('blank')
+        self.fill(('CREATE TABLE other (x TEXT)',))
+        with self.assertRaises(OSError):
+            stored_thread('blank')
+
+
+class TestRepairFromTheWatch(unittest.TestCase):
+    """One tap on Repair, the Codex half: what it runs and what it leaves."""
+
+    def setUp(self):
+        self.calls = []
+        self.answers = [{'ok': True}]
+        self.sync = type('Sync', (), {'RECONNECT_WAITING': ApprovalHub.RECONNECT_WAITING,
+                                      'last_error': None})()
+        self.sync.reconnect = self.reconnect
+        for target, value in (('watch_relay.codex_approval_sync', lambda _q: self.sync),
+                              ('codex_talk.ensure_shared_service', self.service),
+                              ('codex_sessions.catalog_reread', lambda: self.listed)):
+            change = patch(target, value)
+            change.start()
+            self.addCleanup(change.stop)
+        self.listed, self.down = 'ready', None
+        self.addCleanup(self.clear)
+        self.clear()
+
+    def clear(self):
+        for key in watch_relay._CODEX_REPAIRS:
+            watch_relay.clear_condition(key)
+
+    def service(self):
+        self.calls.append('service')
+        if self.down:
+            raise self.down
+
+    def reconnect(self):
+        self.calls.append('reconnect')
+        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+    def rows(self):
+        return {c['key']: c for c in watch_relay.conditions()}
+
+    def test_every_codex_trouble_offers_repair(self):
+        watch_relay._codex_sync_status('gone')
+        watch_relay._codex_catalog_status('unavailable')
+        for key in ('codex_sync', 'codex_sessions'):
+            self.assertTrue(self.rows()[key]['repair'])
+
+    def test_a_chat_is_named_when_codex_gave_it_a_name(self):
+        watch_relay._codex_sync_status('anything', scope='chat', title='Fix the  welcome screen')
+        self.assertIn('\u201cFix the welcome screen\u201d', self.rows()['codex_sync']['detail'])
+        watch_relay._codex_sync_status('anything', scope='chat', title='x' * 90)
+        self.assertLess(len(self.rows()['codex_sync']['detail']), 130)
+
+    def test_a_repair_that_works_takes_the_warning_away(self):
+        for key in watch_relay._CODEX_REPAIRS:
+            with self.subTest(key=key):
+                self.answers = [{'ok': False, 'reason': ApprovalHub.RECONNECT_WAITING}, {'ok': True}]
+                watch_relay.note_condition(key, 'before', repair='before')
+                watch_relay._repair_codex(key, None)
+                self.assertNotIn(key, self.rows())
+
+    def test_one_that_does_not_leaves_other_words_and_another_try(self):
+        self.answers = [{'ok': False, 'reason': ApprovalHub.RECONNECT_UNAVAILABLE}]
+        self.listed = 'unavailable'
+        for key in ('codex_sync', 'codex_sessions'):
+            with self.subTest(key=key):
+                watch_relay.note_condition(key, 'before', repair='before')
+                watch_relay._repair_codex(key, None)
+                row = self.rows()[key]
+                self.assertIn('Open Codex', row['detail'])
+                self.assertEqual(row['repair'], row['detail'])
+                # Each failure reads differently from the one before: the
+                # watch takes the same words for a repair still at work.
+                for _ in range(2):
+                    before = self.rows()[key]['detail']
+                    watch_relay._repair_codex(key, None)
+                    self.assertNotEqual(self.rows()[key]['detail'], before)
+        # The list's next look does not talk over the repair's own words.
+        watch_relay._codex_catalog_status('unavailable')
+        self.assertIn('Open Codex', self.rows()['codex_sessions']['detail'])
+
+    def test_one_chat_that_stays_silent_says_what_to_do(self):
+        self.answers = [{'ok': False, 'reason': ApprovalHub.RECONNECT_UNAVAILABLE}]
+        self.sync.last_error = 'Thread is not answering on this Codex server'
+        watch_relay.note_condition('codex_sync', 'before', repair='before')
+        watch_relay._repair_codex('codex_sync', None)
+        self.assertIn('Quit Codex', self.rows()['codex_sync']['detail'])
+
+    def test_a_service_that_will_not_start_is_said(self):
+        self.down = ValueError('not installed')
+        watch_relay.note_condition('codex_shared_service', 'before', repair='before')
+        watch_relay._repair_codex('codex_shared_service', None)
+        self.assertEqual(self.calls, ['service'])
+        self.assertIn('Open Codex', self.rows()['codex_shared_service']['detail'])
+
+    def test_it_never_restarts_codex(self):
+        """2026-12-17: a restart left the ChatGPT app on an engine of its
+        own, whose chats cannot ask on the watch."""
+        import inspect
+        import codex_talk
+        self.assertIn('"daemon", "start"', inspect.getsource(codex_talk._start_shared_service))
+        for source in (codex_talk, watch_relay):
+            self.assertNotIn('"daemon", "restart"', inspect.getsource(source))
+
+    def test_the_button_starts_it_once_and_only_when_offered(self):
+        self.assertEqual(watch_relay.start_repair('codex_sync', object()),
+                         (200, {'ok': True, 'status': 'fine'}))
+        gate = threading.Event()
+        with patch('watch_relay._repair_codex', lambda *_: (self.calls.append('run'), gate.wait(3))):
+            watch_relay.note_condition('codex_sync', 'before', repair='before')
+            for _ in range(2):
+                self.assertEqual(watch_relay.start_repair('codex_sync', object()),
+                                 (200, {'ok': True, 'status': 'repairing'}))
+            gate.set()
+            for _ in range(200):
+                if not watch_relay._CODEX_REPAIRING.locked():
+                    break
+                time.sleep(.01)
+        self.assertEqual(self.calls, ['run'])
 
 
 if __name__ == '__main__':

@@ -39,10 +39,11 @@ Then start Tapproval once, so the watch can find this computer now
 python3 "$(python3 -c 'import json,os;d=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");print(json.load(open(os.path.join(d,"plugins","installed_plugins.json")))["plugins"]["tapproval-helper@tapproval"][0]["installPath"])')/watch_relay.py" --ensure
 ```
 
-Open Tapproval on your watch next. Your next Claude Code session sends its
-questions to the wrist: the session you installed from does not, because
-Claude Code reads a plugin's hooks when a session begins. There is nothing
-to keep running: the plugin starts Tapproval with every session.
+Open Tapproval on your watch next. Every new Claude Code session sends its
+questions to the wrist. The session you installed from read its hooks
+before Tapproval was there: type `/reload-plugins` in it and it joins in
+too. There is nothing to keep running: the plugin starts Tapproval with
+every session.
 
 ## Codex
 
@@ -186,6 +187,8 @@ plugin's folder from Claude Code's own list of installed plugins):
     python3 "$(python3 -c 'import json,os;d=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");print(json.load(open(os.path.join(d,"plugins","installed_plugins.json")))["plugins"]["tapproval-helper@tapproval"][0]["installPath"])')/watch_relay.py" --ensure
 
 It prints that the relay started in the background, or is already running.
+That line is the proof; nothing more needs checking. Run the three commands
+as one, joined with `&&`, and your user is asked once for all of it.
 
 **For Codex, and when the `claude` command is not on the PATH, use the
 installer.** It starts Tapproval before it ends, which Codex's plugin
@@ -208,6 +211,9 @@ cannot do until your user has trusted it and sent a message:
    the same, without the bridge. If it appears to do anything else, STOP
    and tell your user.
 2. Run it: `curl -fsSL https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/install.sh | bash`
+   It needs the internet and writes outside the project. Ask for permission
+   to run it outside your sandbox the first time: inside Codex's, it fails
+   before anything is installed.
 3. Success is exactly one line: `TAPPROVAL_BASE_READY`. If it never
    appears, the install did NOT succeed; report the output rather than
    retrying blindly.
@@ -221,8 +227,9 @@ up** (it approves nothing else). If the computer asks whether a watch may
 pair, click **Allow**. Setup is then done.
 
 After that, and only as a note:
-- Claude Code: their next session sends its questions to the watch (this
-  one does not; Claude Code reads hooks when a session begins).
+- Claude Code: every new session sends its questions to the watch. For
+  this one to do so as well, they type `/reload-plugins` here (you cannot
+  do it for them).
 - Codex: when Codex next starts it asks them to trust Tapproval's hooks;
   choose **Trust all** (in the ChatGPT app, **Settings**, **Hooks**). Codex
   runs no hook until they do, and you cannot do it for them.

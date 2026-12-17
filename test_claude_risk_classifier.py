@@ -7888,6 +7888,49 @@ class TestTheTravelAddressSurvivesARestart:
         }.get(why))
         assert watch_relay._adoptable_tunnel(8978) is None
 
+    def test_a_test_relay_keeps_its_address_in_a_file_of_its_own(self, monkeypatch, tmp_path):
+        """2026-12-17: a test relay on travel port 18998 shared the owner's
+        home folder and wrote its address over his, so the next restart
+        would have opened a new one."""
+        monkeypatch.delenv("TAPPROVAL_TUNNEL_STATE", raising=False)
+        monkeypatch.setattr(watch_relay, "TUNNEL_LOG", str(tmp_path / "tunnel.log"))
+        watch_relay._own_tunnel_files(watch_relay.TUNNEL_PORT)
+        assert watch_relay.TUNNEL_STATE == str(self.state), "the owner's own relay"
+        watch_relay._own_tunnel_files(18998)
+        assert watch_relay.TUNNEL_STATE == str(tmp_path / "tunnel-18998.json")
+        assert watch_relay.TUNNEL_LOG == str(tmp_path / "tunnel-18998.log")
+
+    def _watched(self, monkeypatch, sleep, checks):
+        monkeypatch.setattr(watch_relay, "TUNNEL_URL", self.URL + "/t/tok")
+        monkeypatch.setattr(watch_relay, "_tunnel_alive", lambda handle: True)
+        probes = []
+        monkeypatch.setattr(watch_relay, "_tunnel_answers",
+                            lambda url, token: probes.append(url) or True)
+        watch_relay.watch_tunnel(watch_relay._AdoptedTunnel(4242), 8978, "tok",
+                                 sleep=sleep, checks=checks)
+        return probes
+
+    @pytest.mark.parametrize("stray", [None, {"pid": 7, "port": 18998,
+                                              "url": "https://not-ours.trycloudflare.com"}])
+    def test_the_relay_puts_its_own_record_back(self, monkeypatch, stray):
+        self._process(monkeypatch)
+        if stray:
+            self.state.write_text(json.dumps(stray))
+        self._watched(monkeypatch, lambda _s: None, watch_relay.TUNNEL_PROBE_EVERY)
+        assert json.loads(self.state.read_text()) == {
+            "pid": 4242, "url": self.URL, "port": 8978}
+
+    def test_a_tap_on_repair_looks_at_once(self, monkeypatch):
+        self._process(monkeypatch)
+        assert self._watched(monkeypatch, lambda _s: None, 1) == [], "the first minute only looks"
+        watch_relay.note_condition("tunnel", "off", repair="off")
+        assert watch_relay.start_repair("tunnel") == (200, {"ok": True, "status": "repairing"})
+        started = time.monotonic()
+        assert self._watched(monkeypatch, watch_relay._tunnel_pause, 1) == [self.URL]
+        assert time.monotonic() - started < 5
+        assert watch_relay.conditions() == []
+        assert not watch_relay._TUNNEL_ASKED.is_set(), "one tap, one look"
+
     def test_a_restart_keeps_the_address(self, monkeypatch):
         self._remember()
         monkeypatch.setattr(watch_relay, "_cloudflared", lambda: "/usr/bin/true")
@@ -19316,7 +19359,7 @@ class TestTheRelayRefusesASimulator:
         monkeypatch.setattr(watch_relay, "start_signin",
                             lambda agent, **k: ran.append("signin") or {"ok": True, "status": "opened"})
         monkeypatch.setattr(watch_relay, "start_repair",
-                            lambda: ran.append("repair") or (200, {"ok": True}))
+                            lambda key, queue: ran.append("repair") or (200, {"ok": True}))
         allow = getattr(request, "param", False)
         server, _ = watch_relay.serve(port=0, auth=_known_watch(fresh_auth),
                                       allow_simulator=allow)
@@ -21653,6 +21696,37 @@ class TestTheInstallerEndsWithTheNextSteps:
         assert (tail.index("Next: open Tapproval") < tail.index("After that:")
                 < tail.index("Trust all") < tail.index("Claude Code: your next session sends"))
         assert text.index("$HadCodex = ") < text.index("--install --watch")
+
+
+class TestTheGuideSaysHowTheInstallingSessionJoinsIn:
+    """The guide told everyone the session they installed from stays silent.
+    After /reload-plugins that same session's question reached Tapproval, in
+    a rehearsed install against an isolated relay (2026-12-16)."""
+
+    def _guide(self, name):
+        # Mirrored to the top of the public repository, under helper/ here.
+        for parts in (("helper", name), (name,)):
+            path = os.path.join(_ROOT, *parts)
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8") as handle:
+                    return " ".join(handle.read().split())
+        pytest.skip(name + " not in this layout")
+
+    @pytest.mark.parametrize("name", ["README.md", "INSTALL.md"])
+    def test_it_names_the_command(self, name):
+        assert "/reload-plugins" in self._guide(name)
+
+    def test_it_no_longer_says_that_session_cannot(self):
+        text = self._guide("INSTALL.md")
+        assert "the session you installed from does not" not in text
+        assert "this one does not" not in text
+
+    def test_an_agent_in_a_sandbox_is_told_to_ask_first(self):
+        """Codex ran the installer inside its sandbox, could not reach the
+        internet and gave up, in two of three rehearsals (2026-12-16). Told
+        to ask for permission first, it installed every time."""
+        text = self._guide("INSTALL.md")
+        assert "Ask for permission to run it outside your sandbox" in text
 
 
 class TestTheBetaIsOfferedWherePeopleAlreadyAre:
@@ -24380,6 +24454,47 @@ class TestTheReportingItselfIsChecked:
                   "port", "signin", "signin_codex", "signin_expiring", "stuck", "tunnel",
                   "unsigned", "unverifiable", "update"}
 
+    # A trouble the wrist shows and cannot fix, each with its reason. Any
+    # other carries a Repair button, or Sign in (2026-12-17, the owner: the
+    # same for Claude Code and Codex).
+    NO_REPAIR = {
+        "signin": "Sign in is its button", "signin_codex": "Sign in is its button",
+        "signin_expiring": "a notice, days ahead", "codex": "Codex asks for trust only on the computer",
+        "bonjour": "the relay tries again by itself", "port": "another program holds the port",
+        "no_tls": "openssl is missing there", "crash": "over once it happened",
+        "pairing": "a click on the computer is the safeguard",
+        "unsigned": "a person must look", "unverifiable": "git or ssh-keygen is missing there",
+        "update": "in hand", "outdated": "the wearer turned updates off",
+        "helper": "needs a reinstall", "dashboard": "needs a reinstall",
+        "bridge": "macOS starts the bridge", "bridge_install": "tried again by itself",
+        "bridge_saves": "iCloud's own trouble", "icloud_off": "an Apple Account setting",
+        "login_item_off": "a System Settings switch",
+    }
+
+    def test_every_trouble_has_a_button_or_a_reason_it_cannot(self):
+        offered = set()
+        for node in ast.walk(self._module_source("watch_relay.py")):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == "note_condition" and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and any(word.arg == "repair" for word in node.keywords)):
+                offered.add(node.args[0].value)
+        assert offered == self.VOCABULARY - set(self.NO_REPAIR), (
+            offered ^ (self.VOCABULARY - set(self.NO_REPAIR)))
+        assert {"claude", "codex_sync", "codex_shared_service"} <= offered, "both agents"
+
+    def test_repair_looks_for_claude_code_again(self, monkeypatch):
+        answer = [False]
+        monkeypatch.setattr(watch_relay, "ensure_claude_on_path", lambda: answer[0])
+        watch_relay.note_condition("claude", "gone", repair="gone")
+        try:
+            status, reply = watch_relay.start_repair("claude")
+            assert (status, reply["ok"]) == (200, False) and "Claude Code" in reply["error"]
+            answer[0] = True
+            assert watch_relay.start_repair("claude") == (200, {"ok": True, "status": "fine"})
+        finally:
+            watch_relay.clear_condition("claude")
+
     @staticmethod
     def _module_source(name):
         with open(os.path.join(_ROOT, name), encoding="utf-8") as handle:
@@ -24850,8 +24965,8 @@ class TestSilentFailuresStayLoud:
             listed = relay_call(base + "/health", token="devicetoken")[1]["conditions"]
             return [c for c in listed if c["key"] == "stuck"]
 
-        def tap(token="devicetoken"):
-            return relay_call(base + "/repair", token=token, method="POST", body={})
+        def tap(token="devicetoken", **body):
+            return relay_call(base + "/repair", token=token, method="POST", body=body)
         try:
             assert tap() == (200, {"ok": True, "status": "fine"})
             assert "repair" not in say("/admin/update-stuck")[0]
@@ -24866,7 +24981,19 @@ class TestSilentFailuresStayLoud:
             assert "internet" in say("/admin/repair-offline")[0]["repair"]
             assert "repair" not in say("/admin/repair-failed")[0], "a second try would fail too"
             assert say("/admin/update-unstuck") == []
+            # The watch names the row it was tapped on (2026-12-17).
+            watch_relay.LIMITS.reset()
+            monkeypatch.setattr(watch_relay, "_repair_codex",
+                                lambda key, queue: started.append((key, queue)))
+            assert tap(key="codex_sync")[1]["status"] == "fine", "nothing is wrong with Codex"
+            watch_relay.note_condition("codex_sync", "gone", repair="gone")
+            assert tap(key="codex_sync") == (200, {"ok": True, "status": "repairing"})
+            _wait_until(lambda: len(started) == 2, what="the Codex repair")
+            assert started[-1] == ("codex_sync", _queue)
+            assert tap(key=["codex_sync"])[0] == 200, "a key of no known kind starts nothing"
+            assert len(started) == 2
         finally:
+            watch_relay.clear_condition("codex_sync")
             server.shutdown()
             server.server_close()
 
