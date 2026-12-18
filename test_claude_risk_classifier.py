@@ -457,6 +457,12 @@ def _watch_present(queue):
     return seen is not None and seen <= queue.WATCH_PRESENT_SECONDS
 
 
+# How long a test client waits for a test relay's answer. The wait ends the
+# moment the answer comes, so only a broken relay ever spends it all; five
+# seconds failed relays that did nothing wrong on a loaded Mac (#1066).
+PATIENCE = 60
+
+
 def relay_call(url, token=None, method="GET", body=None):
     """One HTTP call to a test relay: (status, parsed body). An HTTP
     error is an answer here, not an exception."""
@@ -467,7 +473,7 @@ def relay_call(url, token=None, method="GET", body=None):
     request = urllib.request.Request(url, data=data, headers=headers,
                                      method=method)
     try:
-        with urllib.request.urlopen(request, timeout=5) as reply:
+        with urllib.request.urlopen(request, timeout=PATIENCE) as reply:
             return reply.status, _json.loads(reply.read().decode())
     except urllib.error.HTTPError as error:
         try:
@@ -9783,6 +9789,83 @@ class TestLanSourceIsNotTrusted:
         status, body = self._call(base + "/pair")
         assert status == 403 and "token" not in body
 
+    @pytest.mark.parametrize("said, outcome", [
+        ("execution error: User canceled. (-128)", "denied"),   # Mac, Don't Allow
+        ("not allowed", "denied"),                              # Linux, Windows
+        ("not answered", "expired"),                            # nobody clicked in time
+        ("no screen to ask on", "unasked"),
+        ("no dialog program (zenity or kdialog) to ask with", "unasked"),
+    ])
+    def test_the_watch_hears_why_the_door_shut(self, lan, monkeypatch, said, outcome):
+        """A no used to look the same on the watch as a door never opened,
+        so a newcomer who missed the dialog had no idea what to do next
+        (onboarding review, 2026-12-18). The reason rides beside the old
+        "pairing closed", which a watch from before still reads alone."""
+        base, _, auth = lan
+
+        def answer(ip):
+            watch_relay._PAIR_WHY[ip] = watch_relay._pair_why(said)
+            return False
+
+        monkeypatch.setattr(watch_relay, "ask_owner_to_pair", answer)
+        self._never_paired(auth)
+        self._call(base + "/pair")
+        self._settle(auth)
+        status, body = self._call(base + "/pair")
+        assert status == 403 and "token" not in body
+        assert body == {"error": "pairing closed", "outcome": outcome}
+
+    def test_a_question_nobody_could_say_why_ended_is_unasked(self, lan, monkeypatch):
+        base, _, auth = lan
+        monkeypatch.setattr(watch_relay, "ask_owner_to_pair", lambda ip: False)
+        self._never_paired(auth)
+        self._call(base + "/pair")
+        self._settle(auth)
+        _status, body = self._call(base + "/pair")
+        assert body.get("outcome") == "unasked"
+
+    def test_the_reason_is_only_for_the_watch_it_was_about_and_fades(self, lan, monkeypatch):
+        base, _, auth = lan
+        self._never_paired(auth)
+        auth.close_window()
+        auth.note_pair_answer("10.0.0.9", "denied")
+        _status, body = self._call(base + "/pair")
+        assert "outcome" not in body, "another address's no is not this watch's"
+        auth.note_pair_answer("192.168.1.77", "denied")
+        _status, body = self._call(base + "/pair")
+        assert body.get("outcome") == "denied"
+        monkeypatch.setattr(watch_relay, "PAIR_ANSWER_KEPT", -1)
+        auth.note_pair_answer("192.168.1.77", "denied")
+        _status, body = self._call(base + "/pair")
+        assert "outcome" not in body, "an old no is forgotten"
+
+    def test_an_allow_clears_an_earlier_no(self, lan, monkeypatch):
+        base, _, auth = lan
+        auth.note_pair_answer("192.168.1.77", "expired")
+        monkeypatch.setattr(watch_relay, "ask_owner_to_pair", lambda ip: True)
+        self._never_paired(auth)
+        self._call(base + "/pair")
+        self._settle(auth)
+        assert auth.pair_answer("192.168.1.77") is None
+        status, body = self._call(base + "/pair")
+        assert status == 200 and "outcome" not in body
+
+    def test_the_mac_dialog_tells_a_no_from_a_timeout(self, monkeypatch):
+        """The real dialog code, with osascript's answers stood in."""
+        monkeypatch.setattr(watch_relay, "ask_owner_to_pair", _REAL_ASK_OWNER_TO_PAIR)
+        monkeypatch.setattr(watch_relay._host, "is_mac", lambda: True)
+        replies = {"cancel": (False, "execution error: User canceled. (-128)"),
+                   "gave up": (True, "button returned:, gave up:true"),
+                   "allow": (True, "button returned:Allow, gave up:false")}
+        for key, expected, why in (("cancel", False, "denied"),
+                                   ("gave up", False, "expired"),
+                                   ("allow", True, None)):
+            watch_relay._PAIR_WHY.clear()
+            monkeypatch.setattr(watch_relay, "_run_osascript",
+                                lambda script, timeout=4, r=replies[key]: r)
+            assert watch_relay.ask_owner_to_pair("192.168.1.5") is expected
+            assert watch_relay._PAIR_WHY.get("192.168.1.5") == why
+
     def test_polling_while_the_mac_asks_puts_up_one_question(self, lan, monkeypatch):
         """The watch polls every 2.5 s while the owner reaches for the
         mouse. Each poll is a 'still waiting', not a new dialog — and not a
@@ -11800,13 +11883,16 @@ class TestThePlanCard:
                               {"plan": "# 計画\n" + "語語語語語語語語語 " * 1000},
                               Risk.MEDIUM)
         assert len(card["plan"]) > crc.PLAN_CHARS - 20
+        # Waits of PATIENCE, which end at the answer: ten seconds let a
+        # loaded Mac lose the card before it was answered (#1066).
         threading.Thread(
             target=lambda: queue.decide(
-                _wait_until(queue.pending, what="the plan card")[0]["id"],
+                _wait_until(queue.pending, timeout=PATIENCE,
+                            what="the plan card")[0]["id"],
                 "deny"),
             daemon=True).start()
         verdict, _ = crc.ask_watch(
-            card, {"relay": "http://127.0.0.1:%d" % port, "relay_wait": 10})
+            card, {"relay": "http://127.0.0.1:%d" % port, "relay_wait": PATIENCE})
         assert verdict == "deny"
 
     def test_the_wrist_offers_the_terminals_rows(self):
@@ -18269,13 +18355,21 @@ class TestTwoRelaysOnePort:
         assert stopped == [True], "an older relay is replaced however slowly it answers"
 
     def test_the_relay_that_loses_the_race_leaves_quietly(
-            self, relay, monkeypatch, capsys):
+            self, relay, monkeypatch):
         port = relay.server_address[1]
         watch_relay.clear_condition("port")
+        # Only the loser's own words. The holder's threads, and any an
+        # earlier test left behind, share stderr, and on a loaded Mac one of
+        # their lines once landed in this window (#1066).
+        said, loser = [], threading.get_ident()
+
+        def heard(*words, **how):
+            if threading.get_ident() == loser:
+                said.append(" ".join(str(word) for word in words))
+            else:
+                print(*words, **how)
+        monkeypatch.setattr(watch_relay, "print", heard, raising=False)
         assert watch_relay._port_taken(port) == 0
-        # The holder's own access log shares stderr here; the loser's is one line.
-        said = [line for line in capsys.readouterr().err.splitlines()
-                if '"GET /health' not in line]
         assert len(said) == 1 and "another relay already serves" in said[0], said
         assert "port" not in [c["key"] for c in watch_relay.conditions()]
 
@@ -23989,6 +24083,48 @@ class TestCiCanBeMovedToThisMacAndBack:
             assert name == "tapproval-mini" and "tapproval-mini" in labels
 
     @pytest.mark.private_layout
+    def test_the_advice_for_a_runner_that_is_off_works_as_printed(self, tmp_path):
+        """A runner's svc.sh refuses to start from any other folder ("Must
+        run from runner root"), and the owner runs the printed line from
+        wherever his terminal is: so status prints it with its cd, and
+        that line, run from elsewhere, starts both runners (2026-12-18)."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text(
+            '#!/bin/bash\n'
+            'case "$*" in\n'
+            '  "auth status") exit 0 ;;\n'
+            '  "variable list"*) echo "CI_RUNNER self-hosted" ;;\n'
+            '  *actions/runners*) echo offline ;;\n'
+            '  *) echo "unexpected gh $*" >&2; exit 2 ;;\n'
+            'esac\n')
+        (bin_dir / "gh").chmod(0o755)
+        home = tmp_path / "home"
+        for name in (".tapproval-ci-runner", ".tapproval-ci-runner-light"):
+            folder = home / name
+            folder.mkdir(parents=True)
+            (folder / "svc.sh").write_text(
+                '#!/bin/bash\n'
+                '[ "$PWD" = "%s" ] || { echo "Failed: Must run from runner root"; exit 1; }\n'
+                'echo "%s $*" >> "$HOME/calls"\n' % (folder, name))
+            (folder / "svc.sh").chmod(0o755)
+        shutil.copy(os.path.join(_ROOT, "ci-runner.sh"), tmp_path / "ci-runner.sh")
+        env = dict(os.environ, PATH="%s:%s" % (bin_dir, os.environ["PATH"]), HOME=str(home))
+        run = subprocess.run(["bash", str(tmp_path / "ci-runner.sh"), "status"], env=env,
+                             capture_output=True, text=True, timeout=30)
+        assert run.returncode == 0, run.stdout + run.stderr
+        advice = [line.strip() for line in run.stdout.splitlines() if "svc.sh" in line]
+        assert len(advice) == 2, run.stdout
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        for line in advice:
+            started = subprocess.run(["bash", "-c", line], env=env, cwd=str(elsewhere),
+                                     capture_output=True, text=True, timeout=30)
+            assert started.returncode == 0, (line, started.stdout + started.stderr)
+        assert sorted((home / "calls").read_text().splitlines()) == [
+            ".tapproval-ci-runner start", ".tapproval-ci-runner-light start"]
+
+    @pytest.mark.private_layout
     @pytest.mark.parametrize("published", [lambda real: "0" * 64, lambda real: ""],
                              ids=["wrong hash", "no hash published"])
     def test_a_runner_whose_hash_does_not_match_is_refused(self, tmp_path, published):
@@ -26099,6 +26235,7 @@ class TestStandardLibraryOnly:
                            "test_codex_desktop.py": {"pytest"},
                            "test_ci_plan.py": {"pytest"},
                            "test_new_session_agent.py": {"pytest"},
+                           "test_onboarding_words.py": {"pytest"},
                            "conftest.py": {"pytest"}}
 
     @staticmethod
@@ -31061,11 +31198,19 @@ class TestTheWatchCatchesUp:
         started = time.monotonic()
         assert watch_relay.thread_news(path, mark, 0.6)[0] == []
         assert time.monotonic() - started >= 0.6
-        threading.Timer(0.3, lambda: say("assistant", "late")).start()
-        started = time.monotonic()
-        turns = watch_relay.thread_news(path, mark, 10)[0]
+        # Counted in looks, not seconds: a timer thread and a clock both ran
+        # late on a loaded Mac and failed a relay that did nothing wrong
+        # (#1066). The line lands at the second look; the third has it.
+        looks = []
+
+        def still():
+            looks.append(1)
+            if len(looks) == 2:
+                say("assistant", "late")
+            return True
+        turns = watch_relay.thread_news(path, mark, watch_relay.THREAD_WAIT_MAX, still=still)[0]
         assert [t["text"] for t in turns] == ["late"]
-        assert time.monotonic() - started < 1.0
+        assert len(looks) == 2, "it answered at the first look after the line, not later"
 
     def test_no_more_than_eight_questions_are_held(self, thread, monkeypatch):
         path, say = thread
@@ -31074,9 +31219,9 @@ class TestTheWatchCatchesUp:
         monkeypatch.setattr(watch_relay, "_THREAD_WAITERS", threading.BoundedSemaphore(1))
         watch_relay._THREAD_WAITERS.acquire()
         try:
-            started = time.monotonic()
-            watch_relay.thread_news(path, mark, 5)
-            assert time.monotonic() - started < 0.5, "a ninth question is answered at once"
+            looks = []
+            watch_relay.thread_news(path, mark, 5, still=lambda: looks.append(1) or True)
+            assert looks == [], "a ninth question is answered at once, never held"
         finally:
             watch_relay._THREAD_WAITERS.release()
 
@@ -31084,11 +31229,13 @@ class TestTheWatchCatchesUp:
         path, say = thread
         say("assistant", "done")
         _, _, _, mark, _ = watch_dashboard.thread_after(path, 0)
-        started = time.monotonic()
-        asked = threading.Event()
-        threading.Timer(0.3, asked.set).start()
-        watch_relay.thread_news(path, mark, 10, still=lambda: not asked.is_set())
-        assert time.monotonic() - started < 1.0
+        looks = []
+
+        def still():
+            looks.append(1)
+            return len(looks) < 3       # the card arrives before the third look
+        watch_relay.thread_news(path, mark, watch_relay.THREAD_WAIT_MAX, still=still)
+        assert len(looks) == 3, "it let go at the first look after the card"
 
 
 class TestASessionCanBeStoppedFromTheWrist:
@@ -32454,7 +32601,7 @@ class TestSealedTravelRoad:
             headers["X-Tapproval-Sealed"] = "1"
         request = urllib.request.Request(url, data=data, method="POST", headers=headers)
         try:
-            with urllib.request.urlopen(request, timeout=5) as reply:
+            with urllib.request.urlopen(request, timeout=PATIENCE) as reply:
                 return reply.status, reply.read(), reply.headers, nonce, aad
         except urllib.error.HTTPError as error:
             return error.code, error.read(), error.headers, nonce, aad

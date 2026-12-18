@@ -165,6 +165,8 @@ PAIR_FIRST_WINDOW_SECONDS = 1800   # never paired: half an hour, re-lit by every
 # pairing (2026-12-06 setup investigation). Five; the answer stays a no.
 PAIR_ASK_SECONDS = 300
 PAIR_CONSENT_SECONDS = 120  # how long an Allow lets that address claim its key
+# How long a watch is told why its last question ended in a no.
+PAIR_ANSWER_KEPT = 1800
 # Where iCloud can carry the key, how long the "Allow this watch?" question
 # waits for it first: the bridge puts the key in iCloud a little after the
 # relay starts, and a watch opened in that gap pairs silently a few seconds
@@ -3313,6 +3315,23 @@ def pair_question(client_ip):
             "Tapproval on it." % client_ip)
 
 
+# Why the last question to the person at this computer ended without an
+# Allow, by the address it was about: "denied", "expired" (nobody clicked
+# in time) or "unasked" (no screen or dialog to ask with). Read once by
+# _settle_pair_request, so the watch can say which, and how to go on.
+_PAIR_WHY = {}
+
+
+def _pair_why(said):
+    """Sort a dialog's own words into the three the watch knows."""
+    said = (said or "").lower()
+    if "not answered" in said or "gave up" in said or "timed out" in said:
+        return "expired"
+    if said.startswith("not allowed") or "user canceled" in said or "-128" in said:
+        return "denied"
+    return "unasked"
+
+
 def ask_owner_to_pair(client_ip):
     """True only when the person at this computer clicked Allow.
 
@@ -3329,6 +3348,8 @@ def ask_owner_to_pair(client_ip):
         print("relay: pairing from %s %s" % (
             client_ip, "allowed at this computer" if allowed else "not allowed: " + said),
             file=sys.stderr)
+        if not allowed:
+            _PAIR_WHY[client_ip] = _pair_why(said)
         return allowed
     script = ('display dialog %s with title "Tapproval" '
               'buttons {"Don\'t Allow", "Allow"} default button "Don\'t Allow" '
@@ -3338,11 +3359,15 @@ def ask_owner_to_pair(client_ip):
     if not ok:
         print("relay: pairing from %s not allowed: %s" % (client_ip, said),
               file=sys.stderr)
+        # Don't Allow is the cancel button: osascript fails with -128.
+        _PAIR_WHY[client_ip] = _pair_why(said)
         return False
     allowed = "button returned:Allow" in said and "gave up:true" not in said
     print("relay: pairing from %s %s" % (
         client_ip, "allowed at this Mac" if allowed else "not answered"),
         file=sys.stderr)
+    if not allowed:
+        _PAIR_WHY[client_ip] = "expired"
     return allowed
 
 
@@ -3373,9 +3398,13 @@ def _settle_pair_request(auth, client_ip, ticket):
               % client_ip, file=sys.stderr)
         return
     allowed = False
+    _PAIR_WHY.pop(client_ip, None)
     try:
         allowed = ask_owner_to_pair(client_ip)
     finally:
+        why = None if allowed else _PAIR_WHY.pop(client_ip, "unasked")
+        if hasattr(auth, "note_pair_answer"):
+            auth.note_pair_answer(client_ip, why)
         auth.finish_asking(client_ip, allowed, ticket)
 
 
@@ -6337,8 +6366,16 @@ class RelayHandler(BaseHTTPRequestHandler):
         if auth.paired_ever and not auth.window_open():
             self._send_json({"error": "already paired",
                              "devices": len(auth.devices)}, 403)
-        else:
-            self._send_json({"error": "pairing closed"}, 403)
+            return
+        answer = {"error": "pairing closed"}
+        # Why the door shut on this watch, so it can say which and offer
+        # the way on (#onboarding P6). A watch from before reads "error"
+        # alone, as it always has.
+        why = (auth.pair_answer(self.client_address[0])
+               if hasattr(auth, "pair_answer") else None)
+        if why:
+            answer["outcome"] = why
+        self._send_json(answer, 403)
 
     def _enroll_refused(self):
         """Send the refusal and return True when this caller may not enrol.
@@ -7938,6 +7975,7 @@ class Auth:
         self._window_asks = False
         self._consented = {}        # address -> until when its Allow holds
         self._asking = None         # (address, window) the Mac is asking about now
+        self._pair_answers = {}     # address -> (why it was not let in, until)
         self._window_gen = 1        # which window an answer belongs to
         # Called once, off the lock, when the first watch ever reaches this
         # machine (the relay sends its setup card). None outside a running
@@ -8264,6 +8302,21 @@ class Auth:
         with self._lock:
             if self._asking == (client_ip, ticket):
                 self._asking = None
+
+    def note_pair_answer(self, client_ip, why):
+        """Remember, for PAIR_ANSWER_KEPT seconds, why this address was
+        not let in, so its next /pair can say so (None: it was)."""
+        with self._lock:
+            if why:
+                self._pair_answers[client_ip] = (why, time.time() + PAIR_ANSWER_KEPT)
+            else:
+                self._pair_answers.pop(client_ip, None)
+
+    def pair_answer(self, client_ip):
+        """Why this address's last question ended in a no, while kept."""
+        with self._lock:
+            why, until = self._pair_answers.get(client_ip, (None, 0))
+            return why if time.time() < until else None
 
     def finish_asking(self, client_ip, allowed, ticket):
         """An Allow lets this address claim for PAIR_CONSENT_SECONDS.

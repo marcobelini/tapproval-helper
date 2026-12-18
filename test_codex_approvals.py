@@ -2042,3 +2042,25 @@ def test_a_codex_look_around_is_rated_like_the_bare_command():
     # alone must not raise a read to MEDIUM.
     command = '/bin/zsh -lc "ps -axo pid,ppid,etime,comm | grep -i codex | head -20"'
     assert approval_card(request(command=command))["tier"] == "SAFE"
+
+
+def test_a_codex_card_names_the_chats_folder_as_claudes_does(tmp_path):
+    """Every Codex card read "Codex" above its question: the folder reached
+    the helper, but only Claude's hook ever put its name on the card
+    (owner's wrist photo, 2026-12-18). With no folder it still says Codex."""
+    from codex_approvals import handoff_card
+    folder = tmp_path / "shop"
+    folder.mkdir()
+    named = classifier.repository_name(str(folder))
+    event = request()
+    event["params"]["cwd"] = str(folder)
+    assert approval_card(event)["project"] == named == "shop"
+    del event["params"]["cwd"]
+    assert approval_card(event)["project"] == "Codex"
+    consent = consent_request(schema={"type": "object", "properties": {}})
+    consent["params"]["cwd"] = str(folder)
+    assert native_consent(consent)[0]["project"] == "shop"
+    handoff = consent_request("openai/userVerification")
+    handoff["params"]["cwd"] = str(folder)
+    assert handoff_card(handoff)["project"] == "shop"
+    assert handoff_card(consent_request("openai/userVerification"))["project"] == "Codex"

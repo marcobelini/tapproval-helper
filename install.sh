@@ -159,8 +159,8 @@ echo "OK: Tapproval is ready. Keep this computer on and awake: while it sleeps,"
 echo "    Claude and Codex pause and the watch waits."
 echo "    No watch app yet? https://apps.apple.com/app/tapproval/id6805869018"
 echo "    or the beta, where the unlock is free: https://testflight.apple.com/join/DWQq5jqa"
-echo "    Downloaded it but it's not on the watch? On the iPhone, open the"
-echo "    Watch app and tap Install under Available Apps."
+echo "    Not on your watch? On the watch, open the App Store, then Account, then"
+echo "    Purchased. Or on the iPhone: Watch app, Install under Available Apps."
 # The one step left comes first, then the agents' own notes. An agent that
 # ran this repeats these lines in this order: with the notes first, Codex
 # told its user to trust the hooks before opening the watch (2026-12-09).
