@@ -38001,8 +38001,10 @@ class TestTheHookAndTheRelayShareOneAnswerEach:
         monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setenv("USERPROFILE", str(tmp_path))
         data = os.path.join(str(tmp_path), ".tapproval", "data")
-        assert tapproval_wire.wrist_dirs() == (os.path.join(data, "wrist-briefed"),
-                                               os.path.join(data, "wrist-sent"))
+        # normpath: on Windows "~/.tapproval" keeps its "/", as it always
+        # did on both sides; the folder is the same, the spelling is not.
+        assert tuple(map(os.path.normpath, tapproval_wire.wrist_dirs())) == (
+            os.path.join(data, "wrist-briefed"), os.path.join(data, "wrist-sent"))
         monkeypatch.setenv("TAPPROVAL_WRIST_BRIEFED_DIR", str(tmp_path / "b"))
         monkeypatch.setenv("TAPPROVAL_WRIST_SENT_DIR", str(tmp_path / "s"))
         assert tapproval_wire.wrist_dirs() == (str(tmp_path / "b"), str(tmp_path / "s"))
@@ -38505,7 +38507,10 @@ class TestTheRelayLosesNothingWhenAWriteFails:
         def meanwhile(*args, **kwargs):
             made = real(*args, **kwargs)
             text = json.dumps({"projects": {}, "other": len(rewrites) + 2})
-            config.write_text(text + " " * len(rewrites), encoding="utf-8")
+            # A different length each time: Windows stamps a file's time in
+            # coarse steps, so two writes a moment apart can share one, and
+            # only the length then tells them apart.
+            config.write_text(text + " " * (len(rewrites) + 1), encoding="utf-8")
             rewrites.append(text)
             return made
         monkeypatch.setattr(watch_relay.tempfile, "mkstemp", meanwhile)
