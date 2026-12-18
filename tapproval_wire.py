@@ -787,7 +787,7 @@ def json_object(line):
 # device key, opened only by the watch and this computer. The watch uses
 # CryptoKit's ChaChaPoly; the standard library has no cipher, so this is
 # RFC 8439 written out, held to the RFC's own test vectors and to bytes
-# CryptoKit produced (test_claude_risk_classifier.py, TestSealing).
+# CryptoKit produced (test_relay_security.py, TestSealing).
 
 _MASK32 = 0xFFFFFFFF
 

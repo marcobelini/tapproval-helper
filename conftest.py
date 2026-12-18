@@ -5,6 +5,10 @@ not exist yet, so a new file cannot forget it.
 """
 import pytest
 
+# The topic files' shared helpers assert too: rewritten like a test file's,
+# so a failing helper says what it compared (#1117).
+pytest.register_assert_rewrite("tests_common")
+
 
 @pytest.fixture(autouse=True)
 def _no_real_grok(tmp_path, monkeypatch):
