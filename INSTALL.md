@@ -140,6 +140,9 @@ irm https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/install.
 
 ## Pairing the watch
 
+Not on your watch? On the watch, open the App Store, then Account, then
+Purchased.
+
 Open Tapproval on the watch, on the same Wi-Fi as the computer. It finds
 the computer by itself (Bonjour) and pairs. On a Mac with the bridge, the
 watch gets its key through your own private iCloud. Elsewhere the computer
@@ -148,9 +151,11 @@ has never paired opens this window by itself for half an hour after every
 Claude Code or Codex session starts. On Linux the dialog needs a desktop
 and zenity or kdialog; on Windows it is Windows' own.
 
-If the watch says **Open Tapproval pairing** (it can see the computer but
-is not known to it: a second watch, or one restored from a backup), or the
-computer has no screen for the dialog, open a ten-minute window by hand:
+If the watch says **Connect your computer** (it can see the computer but
+is not known to it: a second watch, or one restored from a backup), start a
+new Claude Code session or Codex chat there and click **Allow**. If no
+window appears, or the computer has no screen for it, open a ten-minute
+window by hand:
 
 ```bash
 tapproval pair
@@ -358,6 +363,27 @@ in Codex (**Plugins**, **Tapproval**, **Uninstall**) or with
 `codex plugin remove tapproval-helper@tapproval`.
 
 ## Troubleshooting
+
+### If a step goes wrong
+
+Each step, what you see when it goes wrong, and the way on. Nothing here
+is ever approved by mistake: until the watch is set up, every question
+simply appears on the computer as before.
+
+| Step | What you see | What to do |
+|---|---|---|
+| Getting the watch app | It is not on your watch | Not on your watch? On the watch, open the App Store, then Account, then Purchased. |
+| Asking Claude Code or Codex to install | It stops, refuses, or offers several ways | Paste the one line into a terminal yourself: `curl -fsSL https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/install.sh \| bash` (on Windows, the PowerShell line above). |
+| The install line | "Install the command line developer tools?" (Mac) | Click Install, wait until it finishes, then run the line again. |
+| The install line | It says Python or git is missing (Linux) | It prints the one command that adds them. Run that, then the line again. |
+| The install line | It never prints `TAPPROVAL_BASE_READY` | Nothing was changed. Run it again; if it fails twice, open an issue with what it printed. |
+| Codex | Its questions still appear only on the computer | Trust Tapproval's hooks once (ChatGPT app: Settings, Hooks, Trust all; terminal: Trust all and continue), then send any message in a new chat. |
+| Claude Code, after the plugin | This chat still asks on the computer | Type `/reload-plugins` in it, or start a new chat. |
+| The watch looks for the computer | It keeps checking, or says "Can't reach your computer" | Keep the computer awake and on the same Wi-Fi as the watch, with any VPN off for this first time. Then tap Check connection on the watch. |
+| The Allow window | The watch says "Click Allow on your computer" and no window shows | The window may be behind others. If there is none, start a new Claude Code session or Codex chat: that opens it again. |
+| The Allow window | The watch says "Your computer said no" or "Time ran out" | Start a new Claude Code session or Codex chat, then click **Allow** when the window shows. |
+| The setup card | "Tapproval is set up" never arrives | Open Tapproval again on the watch; then run `tapproval status` on the computer, which names the one next step. |
+| Notifications | Questions only show while the app is open | On the iPhone, open the Watch app, then Notifications, then Tapproval, and allow them. |
 
 ### Connection status
 

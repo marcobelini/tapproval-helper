@@ -608,7 +608,17 @@ class SilentWire(NativeWire):
 class TestOneSilentChat(HubCase):
     def setUp(self):
         super().setUp()
-        for name, value in (('ANSWER_SECONDS', .25), ('SILENT_AGAIN_SECONDS', .05)):
+        # Only a question to a silent chat is cut short. One shared short
+        # wait also failed the chat that answers, whenever the reader thread
+        # waited for a core on a loaded Mac (#1066, 2026-12-18).
+        asked = ApprovalSync._rpc
+
+        def rpc(sync, method, params, timeout=None):
+            wire = sync._socket
+            silent = method != 'initialize' and (getattr(wire, 'deaf', False) or
+                                                 (params or {}).get('threadId') in getattr(wire, 'silent', ()))
+            return asked(sync, method, params, timeout if timeout is not None else .25 if silent else 30)
+        for name, value in (('_rpc', rpc), ('SILENT_AGAIN_SECONDS', .05)):
             change = patch.object(ApprovalSync, name, value)
             change.start()
             self.addCleanup(change.stop)

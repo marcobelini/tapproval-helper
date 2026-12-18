@@ -150,8 +150,8 @@ Write-Host "OK: Tapproval is ready. Keep this computer on and awake: while it sl
 Write-Host "    Claude and Codex pause and the watch waits."
 Write-Host "    No watch app yet? https://apps.apple.com/app/tapproval/id6805869018"
 Write-Host "    or the beta, where the unlock is free: https://testflight.apple.com/join/DWQq5jqa"
-Write-Host "    Downloaded it but it's not on the watch? On the iPhone, open the"
-Write-Host "    Watch app and tap Install under Available Apps."
+Write-Host "    Not on your watch? On the watch, open the App Store, then Account, then"
+Write-Host "    Purchased. Or on the iPhone: Watch app, Install under Available Apps."
 # The one step left comes first, then the agents' notes, as in install.sh.
 Write-Host ""
 Write-Host "Next: open Tapproval on your watch, on the same Wi-Fi as this computer."

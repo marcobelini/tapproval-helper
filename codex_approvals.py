@@ -288,6 +288,16 @@ def file_hook_input(params, event):
         return None
 
 
+def _project(params):
+    """The name above a card's question: the chat's folder, named as
+    Claude's cards name theirs (its repository's name where it has one).
+    Only Claude's hook ever added it, so every Codex card read "Codex"
+    (2026-12-18). With no folder known, the agent's name, as before."""
+    import ClaudeRiskClassifier as classifier
+    cwd = params.get("cwd") if isinstance(params, dict) else None
+    return (classifier.repository_name(cwd) if isinstance(cwd, str) and cwd else None) or "Codex"
+
+
 def approval_card(message, item=None, hook_event=None):
     """Render only native approval types with known one-shot answer semantics.
 
@@ -384,6 +394,7 @@ def approval_card(message, item=None, hook_event=None):
         if card.get("facts") and card["facts"][0][0] == "Approval":
             card["facts"] = [row for row in card["facts"] if row[0] != "Purpose"]
             card["facts"].append(["Purpose", classifier._fit_lines(reason, classifier.TEXT_CHARS)])
+    card["project"] = _project(params)
     return card
 
 
@@ -449,7 +460,7 @@ def native_consent(message):
     if not isinstance(params, dict) or not isinstance(params.get("threadId"), str):
         return None
     card = {"agent": "codex", "tier": "HIGH", "can_always": False,
-            "session_id": params["threadId"], "project": "Codex",
+            "session_id": params["threadId"], "project": _project(params),
             "allow_label": "Allow once", "deny_label": "Deny"}
     reason = params.get("message") or params.get("reason") or ""
     if not isinstance(reason, str):
@@ -602,7 +613,7 @@ def handoff_card(message):
             detail += "\nThis form needs fields the Watch cannot collect yet."
     return {"agent": "codex", "kind": "handoff", "tier": "MEDIUM",
             "headline": title, "detail": detail[:2000], "can_always": False,
-            "session_id": params["threadId"], "project": "Codex"}
+            "session_id": params["threadId"], "project": _project(params)}
 
 
 class _RpcError(OSError):
