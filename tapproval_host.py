@@ -17,6 +17,7 @@ so a test can stand in for another one by setting ``sys.platform``.
 import os
 import signal
 import sys
+import time
 
 
 def is_windows():
@@ -520,6 +521,275 @@ def something_listens(port, host="127.0.0.1", timeout=1.0):
         return True
     except OSError:
         return False                    # refused: nothing is listening
+
+
+# ---- announcing this computer on the network ----------------------------------
+#
+# macOS ships dns-sd and some Linux systems have avahi-publish; Windows has
+# neither, and Ubuntu's desktop only the half that listens. There nothing
+# told the watch where the computer was, so setup stopped at its last step
+# (2026-12-17). Announcer says it itself, in multicast DNS (RFC 6762 and
+# 6763), the one language the watch listens for.
+
+MDNS_GROUP, MDNS_PORT = "224.0.0.251", 5353
+_A, _PTR, _TXT, _SRV, _ANY = 1, 12, 16, 33, 255
+_META = ("_services", "_dns-sd", "_udp", "local")
+
+
+def _dns_name(labels):
+    """Labels as a DNS name. A service's own name is one label whatever it
+    holds, dots included, cut to the 63 bytes a label can be."""
+    out = b""
+    for label in labels:
+        raw = label.encode("utf-8")[:63].decode("utf-8", "ignore").encode("utf-8")
+        if raw:
+            out += bytes((len(raw),)) + raw
+    return out + b"\0"
+
+
+def _dns_read_name(packet, at):
+    """(labels, where the name ends). ValueError on anything malformed, a
+    loop of pointers included."""
+    labels, end, jumps = [], None, 0
+    while True:
+        if at >= len(packet):
+            raise ValueError("a name runs past the packet")
+        size = packet[at]
+        if size & 0xC0 == 0xC0:
+            if at + 1 >= len(packet) or jumps >= 16:
+                raise ValueError("a bad pointer")
+            end = at + 2 if end is None else end
+            at = (size & 0x3F) << 8 | packet[at + 1]
+            jumps += 1
+        elif size & 0xC0:
+            raise ValueError("a bad label")
+        elif size == 0:
+            return tuple(labels), (at + 1 if end is None else end)
+        else:
+            if at + 1 + size > len(packet) or len(labels) >= 64:
+                raise ValueError("a label runs past the packet")
+            labels.append(packet[at + 1:at + 1 + size].decode("utf-8", "replace"))
+            at += 1 + size
+
+
+def _dns_questions(packet):
+    """(id, [(labels, type, wants a direct answer)], the service names the
+    asker already knows) of a query, or None for anything else."""
+    import struct
+    if len(packet) < 12:
+        return None
+    ident, flags, asked, known, _, _ = struct.unpack(">6H", packet[:12])
+    if flags & 0xF800 or not asked or asked > 64:        # an answer, or no plain query
+        return None
+    try:
+        at, questions, have = 12, [], set()
+        for _ in range(asked):
+            labels, at = _dns_read_name(packet, at)
+            kind, group = struct.unpack(">2H", packet[at:at + 4])
+            at += 4
+            questions.append((tuple(x.lower() for x in labels), kind, bool(group & 0x8000)))
+        for _ in range(min(known, 64)):
+            labels, at = _dns_read_name(packet, at)
+            kind, _, ttl, size = struct.unpack(">2HIH", packet[at:at + 10])
+            at += 10
+            if kind == _PTR and ttl >= Announcer.TTL // 2:
+                have.add(tuple(x.lower() for x in _dns_read_name(packet, at)[0]))
+            at += size
+    except (ValueError, struct.error):
+        return None
+    return ident, questions, have
+
+
+class Announcer:
+    """Answers the network's "who offers this service?" for one service of
+    this computer, from a thread of its own. Looks like the Popen of a
+    dns-sd to whoever watches it: ``poll()`` is None while it runs and
+    ``terminate()`` ends it, taking the announcement back.
+
+    It says what dns-sd is told to say and nothing more: a name, a port and
+    the text record. It answers only callers on a private network, so it
+    cannot be used to send traffic at somebody else."""
+
+    TTL = 120                # how long a hearer may believe it, in seconds
+    REJOIN_SECONDS = 30.0    # a network that went away and came back is asked again
+
+    def __init__(self, name, service, port, texts, address, host=None):
+        import threading
+        self.address = address or ""
+        kind = tuple(service.strip(".").split(".")) + ("local",)
+        self._service, self._instance = kind, (name,) + kind
+        # A name of its own: the system's mDNS, where there is one, already
+        # answers for the computer's. Letters, digits and dashes, as a host
+        # name must be.
+        plain = "".join(c if c.isalnum() and c.isascii() else "-" for c in host or "")
+        self._host = ("%s-tapproval" % (plain.strip("-")[:50] or "computer"), "local")
+        self._port, self._texts = int(port), list(texts)
+        self._socket = self._open()              # OSError is the caller's to report
+        self._stop, self._last_said, self._joined = threading.Event(), {}, False
+        self._code = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    # -- what a Popen offers --
+
+    def poll(self):
+        return None if self._thread.is_alive() else (self._code or 0)
+
+    def terminate(self):
+        self._stop.set()
+        self._thread.join(2)
+
+    # -- the records --
+
+    def _record(self, labels, kind, data, ttl, alone=True):
+        # The top bit says "only I answer for this name, forget older ones";
+        # never for a PTR, which every computer with Tapproval shares.
+        import struct
+        return (_dns_name(labels) + struct.pack(">2HIH", kind, 0x8001 if alone else 1, ttl, len(data))
+                + data)
+
+    def _records(self, ttl):
+        import socket
+        import struct
+        texts = b"".join(bytes((len(raw),)) + raw for raw in
+                         (t.encode("utf-8")[:255] for t in self._texts)) or b"\0"
+        found = {
+            "service": self._record(self._service, _PTR, _dns_name(self._instance), ttl, False),
+            "where": self._record(self._instance, _SRV,
+                                  struct.pack(">3H", 0, 0, self._port) + _dns_name(self._host), ttl),
+            "texts": self._record(self._instance, _TXT, texts, ttl),
+        }
+        if self.address:
+            found["address"] = self._record(self._host, _A, socket.inet_aton(self.address), ttl)
+        return found
+
+    def _answer(self, questions, have, ttl=None):
+        """The records that answer these questions: the service with all that
+        belongs to it, so the watch never has to ask twice."""
+        ttl = self.TTL if ttl is None else ttl
+        records, out = self._records(ttl), []
+        lower = [tuple(x.lower() for x in _dns_read_name(_dns_name(n), 0)[0])
+                 for n in (self._service, self._instance, self._host)]
+        for labels, kind, _ in questions:
+            if labels == lower[0] and kind in (_PTR, _ANY) and lower[1] not in have:
+                out += list(records.values())
+            elif labels == _META and kind in (_PTR, _ANY):
+                out.append(self._record(_META, _PTR, _dns_name(self._service), ttl, False))
+            elif labels == lower[1] and kind in (_SRV, _TXT, _ANY):
+                out += [records["where"], records["texts"]] + [records[k] for k in ("address",) if k in records]
+            elif labels == lower[2] and kind in (_A, _ANY) and "address" in records:
+                out.append(records["address"])
+        return list(dict.fromkeys(out))
+
+    @staticmethod
+    def _packet(records, ident=0, question=b"", asked=0):
+        import struct
+        return struct.pack(">6H", ident, 0x8400, asked, len(records), 0, 0) + question + b"".join(records)
+
+    # -- the network --
+
+    def _open(self):
+        """The shared mDNS port, beside whatever else on this computer
+        listens there."""
+        import socket
+        made = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            made.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                made.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            made.bind(("", MDNS_PORT))
+            made.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+            made.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+            made.settimeout(1.0)
+        except OSError:
+            made.close()
+            raise
+        return made
+
+    def _join(self):
+        """Listen on the network the computer is on. Asked again every half
+        minute: a laptop starts before its Wi-Fi does, and a network that
+        comes back has forgotten who was listening."""
+        import socket
+        on = socket.inet_aton(self.address or "0.0.0.0")
+        group = socket.inet_aton(MDNS_GROUP) + on
+        try:
+            self._socket.setsockopt(socket.IPPROTO_IP, socket.IP_DROP_MEMBERSHIP, group)
+        except OSError:
+            pass
+        try:
+            self._socket.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, group)
+            self._socket.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, on)
+            return True
+        except OSError:
+            return False
+
+    def _send(self, packet, to):
+        try:
+            self._socket.sendto(packet, to)
+            return True
+        except OSError:
+            return False                         # no network just now
+
+    def _say(self, ttl=None):
+        return self._send(self._packet(list(self._records(self.TTL if ttl is None else ttl).values())),
+                          (MDNS_GROUP, MDNS_PORT))
+
+    def _heard(self, packet, caller):
+        import ipaddress
+        import struct
+        query = _dns_questions(packet)
+        if query is None:
+            return
+        try:
+            if not ipaddress.ip_address(caller[0]).is_private:
+                return
+        except ValueError:
+            return
+        ident, questions, have = query
+        records = self._answer(questions, have)
+        if not records:
+            return
+        if caller[1] != MDNS_PORT:
+            # A simple asker that knows no multicast: its own question back,
+            # with an answer it may keep only briefly (RFC 6762, 6.7).
+            asked = b"".join(_dns_name(n) + struct.pack(">2H", kind, 1) for n, kind, _ in questions)
+            self._send(self._packet(self._answer(questions, have, ttl=10), ident, asked, len(questions)), caller)
+            return
+        if any(direct for _, _, direct in questions):
+            self._send(self._packet(records), caller)
+        # To everyone, at most once a second for the same answer.
+        key, now = b"".join(records), time.monotonic()
+        if now - self._last_said.get(key, -9) >= 1:
+            self._last_said = {key: now}
+            self._send(self._packet(records), (MDNS_GROUP, MDNS_PORT))
+
+    def _run(self):
+        import socket
+        joined_at, said = -self.REJOIN_SECONDS, 0
+        try:
+            while not self._stop.is_set():
+                now = time.monotonic()
+                if now - joined_at >= (self.REJOIN_SECONDS if self._joined else 2):
+                    was, self._joined, joined_at = self._joined, self._join(), now
+                    if self._joined and not was:
+                        said = 0
+                # Said unasked when it starts, twice, as dns-sd does.
+                if self._joined and said < 2 and self._say():
+                    said += 1
+                try:
+                    packet, caller = self._socket.recvfrom(9000)
+                except socket.timeout:
+                    continue
+                except ConnectionResetError:     # Windows: an earlier answer bounced
+                    continue
+                self._heard(packet, caller)
+        except OSError:
+            self._code = 1
+        finally:
+            if self._joined:
+                self._say(ttl=0)                 # taken back: gone, not merely silent
+            self._socket.close()
 
 
 def unix_sockets():

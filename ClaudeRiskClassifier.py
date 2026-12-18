@@ -113,7 +113,7 @@ class Risk(IntEnum):
 # One number the whole install can be identified by. Surfaced by --status
 # and by the relay's /health, so a support question ("what are you
 # running?") has an answer that does not depend on the user knowing.
-__version__ = "1.1.163"
+__version__ = "1.1.164"
 
 # The project's own public page. Not a deployment hostname — those belong
 # in site-rules.json — but a constant of the project itself, the same way
@@ -6314,6 +6314,8 @@ def run_hook(stdin=None, stdout=None, agent=None):
                 json.dump(ARCHIVE_ASK_OUTPUT, stdout)
                 stdout.write("\n")
             return 0
+        if from_console and agent != "codex" and _installed_copy_asks():
+            return 0
         if agent == "codex" and event.get("hook_event_name") not in (None, "PermissionRequest"):
             # Codex fires PreToolUse for every call, its memory job's
             # included. Only a PermissionRequest is a question; an empty
@@ -6913,6 +6915,39 @@ def _plugin_only_install():
     if _settings_handlers(data):
         return None
     return _plugin_install()
+
+
+def _installed_copy_asks():
+    """True when this is the plugin's hook and the installer's copy, named
+    in settings.json, asks the wrist about the same question.
+
+    Claude Code runs both, so every question came twice (2026-12-17). The
+    plugin's steps aside, because only the other updates itself. Any doubt
+    is False: two cards are a nuisance, none would be a silence."""
+    root = os.environ.get("CLAUDE_PLUGIN_ROOT")
+    if not root:
+        return False
+    here = os.path.realpath(__file__)
+    if not here.startswith(os.path.join(os.path.realpath(root), "")):
+        return False                    # another plugin's folder, inherited
+    data = _read_settings_quietly(_settings_path())
+    env = data.get("env") if isinstance(data, dict) else None
+    if (not isinstance(env, dict) or env.get("CLAUDE_RISK_MODE") != "enforce"
+            or not env.get("CLAUDE_RISK_RELAY")):
+        return False
+    return any(not check_command(str(handler.get("command", "")))
+               for handler in _settings_handlers(data))
+
+
+def _switch_plugin_off(data):
+    """Switch our Claude Code plugin off in these settings, as its own
+    switch in Claude Code does. True when it was on."""
+    enabled = data.get("enabledPlugins")
+    was_on = False
+    for key in list(enabled) if isinstance(enabled, dict) else []:
+        if str(key).split("@")[0] == PLUGIN_NAME and enabled[key]:
+            enabled[key], was_on = False, True
+    return was_on
 
 
 def _read_settings_quietly(path):
@@ -7611,6 +7646,10 @@ def run_install(then_watch=False, bridge=None):
                              "watch_relay.py") or changed
     if not starters:
         hooks.pop("SessionStart", None)
+    # Only with the wrist on (--watch): shadow mode beside a plugin that
+    # was asking would take the questions off the watch.
+    plugin_off = then_watch and _switch_plugin_off(data)
+    changed = plugin_off or changed
 
     # The settings are written before the slow steps (Codex, the bridge's
     # notarization check, the login wake-up), never after them: written
@@ -7653,6 +7692,9 @@ def run_install(then_watch=False, bridge=None):
         print("  Backup   : %s" % backup)
     if closed:
         print(closed)
+    if plugin_off:
+        print("  Plugin   : the Tapproval plugin in Claude Code was switched off. This")
+        print("             install does the same, so each question comes once.")
     _say_codex(codex)
     _say_command(short)
     if then_watch:

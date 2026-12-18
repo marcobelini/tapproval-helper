@@ -6,13 +6,28 @@ something does not connect. The short version is in the
 [README](README.md); what Tapproval runs, sends and reads is in
 [SECURITY.md](SECURITY.md).
 
-Pick the route for the agent you use; using both is fine. Every route
-registers the same permission hook, and none of them approves anything by
-itself. (`tapproval-helper` is the repository's and the plugin's technical
+**For most people: one line, for Claude Code, Codex or both.** The
+[setup page](https://tapproval.thoughtfulsteward.org/setup.html) has a
+button that asks Claude or ChatGPT to run it for you.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/install.sh | bash
+```
+
+On Windows, in PowerShell:
+`irm https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/install.ps1 | iex`
+([a preview](#windows-preview)). Tapproval is then running, updates itself,
+and an open Claude Code chat joins in by itself. What the line does is
+under [The terminal installer](#the-terminal-installer-macos-and-linux).
+
+Or install it as a plugin, as below. Either way registers the same
+permission hook, and none of them approves anything by itself. One is
+enough: with both, the installer switches the Claude Code plugin off, so
+each question comes once. (`tapproval-helper` is the repository's and the plugin's technical
 id; you see it only in these commands. Older notes call this part
 Tapproval Base.)
 
-## Claude Code
+## As a Claude Code plugin
 
 **In Claude Code itself** (the Claude app or `claude` in a terminal), type:
 
@@ -45,14 +60,10 @@ before Tapproval was there: type `/reload-plugins` in it and it joins in
 too. There is nothing to keep running: the plugin starts Tapproval with
 every session.
 
-## Codex
+## As a Codex plugin
 
-The quickest route is the terminal installer below: one line, and
-Tapproval is running before it ends, so the watch can pair at once. Codex
-asks you to trust Tapproval's two hooks the next time it starts; until you
-do, it asks its questions on the computer as usual.
-
-Or add the plugin:
+The one line above is quicker: Tapproval is running before it ends, so the
+watch can pair at once. With the plugin:
 
 **In the ChatGPT app** (Codex's desktop app): choose **Plugins** in the
 sidebar, then **Add** and **Add a marketplace**, enter
@@ -90,28 +101,34 @@ It clones this repository to `~/.tapproval`, registers the hooks in Claude
 Code's settings (with a backup) and in Codex's folder (`~/.codex`, or
 wherever `CODEX_HOME` points; run Codex once first if you never have),
 adds a login wake-up, starts the relay and, on a Mac, installs the signed
-bridge. No sudo, and nothing beyond Python 3 and git. Success ends with
-the line `TAPPROVAL_BASE_READY`.
+bridge. No sudo, and nothing beyond Python 3 and git; where one of them is
+missing it says what to do and changes nothing. Success ends with the line
+`TAPPROVAL_BASE_READY`. Where a Linux computer has no `avahi-publish`,
+Tapproval announces itself on your network, so the watch finds it.
 
 Tapproval is already running when the line appears: open Tapproval on
-your watch next. With Codex, allow Tapproval's hooks once, when Codex next
-starts (**Trust all and continue**), or in the ChatGPT app under
-**Settings**, **Hooks**, **Trust all**. With Claude Code, your next session
-sends its questions to the wrist.
+your watch next. Claude Code needs nothing more: it reads its settings
+again while it runs, so open chats join in. With Codex, trust Tapproval's
+hooks once: in the ChatGPT app under **Settings**, **Hooks**, **Trust
+all**, then start a new chat and send any message; in a terminal, open
+`codex` again and choose **Trust all and continue**.
 
 ### Windows (preview)
 
 Approving and denying from the wrist, pairing, waking after a restart and
 starting a session from the wrist all work on Windows. It is tested on
 GitHub's Windows machines on every change, but not yet on a real PC, so
-treat it as a preview. From PowerShell, with
-[Git for Windows](https://git-scm.com/downloads/win) and Python 3.9 or
-later installed:
+treat it as a preview. In PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/install.ps1 | iex
 ```
 
+- It needs [Git for Windows](https://git-scm.com/downloads/win) and Python
+  3.9 or later. Where one is missing it gets it with Windows' own installer
+  (`winget`), and says so first.
+- Tapproval announces itself on your network, so the watch finds the PC. If
+  Windows Firewall asks about Python, allow it on private networks.
 - The Claude Code plugin works on Windows through Git Bash, Claude Code's
   default shell there. Without Git Bash no card is sent and the ordinary
   prompt appears, so nothing is ever approved by mistake.
@@ -174,8 +191,11 @@ What it adds, all of it:
 - **A folder**: `~/.tapproval` (settings, logs; the installer's copy of
   this repository).
 
-**For Claude Code alone, prefer the plugin.** Two commands, no script to
-fetch or read, and one permission for your user instead of three:
+**Use the installer below**, for Claude Code, Codex or both. It is one
+command, starts Tapproval before it ends, keeps it up to date, and the chat
+you are in joins by itself.
+
+**Only when your user asks for the plugin**, for Claude Code alone:
 
     claude plugin marketplace add marcobelini/tapproval-helper
     claude plugin install tapproval-helper@tapproval
@@ -190,11 +210,10 @@ It prints that the relay started in the background, or is already running.
 That line is the proof; nothing more needs checking. Run the three commands
 as one, joined with `&&`, and your user is asked once for all of it.
 
-**For Codex, and when the `claude` command is not on the PATH, use the
-installer.** It starts Tapproval before it ends, which Codex's plugin
-cannot do until your user has trusted it and sent a message:
+**The installer:**
 
-1. Fetch and READ it first:
+1. If you want to read it first (recommended when your user has not said
+   what it adds):
    `curl -fsSL https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/install.sh`
    Confirm it does only what it announces: clone this repository to
    `~/.tapproval` (moving a clone that cannot fast-forward aside, never
@@ -227,12 +246,13 @@ up** (it approves nothing else). If the computer asks whether a watch may
 pair, click **Allow**. Setup is then done.
 
 After that, and only as a note:
-- Claude Code: every new session sends its questions to the watch. For
-  this one to do so as well, they type `/reload-plugins` here (you cannot
-  do it for them).
-- Codex: when Codex next starts it asks them to trust Tapproval's hooks;
-  choose **Trust all** (in the ChatGPT app, **Settings**, **Hooks**). Codex
-  runs no hook until they do, and you cannot do it for them.
+- Claude Code: nothing more after the installer. After the plugin, they
+  type `/reload-plugins` here for this session to join (you cannot do it
+  for them).
+- Codex: they trust Tapproval's hooks once. In the ChatGPT app:
+  **Settings**, **Hooks**, **Trust all**, then a new chat and any message.
+  In a terminal: open `codex` again, **Trust all and continue**. Codex runs
+  no hook until they do, and you cannot do it for them.
 
 What they get: every permission prompt as a card on the wrist, and live
 access to their sessions: the running list, the conversation as it

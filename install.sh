@@ -13,6 +13,39 @@ set -euo pipefail
 DIR="$HOME/.tapproval"
 REPO="https://github.com/marcobelini/tapproval-helper.git"
 
+# What the rest needs is looked for first, before anything is changed, and
+# a missing piece is one plain sentence (2026-12-17). Nothing is installed
+# with sudo from here: that stays the person's own line to run.
+if ! git --version >/dev/null 2>&1 \
+  || ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1 </dev/null; then
+  echo "Tapproval is not installed yet: this computer lacks Git or Python 3.9." >&2
+  if [ "$(uname -s)" = Darwin ]; then
+    # Both come with Apple's tools; asking for git has just opened the box.
+    echo "  Your Mac shows a box about \"command line developer tools\". Click Install," >&2
+    echo "  wait until it is done, then run this again." >&2
+    echo "  No box? Run this first: xcode-select --install" >&2
+  else
+    if command -v apt-get >/dev/null 2>&1; then get="sudo apt install -y git python3"
+    elif command -v dnf >/dev/null 2>&1; then get="sudo dnf install -y git python3"
+    elif command -v zypper >/dev/null 2>&1; then get="sudo zypper install -y git python3"
+    elif command -v pacman >/dev/null 2>&1; then get="sudo pacman -S --needed git python"
+    else get=""; fi
+    if [ -n "$get" ]; then
+      echo "  Paste this line into Terminal, press Enter, then run this again:" >&2
+      echo "  $get" >&2
+    else
+      echo "  Install Git and Python 3 with your system's own app store, then run this again." >&2
+    fi
+  fi
+  exit 1
+fi
+
+no_download() {
+  echo "Tapproval is not installed yet: it could not be downloaded." >&2
+  echo "  Check that this computer is on the internet, then run this again." >&2
+  exit 1
+}
+
 if [ -d "$DIR/.git" ]; then
   # A fast-forward can fail for good reasons (a rewritten history, a local
   # edit, a half-finished clone). Swallowing that with `|| true` left the
@@ -94,10 +127,10 @@ elif [ -d "$DIR" ]; then
   git -C "$DIR" init -q
   git -C "$DIR" remote add origin "$REPO" 2>/dev/null \
     || git -C "$DIR" remote set-url origin "$REPO"
-  git -C "$DIR" fetch -q --depth 1 origin main
+  git -C "$DIR" fetch -q --depth 1 origin main || no_download
   git -C "$DIR" checkout -q -f -B main --track origin/main
 else
-  git clone -q --depth 1 "$REPO" "$DIR" </dev/null
+  git clone -q --depth 1 "$REPO" "$DIR" </dev/null || no_download
 fi
 
 # Which agents were here before the install, for the next steps at the
@@ -115,12 +148,15 @@ if command -v claude >/dev/null 2>&1 || [ -d "$HOME/.claude" ]; then had_claude=
 # inherited it and swallowed every line below, so no one ever saw the ready
 # line or the next steps (found 2026-12-01, recording a first install).
 python3 "$DIR/ClaudeRiskClassifier.py" --install --watch </dev/null
-python3 "$DIR/watch_relay.py" --ensure </dev/null
+if ! python3 "$DIR/watch_relay.py" --ensure </dev/null; then
+  echo "Tapproval is installed, but it did not start. Run this once more." >&2
+  exit 1
+fi
 
 echo ""
 echo "TAPPROVAL_BASE_READY"
 echo "OK: Tapproval is ready. Keep this computer on and awake: while it sleeps,"
-echo "    your agent pauses and the watch waits."
+echo "    Claude and Codex pause and the watch waits."
 echo "    No watch app yet? https://apps.apple.com/app/tapproval/id6805869018"
 echo "    or the beta, where the unlock is free: https://testflight.apple.com/join/DWQq5jqa"
 echo "    Downloaded it but it's not on the watch? On the iPhone, open the"
@@ -132,16 +168,18 @@ echo "    Watch app and tap Install under Available Apps."
 # what each agent needs before it sends its own questions follows, as a
 # note, not as a step, in the order the guide gives (INSTALL.md).
 echo ""
-echo "Next: open Tapproval on your watch, on the same Wi-Fi, and tap Allow on the"
-echo "     card \"Tapproval is set up\"."
+echo "Next: open Tapproval on your watch, on the same Wi-Fi as this computer."
+echo "     When it shows \"Tapproval is set up\", tap Allow."
 if [ -n "$had_codex" ] || [ -n "$had_claude" ]; then
   echo ""
   echo "After that:"
   if [ -n "$had_codex" ]; then
-    echo "  Codex: when it next starts, choose \"Trust all\" for Tapproval's two hooks"
-    echo "     (in the ChatGPT app: Settings, Hooks). Until then it asks on the computer."
+    echo "  ChatGPT (Codex): open Settings, then Hooks, and choose \"Trust all\". Then start"
+    echo "     a new chat and send any message. Codex in a terminal: open it again and"
+    echo "     choose \"Trust all and continue\". Until then it asks on the computer."
   fi
   if [ -n "$had_claude" ]; then
-    echo "  Claude Code: your next session sends its questions to the watch."
+    echo "  Claude: nothing more to do. If an open chat still asks on the computer,"
+    echo "     start a new one."
   fi
 fi

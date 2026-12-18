@@ -617,11 +617,12 @@ def _machine_name():
 def advertise(port, txt=None):
     """Advertise the relay over Bonjour so the watch app finds it by itself.
 
-    macOS ships ``dns-sd``; most Linux distributions ship Avahi. Either
-    way it's the system's own tool — no dependencies, per this repo's
-    rules. Returns the child process, or None when neither is available;
-    the relay still works then via the tunnel or a manual address.
-    Never raises.
+    macOS ships ``dns-sd`` and some Linux systems ``avahi-publish``: the
+    system's own tool. Where there is neither (Windows, a fresh Ubuntu)
+    the relay does it itself (tapproval_host.Announcer). Returns the child
+    process or the announcer, which poll and terminate alike, or None when
+    the network port cannot be had; the relay still works then via the
+    tunnel or a manual address. Never raises.
     """
     name = _machine_name()
     # ``txt`` lets the caller reuse a record it already built; each build
@@ -633,15 +634,20 @@ def advertise(port, txt=None):
     elif shutil.which("avahi-publish"):
         command = ["avahi-publish", "-s", name, BONJOUR_TYPE, str(port)] + pairs
     else:
-        # This returned None in complete silence: no log line here, and the
-        # caller prints only on success. "Your watch cannot find this
-        # computer by itself" was reported nowhere at all.
-        note_condition(
-            "bonjour",
-            "Nothing is announcing this computer on the network, so the "
-            "watch cannot find it by itself. Enter its address by hand, or "
-            "install Bonjour (dns-sd) or Avahi.")
-        return None
+        # Windows has neither tool, and Ubuntu's desktop only Avahi's
+        # listening half: the relay announces itself (2026-12-17).
+        try:
+            return _host.Announcer(name, BONJOUR_TYPE, port, pairs,
+                                   (lan_ips() or [""])[0], _computer_name())
+        except OSError as error:
+            # This once returned None in complete silence: "your watch
+            # cannot find this computer by itself" was reported nowhere.
+            note_condition(
+                "bonjour",
+                "This computer could not announce itself on the network (%s), "
+                "so the watch cannot find it by itself. Enter its address by "
+                "hand." % error)
+            return None
     try:
         process = subprocess.Popen(
             command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
