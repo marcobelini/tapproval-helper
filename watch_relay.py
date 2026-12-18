@@ -337,7 +337,7 @@ def helper_provenance(here=None):
         _PROVENANCE = found
     return found
 MAX_BODY = 256 * 1024   # a wrist message of SEND_CHARS in any script, with room
-ANSWER_CHARS = 2000   # a wrist answer's words; ClaudeRiskClassifier.ANSWER_CHARS
+ANSWER_CHARS = wire.ANSWER_CHARS   # a wrist answer's words, the hook's too
 # The most of one message sent from the wrist (/say, /new). Longer is
 # refused with the count, never cut: until 2026-10-16 the cap was 500 and
 # silent, and a dictated brief lost its second half. The watch carries the
@@ -617,11 +617,12 @@ def _machine_name():
 def advertise(port, txt=None):
     """Advertise the relay over Bonjour so the watch app finds it by itself.
 
-    macOS ships ``dns-sd``; most Linux distributions ship Avahi. Either
-    way it's the system's own tool — no dependencies, per this repo's
-    rules. Returns the child process, or None when neither is available;
-    the relay still works then via the tunnel or a manual address.
-    Never raises.
+    macOS ships ``dns-sd`` and some Linux systems ``avahi-publish``: the
+    system's own tool. Where there is neither (Windows, a fresh Ubuntu)
+    the relay does it itself (tapproval_host.Announcer). Returns the child
+    process or the announcer, which poll and terminate alike, or None when
+    the network port cannot be had; the relay still works then via the
+    tunnel or a manual address. Never raises.
     """
     name = _machine_name()
     # ``txt`` lets the caller reuse a record it already built; each build
@@ -633,15 +634,20 @@ def advertise(port, txt=None):
     elif shutil.which("avahi-publish"):
         command = ["avahi-publish", "-s", name, BONJOUR_TYPE, str(port)] + pairs
     else:
-        # This returned None in complete silence: no log line here, and the
-        # caller prints only on success. "Your watch cannot find this
-        # computer by itself" was reported nowhere at all.
-        note_condition(
-            "bonjour",
-            "Nothing is announcing this computer on the network, so the "
-            "watch cannot find it by itself. Enter its address by hand, or "
-            "install Bonjour (dns-sd) or Avahi.")
-        return None
+        # Windows has neither tool, and Ubuntu's desktop only Avahi's
+        # listening half: the relay announces itself (2026-12-17).
+        try:
+            return _host.Announcer(name, BONJOUR_TYPE, port, pairs,
+                                   (lan_ips() or [""])[0], _computer_name())
+        except OSError as error:
+            # This once returned None in complete silence: "your watch
+            # cannot find this computer by itself" was reported nowhere.
+            note_condition(
+                "bonjour",
+                "This computer could not announce itself on the network (%s), "
+                "so the watch cannot find it by itself. Enter its address by "
+                "hand." % error)
+            return None
     try:
         process = subprocess.Popen(
             command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -3639,12 +3645,10 @@ def _peer_pid(sock):
 # screen. A session told this way is remembered by a file named after it,
 # and only such a session is sent the short message (the sign and the
 # words); any other still gets the long one, which explains itself.
-WRIST_BRIEFED_DIR = (os.environ.get("TAPPROVAL_WRIST_BRIEFED_DIR")
-                     or os.path.join(TAPPROVAL_DIR, "data", "wrist-briefed"))
-# Where the relay writes down each wrist message before posting it, for the
-# gate to find (tapproval_wire.wrist_sent_note; 2026-12-02 review, A-L3).
-WRIST_SENT_DIR = (os.environ.get("TAPPROVAL_WRIST_SENT_DIR")
-                  or os.path.join(TAPPROVAL_DIR, "data", "wrist-sent"))
+# And where the relay writes down each wrist message before posting it, for
+# the gate to find (tapproval_wire.wrist_sent_note; 2026-12-02 review, A-L3).
+# Both from tapproval_wire.wrist_dirs, the hook's one answer too.
+WRIST_BRIEFED_DIR, WRIST_SENT_DIR = wire.wrist_dirs()
 WRIST_BRIEFED_KEEP = 30 * 86400         # a session older than this starts again
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{7,63}$")
 # The Claude app shows the message itself; a terminal hides it, so only
@@ -8514,11 +8518,7 @@ def make_home_dirs():
 def _bridge_version(app):
     """An installed bridge's version as a tuple, or None if unreadable."""
     import bridge_install
-    try:
-        return tuple(int(part) for part in
-                     (bridge_install.installed_version(app) or "").split("."))
-    except ValueError:
-        return None
+    return bridge_install.version_tuple(bridge_install.installed_version(app))
 
 
 def _bridge_reads_data_dir():

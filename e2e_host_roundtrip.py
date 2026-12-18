@@ -184,6 +184,56 @@ def one_card(name, argv, env, base, token, home, answer, wait):
         say("        stderr: %r" % err.decode("utf-8", "replace")[-600:])
 
 
+def both_installed(ours, plugins, env, base, token, home):
+    """Someone with the plugin runs the installer too: Claude Code runs both
+    hooks for one question, and the wrist must show it once (2026-12-17)."""
+    needle = "tapproval-e2e-both-%d" % int(time.time() * 1000)
+    event = {"hook_event_name": "PermissionRequest", "session_id": "e2e-both",
+             "cwd": home, "tool_name": "Bash",
+             "tool_input": {"command": "rm -rf build/" + needle}}
+    settings_path = env["CLAUDE_SETTINGS_PATH"]
+    with open(settings_path, encoding="utf-8") as handle:
+        before = handle.read()
+    wired = json.loads(before)
+    # What --watch writes, aimed at this run's relay.
+    wired.setdefault("env", {}).update({"CLAUDE_RISK_MODE": "enforce", "CLAUDE_RISK_RELAY": base,
+                                        "CLAUDE_RISK_RELAY_WAIT": "20"})
+    with open(settings_path, "w", encoding="utf-8") as handle:
+        json.dump(wired, handle)
+    started = []
+    try:
+        for entry, root in ((ours, None), (plugins, ROOT)):
+            hook_env = dict(env, CLAUDE_RISK_MODE="enforce", CLAUDE_RISK_RELAY=base,
+                            CLAUDE_RISK_RELAY_WAIT="20",
+                            CLAUDE_RISK_AUTH_FILE=os.path.join(home, ".tapproval", "data", "auth.json"),
+                            CLAUDE_RISK_AUDIT_LOG=os.path.join(home, "audit.jsonl"))
+            if root:
+                hook_env["CLAUDE_PLUGIN_ROOT"] = root
+            hook = subprocess.Popen(runners(entry)[0][1], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    env=hook_env, cwd=home)
+            hook.stdin.write(json.dumps(event).encode("utf-8"))
+            hook.stdin.close()
+            hook.stdin = None
+            started.append(hook)
+        check(wait_for_card(base, token, needle) is not None, "both: the card reached the relay")
+        time.sleep(3)                        # time for a second one to come
+        cards = [c for c in get(base + "/pending", token).get("cards") or []
+                 if needle in json.dumps(c)]
+        check(len(cards) == 1, "both: one question is one card (saw %d)" % len(cards))
+        for card in cards:
+            decide(base, token, card["id"], "allow")
+        got = [decision_of(h.communicate(timeout=50)[0].decode("utf-8", "replace")) for h in started]
+        check([g for g in got if g] == [{"behavior": "allow"}],
+              "both: one hook brings the answer, the other says nothing")
+    finally:
+        for hook in started:
+            if hook.poll() is None:
+                hook.kill()
+        with open(settings_path, "w", encoding="utf-8") as handle:
+            handle.write(before)
+
+
 def plugin_hook(base):
     """The plugin's PermissionRequest hook, aimed at this run's relay."""
     if base == LIVE_RELAY:
@@ -288,6 +338,10 @@ def main():
         if hook:
             name, argv = runners(hook)[0]
             one_card("installed/%s" % name, argv, env, base, token, home, None, 2)
+
+        if hook:
+            say("both installs at once")
+            both_installed(hook, plugin_hook(base), env, base, token, home)
 
         say("uninstall")
         done = subprocess.run([sys.executable, os.path.join(ROOT, "ClaudeRiskClassifier.py"),

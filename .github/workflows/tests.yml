@@ -61,6 +61,13 @@ jobs:
       # Install, a wrist allow and deny through the real hook, uninstall:
       # the round trip a user's computer makes, on this runner's host.
       - run: python e2e_host_roundtrip.py
+      # hosts only: begin
+      # The one-line installers, for real, where Git and Python are missing:
+      # only a machine that is thrown away can show that.
+      - name: The one-line installer on a fresh computer
+        if: matrix.python == '3.12' && runner.os != 'macOS'
+        run: python e2e_installer.py
+      # hosts only: end
 
   shellcheck:
     runs-on: ubuntu-latest

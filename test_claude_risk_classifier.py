@@ -3460,10 +3460,19 @@ class TestRecapSummary:
 
 
 class TestRelayBonjour:
-    def test_advertise_returns_none_without_dnssd(self, monkeypatch):
-        """Non-macOS hosts have no dns-sd; the relay must degrade quietly."""
+    def test_without_the_systems_tool_the_relay_announces_itself(self, monkeypatch):
+        """Windows has neither dns-sd nor avahi-publish, and Ubuntu's desktop
+        only Avahi's listening half: nothing told the watch where the
+        computer was (2026-12-17). Same facts, said by the relay."""
+        said = []
         monkeypatch.setattr(watch_relay.shutil, "which", lambda _: None)
-        assert watch_relay.advertise(8977) is None
+        monkeypatch.setattr(watch_relay, "lan_ips", lambda: ["192.168.1.9"])
+        monkeypatch.setattr(watch_relay, "_computer_name", lambda: "Test PC")
+        monkeypatch.setattr(watch_relay._host, "Announcer",
+                            lambda *a: said.append(a) or "an announcer")
+        assert watch_relay.advertise(8977, {"ip": "192.168.1.9", "port": "8977"}) == "an announcer"
+        assert said == [("Tapproval on Test PC", watch_relay.BONJOUR_TYPE, 8977,
+                         ["ip=192.168.1.9", "port=8977"], "192.168.1.9", "Test PC")]
 
     def test_advertise_survives_spawn_failure(self, monkeypatch):
         monkeypatch.setattr(watch_relay.shutil, "which", lambda _: "/usr/bin/dns-sd")
@@ -3471,6 +3480,194 @@ class TestRelayBonjour:
             raise OSError("nope")
         monkeypatch.setattr(watch_relay.subprocess, "Popen", boom)
         assert watch_relay.advertise(8977) is None
+
+
+def _dns_question(*asked, ident=0, flags=0, known=()):
+    """A multicast-DNS query as a watch sends one."""
+    import struct
+    import tapproval_host as host
+    name = host._dns_name
+    return (struct.pack(">6H", ident, flags, len(asked), len(known), 0, 0)
+            + b"".join(name(n) + struct.pack(">2H", kind, group) for n, kind, group in asked)
+            + b"".join(name(n) + struct.pack(">2HIH", 12, 1, ttl, len(name(to))) + name(to)
+                       for n, to, ttl in known))
+
+
+def _dns_records(packet):
+    """(id, flags, [(labels, type, group, ttl, data)]) of an answer."""
+    import struct
+    import tapproval_host as host
+    ident, flags, asked, count, _, _ = struct.unpack(">6H", packet[:12])
+    at, out = 12, []
+    for _ in range(asked):
+        at = host._dns_read_name(packet, at)[1] + 4
+    for _ in range(count):
+        labels, at = host._dns_read_name(packet, at)
+        kind, group, ttl, size = struct.unpack(">2HIH", packet[at:at + 10])
+        out.append((labels, kind, group, ttl, packet[at + 10:at + 10 + size]))
+        at += 10 + size
+    assert at == len(packet), "bytes left over"
+    return ident, flags, out
+
+
+class TestTheRelaysOwnAnnouncement:
+    """tapproval_host.Announcer, for a computer whose system has no tool to
+    announce with. No test opens the network: the socket is a stand-in that
+    only remembers. dns-sd itself was shown the real one on 2026-12-17."""
+
+    SERVICE = ("_wristtriage", "_tcp", "local")
+    NAME = "Tapproval on Test PC. No 2"
+    GROUP = ("224.0.0.251", 5353)
+    WATCH = ("192.168.1.20", 5353)
+
+    class Wire:
+        def __init__(self):
+            self.sent, self.joined, self.down, self.closed = [], 0, False, False
+
+        def setsockopt(self, _level, option, _value):
+            import socket
+            if option == socket.IP_ADD_MEMBERSHIP:
+                if self.down:
+                    raise OSError("no network")
+                self.joined += 1
+
+        def sendto(self, packet, to):
+            if self.down:
+                raise OSError("no network")
+            self.sent.append((packet, to))
+
+        def recvfrom(self, _size):
+            import socket
+            import time
+            time.sleep(0.005)
+            raise socket.timeout()
+
+        def close(self):
+            self.closed = True
+
+    @pytest.fixture
+    def made(self, monkeypatch):
+        import tapproval_host as host
+        wire, out = self.Wire(), []
+        monkeypatch.setattr(host.Announcer, "_open", lambda _self: wire)
+
+        def make(address="192.168.1.9", quiet=True, **k):
+            one = host.Announcer(self.NAME, "_wristtriage._tcp", 8977,
+                                 ["ip=" + address, "port=8977"], address, "Test PC", **k)
+            out.append(one)
+            if quiet:                    # what it says unasked is tested apart
+                one.terminate()
+                wire.sent.clear()
+            return one, wire
+        yield make
+        for one in out:
+            one.terminate()
+
+    def test_the_watch_learns_everything_from_one_question(self, made):
+        import socket
+        import struct
+        one, wire = made()
+        one._heard(_dns_question((self.SERVICE, 12, 1)), self.WATCH)
+        ((packet, to),) = wire.sent
+        ident, flags, records = _dns_records(packet)
+        assert (to, ident, flags) == (self.GROUP, 0, 0x8400)
+        by = {r[1]: r for r in records}
+        assert set(by) == {12, 33, 16, 1}
+        instance = (self.NAME,) + self.SERVICE
+        assert by[12][0] == self.SERVICE and by[33][0] == by[16][0] == instance
+        assert struct.unpack(">3H", by[33][4][:6]) == (0, 0, 8977)
+        assert by[16][4] == b"\x0eip=192.168.1.9\x09port=8977"
+        assert by[1][0] == ("Test-PC-tapproval", "local")
+        assert socket.inet_ntoa(by[1][4]) == "192.168.1.9"
+        # Shared by every computer with Tapproval: one may not evict another.
+        assert by[12][2] == 1 and by[33][2] == by[16][2] == by[1][2] == 0x8001
+
+    def test_it_says_nothing_that_was_not_asked_of_it(self, made):
+        one, wire = made()
+        for packet in (_dns_question((("_airplay", "_tcp", "local"), 12, 1)),
+                       _dns_question((self.SERVICE, 12, 1), flags=0x8400),      # an answer
+                       _dns_question((self.SERVICE, 12, 1),
+                                     known=[(self.SERVICE, (self.NAME,) + self.SERVICE, 100)]),
+                       b"", b"\0" * 11, b"\xff" * 40,
+                       b"\0" * 5 + b"\1" + b"\0" * 6 + b"\xc0\x0c" + b"\0\x0c\0\1"):   # points at itself
+            one._heard(packet, self.WATCH)
+        assert wire.sent == []
+
+    def test_any_cut_or_bent_packet_is_survived(self, made):
+        one, _ = made()
+        whole = _dns_question((self.SERVICE, 12, 1), known=[(self.SERVICE, self.SERVICE, 100)])
+        for cut in range(len(whole)):
+            one._heard(whole[:cut], self.WATCH)
+            one._heard(whole[:cut] + bytes((whole[cut] ^ 0xFF,)) + whole[cut + 1:], self.WATCH)
+
+    def test_a_stranger_on_the_internet_gets_no_answer(self, made):
+        """A service that answers anyone can be made to send traffic at
+        somebody else."""
+        one, wire = made()
+        for caller in ("8.8.8.8", "not an address"):
+            one._heard(_dns_question((self.SERVICE, 12, 1)), (caller, 40000))
+        assert wire.sent == []
+
+    def test_a_simple_asker_gets_its_own_question_back(self, made):
+        one, wire = made()
+        one._heard(_dns_question((self.SERVICE, 12, 1), ident=77), ("192.168.1.20", 40000))
+        ((packet, to),) = wire.sent
+        ident, _, records = _dns_records(packet)
+        assert to == ("192.168.1.20", 40000) and ident == 77
+        assert packet[4:6] == b"\0\1" and {r[3] for r in records} == {10}
+
+    def test_a_watch_that_wants_a_direct_answer_gets_one(self, made):
+        one, wire = made()
+        one._heard(_dns_question((self.SERVICE, 12, 0x8001)), self.WATCH)
+        assert [to for _, to in wire.sent] == [self.WATCH, self.GROUP]
+
+    def test_a_flood_of_questions_is_answered_once_a_second(self, made):
+        one, wire = made()
+        for _ in range(50):
+            one._heard(_dns_question((self.SERVICE, 12, 1)), self.WATCH)
+        assert len(wire.sent) == 1
+
+    def test_it_runs_like_a_process_and_takes_its_words_back(self, made):
+        import time
+        one, wire = made(quiet=False)
+        end = time.monotonic() + 5
+        while len(wire.sent) < 2 and time.monotonic() < end:
+            time.sleep(0.01)
+        assert one.poll() is None
+        one.terminate()
+        assert one.poll() is not None and wire.closed
+        lives = [{r[3] for r in _dns_records(p)[2]} for p, _ in wire.sent]
+        assert lives == [{120}, {120}, {0}]
+
+    def test_no_network_yet_is_waited_for(self, made, monkeypatch):
+        """A laptop starts before its Wi-Fi does."""
+        import time
+        import tapproval_host as host
+        clock = [1000.0]
+        monkeypatch.setattr(host.time, "monotonic", lambda: clock[0])
+        wire_down = self.Wire()
+        wire_down.down = True
+        monkeypatch.setattr(host.Announcer, "_open", lambda _self: wire_down)
+        one, _ = made(quiet=False)
+        try:
+            time.sleep(0.05)
+            assert one.poll() is None and wire_down.sent == []
+            wire_down.down = False
+            for _ in range(300):
+                clock[0] += 1
+                time.sleep(0.01)
+                if len(wire_down.sent) >= 2:
+                    break
+            assert len(wire_down.sent) >= 2
+        finally:
+            one.terminate()
+
+    def test_a_long_or_odd_name_still_fits(self):
+        import tapproval_host as host
+        for name in ("é" * 80, "", "a" * 200):
+            packed = host._dns_name((name, "local"))
+            labels, end = host._dns_read_name(packed, 0)
+            assert end == len(packed) and all(len(x.encode()) <= 63 for x in labels)
 
 
 class TestASessionHasOneState:
@@ -6511,7 +6708,7 @@ class TestTheDoubleTapIsTheWatchsOwn:
     or answers, because a pinch on it would send or approve. The short
     screens over the thread keep StaysAtTheEnd."""
 
-    INSIDE = {"SessionDetail.swift", "Cards.swift"}
+    INSIDE = {"SessionDetail.swift", "ArchiveSessionView.swift", "Cards.swift", "ReplySheet.swift"}
 
     def _sources(self):
         folder = os.path.join(_ROOT, "WatchApp", "Tapproval")
@@ -6821,6 +7018,8 @@ class TestTextFollowsTheTextSize:
             'Text(proceed.tile)',
             'Image(systemName: "text.bubble")',     # Reply
             'Text(ThreadReading.pillLabel(',        # the New answer pill
+        },
+        "ReplySheet.swift": {
             '.font(.system(size: 15))',             # a field you tap to type in
             'Text("Send as is")',
             'Text("Back")',
@@ -6837,8 +7036,11 @@ class TestTextFollowsTheTextSize:
             'Text("The session stays")',
             'Image(systemName: "pencil")',          # a command in More
             'Text(command.description ?? command.text)',
+        },
+        "ReplyBlocks.swift": {
             'Image(systemName: "chevron.left.forwardslash.chevron.right")',  # a code block's link
         },
+        "ArchiveSessionView.swift": set(),
     }
 
     def _source(self, name):
@@ -6865,6 +7067,8 @@ class TestTextFollowsTheTextSize:
         return found
 
     @pytest.mark.parametrize("name", ["SettingsScreens.swift", "SessionDetail.swift",
+                                      "ReplySheet.swift", "ReplyBlocks.swift",
+                                      "ArchiveSessionView.swift",
                                       "Sessions.swift", "NewSession.swift",
                                       "DiagnosticsView.swift", "PaywallView.swift"])
     def test_only_marks_buttons_and_the_keypad_keep_a_fixed_size(self, name):
@@ -6993,8 +7197,11 @@ class TestAnICloudCardIsTheWholeCard:
         put the capitalised form mid-sentence ("Answer on Your PC or
         iPhone")."""
         model = self._read("Tapproval", "RelayModel.swift")
+        model += self._read("Tapproval", "RelayConditions.swift")
         assert not re.findall(r'footnote: "\\\(computer\)', model)
         detail = self._read("Tapproval", "SessionDetail.swift")
+        for moved in ("ReplySheet.swift", "ReplyBlocks.swift", "ArchiveSessionView.swift"):
+            detail += self._read("Tapproval", moved)
         assert 'session. \\(computer)' not in detail
         cards = self._read("Tapproval", "Cards.swift")
         assert "Answer on \\(relay.computer) or iPhone" in cards
@@ -14602,6 +14809,61 @@ class TestPluginInstall:
             monkeypatch.delenv(key, raising=False)
         return root
 
+    def _installers_hook(self, tmp_path, **env):
+        script = tmp_path / "installed" / "ClaudeRiskClassifier.py"
+        script.parent.mkdir(exist_ok=True)
+        script.write_text("")
+        settings = {"env": dict({"CLAUDE_RISK_MODE": "enforce",
+                                 "CLAUDE_RISK_RELAY": "http://127.0.0.1:1"}, **env),
+                    "hooks": {"PermissionRequest": [{"matcher": "*", "hooks": [
+                        {"type": "command", "command": crc._quote_path(sys.executable) + " "
+                         + crc._quote_path(str(script))}]}]}}
+        (tmp_path / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+        return script
+
+    def test_with_both_installs_the_plugins_hook_steps_aside(self, plugin, tmp_path, monkeypatch):
+        """Claude Code runs both hooks, and every question came twice: two
+        cards for one command (2026-12-17)."""
+        if crc._host.is_windows():
+            pytest.skip("a PowerShell command line; e2e_host_roundtrip.py runs it there")
+        monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", os.path.dirname(os.path.abspath(crc.__file__)))
+        script = self._installers_hook(tmp_path)
+        assert crc._installed_copy_asks()
+        # Any doubt, and the plugin asks: no card at all would be worse.
+        self._installers_hook(tmp_path, CLAUDE_RISK_MODE="shadow")
+        assert not crc._installed_copy_asks()
+        self._installers_hook(tmp_path, CLAUDE_RISK_RELAY="")
+        assert not crc._installed_copy_asks()
+        self._installers_hook(tmp_path)
+        script.unlink()
+        assert not crc._installed_copy_asks()
+        (tmp_path / "settings.json").write_text("not json")
+        assert not crc._installed_copy_asks()
+        (tmp_path / "settings.json").unlink()
+        assert not crc._installed_copy_asks()
+
+    def test_the_installers_own_hook_never_steps_aside(self, plugin, tmp_path, monkeypatch):
+        self._installers_hook(tmp_path)
+        assert not crc._installed_copy_asks()
+        monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(tmp_path / "somebody-elses-plugin"))
+        assert not crc._installed_copy_asks()
+
+    def test_the_installer_switches_the_plugin_off_and_nothing_else(self, plugin, tmp_path, capsys):
+        """The plugin does not update itself, so one that steps aside may be
+        a version away; switched off, an old one is silent too."""
+        before = {"enabledPlugins": {"tapproval-helper@tapproval": True, "other@market": True}}
+        path = tmp_path / "settings.json"
+        path.write_text(json.dumps(before), encoding="utf-8")
+        assert crc.run_install() == 0                   # without --watch: still shadow
+        assert json.loads(path.read_text(encoding="utf-8"))["enabledPlugins"] == before["enabledPlugins"]
+        capsys.readouterr()
+        assert crc.run_install(then_watch=True) == 0
+        after = json.loads(path.read_text(encoding="utf-8"))
+        assert after["enabledPlugins"] == {"tapproval-helper@tapproval": False, "other@market": True}
+        assert "was switched off" in capsys.readouterr().out
+        assert crc.run_install(then_watch=True) == 0
+        assert "was switched off" not in capsys.readouterr().out
+
     def test_found_through_the_registry(self, plugin):
         found = crc._plugin_install()
         assert found is not None
@@ -15905,12 +16167,12 @@ class TestEveryWordReads:
         assert got >= 4.5, "its grey words read at %.2f:1" % got
 
     def test_no_word_is_faded_on_a_coloured_fill(self):
-        settings, detail = self._source("SettingsScreens.swift"), self._source("SessionDetail.swift")
+        settings, reply = self._source("SettingsScreens.swift"), self._source("ReplySheet.swift")
         price = settings[settings.index("wholePrice(product)), once"):][:200]
         assert ".opacity(" not in price, "the price line is faded on coral again"
-        archive = detail[detail.index('Text("Here and on your computer")'):][:200]
+        archive = reply[reply.index('Text("Here and on your computer")'):][:200]
         assert ".opacity(" not in archive.split("}")[0], "the Archive row's subtitle is faded again"
-        assert 'button("Archive", fill: .wtDeny' in detail, "the Archive button left Deny's red"
+        assert 'button("Archive", fill: .wtDeny' in self._source("ArchiveSessionView.swift"), "the Archive button left Deny's red"
 
 
 class TestPicturesReachTheWrist:
@@ -21729,23 +21991,24 @@ class TestTheInstallerEndsWithTheNextSteps:
         script = self._script()
         ending = script[script.index('echo "Next: open Tapproval'):]
         assert script.index('echo "Next: open Tapproval') > script.index("TAPPROVAL_BASE_READY")
-        assert ending.index('card \\"Tapproval is set up\\"') < ending.index('"After that:"')
+        assert ending.index('When it shows \\"Tapproval is set up\\"') < ending.index('"After that:"')
         assert "python3" not in ending and "git " not in ending
         assert "name is at the top of the watch's list" not in script
 
     @posix_scripts
     def test_codex_alone_gets_its_trust_note_and_the_card(self):
         out = self._ending(codex=True, claude=False)
-        assert "Codex: when it next starts, choose \"Trust all\"" in out
-        assert "Claude Code" not in out
-        assert "send any message" not in out, "the installer already started Tapproval"
-        assert out.index('card "Tapproval is set up".') < out.index("Codex: when it next starts")
+        assert "open Settings, then Hooks, and choose \"Trust all\"" in out
+        assert "a new chat and send any message" in out
+        assert "Claude:" not in out
+        assert out.index('"Tapproval is set up", tap Allow.') < out.index("ChatGPT (Codex):")
 
     @posix_scripts
     def test_claude_code_alone_gets_a_note_not_a_restart_step(self):
         out = self._ending(codex=False, claude=True)
-        assert "Claude Code: your next session sends its questions to the watch." in out
-        assert "start a new session" not in out
+        # Its settings are read again while it runs, so the open chat joins
+        # by itself: 3 of 3 rehearsals (2026-12-17).
+        assert "Claude: nothing more to do." in out
         assert "Codex" not in out
         assert "Next: open Tapproval on your watch" in out
 
@@ -21754,14 +22017,14 @@ class TestTheInstallerEndsWithTheNextSteps:
         out = self._ending(codex=False, claude=False)
         assert "After that" not in out
         assert out.strip().startswith("Next: open Tapproval on your watch")
-        assert out.rstrip().endswith('card "Tapproval is set up".')
+        assert out.rstrip().endswith('When it shows "Tapproval is set up", tap Allow.')
 
     @posix_scripts
     def test_the_watch_comes_first_then_each_agent_in_turn(self):
         out = self._ending(codex=True, claude=True)
         assert out.strip().startswith("Next: open Tapproval on your watch")
         assert (out.index("Next: open Tapproval") < out.index("After that:")
-                < out.index("Codex:") < out.index("Claude Code:"))
+                < out.index("ChatGPT (Codex):") < out.index("Claude:"))
 
     @posix_scripts
     def test_its_ending_survives_curl_pipe_bash(self, tmp_path):
@@ -21794,6 +22057,83 @@ class TestTheInstallerEndsWithTheNextSteps:
             if re.search(r"(^|\s)(git clone|python3) ", code):
                 assert "</dev/null" in code, line
 
+    @posix_scripts
+    @pytest.mark.parametrize("tool, line", [
+        ("apt-get", "sudo apt install -y git python3"), ("dnf", "sudo dnf install -y git python3"),
+        ("pacman", "sudo pacman -S --needed git python"), (None, "system's own app store")])
+    def test_a_missing_git_is_one_plain_sentence_and_nothing_is_changed(self, tmp_path, tool, line):
+        """A fresh Ubuntu has no Git: the script ended on "git: command not
+        found" (2026-12-17)."""
+        folder = tmp_path / "bin"
+        folder.mkdir()
+        (folder / "uname").write_text("#!/bin/sh\necho Linux\n")
+        if tool:
+            (folder / tool).write_text("#!/bin/sh\n")
+        for made in folder.iterdir():
+            made.chmod(0o755)
+        home = tmp_path / "home"
+        home.mkdir()
+        done = subprocess.run([_BASH], input=self._script(), capture_output=True, text=True,
+                              env={"HOME": str(home), "PATH": str(folder)})
+        assert done.returncode == 1
+        assert "not installed yet" in done.stderr and line in done.stderr
+        assert "command not found" not in done.stderr
+        assert "READY" not in done.stdout and list(home.iterdir()) == []
+
+    @posix_scripts
+    def test_it_never_says_ready_when_nothing_was_downloaded_or_started(self, tmp_path):
+        folder, home = tmp_path / "bin", tmp_path / "home"
+        folder.mkdir()
+        home.mkdir()
+        env = {"HOME": str(home), "PATH": "%s:/usr/bin:/bin" % folder}
+
+        def stand_in(name, body):
+            (folder / name).write_text("#!/bin/sh\n" + body)
+            (folder / name).chmod(0o755)
+        stand_in("python3", "exit 0\n")
+        stand_in("git", '[ "$1" = --version ] && exit 0\nexit 128\n')
+        done = subprocess.run([_BASH], input=self._script(), capture_output=True, text=True, env=env)
+        assert done.returncode == 1 and "on the internet" in done.stderr
+        assert "READY" not in done.stdout
+        stand_in("git", "exit 0\n")
+        stand_in("python3", 'case "$*" in *--ensure*) exit 1;; esac\nexit 0\n')
+        done = subprocess.run([_BASH], input=self._script(), capture_output=True, text=True, env=env)
+        assert done.returncode == 1 and "did not start" in done.stderr
+        assert "READY" not in done.stdout
+
+    def test_windows_gets_what_is_missing_before_it_changes_anything(self):
+        """A fresh PC has neither Git nor Python (2026-12-17). Windows' own
+        installer gets them, and what it will do is said first."""
+        path = os.path.join(_ROOT, "install.ps1")
+        if not os.path.isfile(path):
+            pytest.skip("install.ps1 not in this layout")
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        first_change = text.index('if (Test-Path (Join-Path $Dir ".git"))')
+        for needed in ('"Git" "Git.Git"', '"Python" "Python.Python.3.13"'):
+            assert text.index(needed) < first_change
+        assert text.index("which is free. Getting it") < text.index("& winget @ask")
+        assert text.index('--ensure\nif ($LASTEXITCODE -ne 0) { throw') < text.index("TAPPROVAL_BASE_READY")
+
+    def test_windows_survives_a_program_that_complains(self):
+        """Windows PowerShell 5.1 ends a script whose errors stop it when a
+        program writes to a redirected error stream, and the Store's
+        placeholder for Python does just that (e2e_installer.py runs it)."""
+        path = os.path.join(_ROOT, "install.ps1")
+        if not os.path.isfile(path):
+            pytest.skip("install.ps1 not in this layout")
+        stops, silenced = True, 0
+        for line in open(path, encoding="utf-8"):
+            said = re.match(r'\s*\$ErrorActionPreference = "(\w+)"', line)
+            if said:
+                stops = said.group(1) == "Stop"
+            elif line.startswith("}"):
+                stops = True            # a function's own setting ends with it
+            if "2>$null" in line:
+                silenced += 1
+                assert not stops, line
+        assert silenced >= 2
+
     def test_windows_ends_the_same_way(self):
         path = os.path.join(_ROOT, "install.ps1")
         if not os.path.isfile(path):
@@ -21802,11 +22142,11 @@ class TestTheInstallerEndsWithTheNextSteps:
         ending = text.index("# The one step left comes first")
         assert ending > text.index("TAPPROVAL_BASE_READY")
         tail = text[ending:]
-        for words in ("Trust all", "Claude Code: your next session sends", "Next: open Tapproval",
+        for words in ("Trust all", "Claude: nothing more to do", "Next: open Tapproval",
                       "Tapproval is set up", "After that:"):
             assert words in tail
         assert (tail.index("Next: open Tapproval") < tail.index("After that:")
-                < tail.index("Trust all") < tail.index("Claude Code: your next session sends"))
+                < tail.index("Trust all") < tail.index("Claude: nothing more to do"))
         assert text.index("$HadCodex = ") < text.index("--install --watch")
 
 
@@ -21824,9 +22164,21 @@ class TestTheGuideSaysHowTheInstallingSessionJoinsIn:
                     return " ".join(handle.read().split())
         pytest.skip(name + " not in this layout")
 
-    @pytest.mark.parametrize("name", ["README.md", "INSTALL.md"])
-    def test_it_names_the_command(self, name):
-        assert "/reload-plugins" in self._guide(name)
+    def test_only_a_plugin_install_needs_the_command(self):
+        """The installer's hooks are in settings, which Claude Code reads
+        again while it runs: the open session joined 3 of 3 times without
+        it, and newcomers stopped at the word (2026-12-17)."""
+        assert "/reload-plugins" not in self._guide("README.md")
+        guide = self._guide("INSTALL.md")
+        assert "nothing more after the installer" in guide
+        before, _, rest = guide.partition("## As a Claude Code plugin")
+        assert "/reload-plugins" not in before and "/reload-plugins" in rest
+
+    def test_both_guides_lead_with_the_same_one_line(self):
+        line = "tapproval-helper/main/install.sh | bash"
+        for name, later in (("README.md", "As a plugin"), ("INSTALL.md", "/plugin marketplace add")):
+            guide = self._guide(name)
+            assert guide.index(line) < guide.index(later), name
 
     def test_it_no_longer_says_that_session_cannot(self):
         text = self._guide("INSTALL.md")
@@ -25187,13 +25539,17 @@ class TestConditionsAreSaidOutLoud:
         watch_relay.note_condition("tunnel", "off, differently")
         assert "off, differently" in capsys.readouterr().err
 
-    def test_bonjour_with_no_tool_at_all_is_no_longer_silent(self, monkeypatch):
+    def test_bonjour_that_cannot_be_had_at_all_is_not_silent(self, monkeypatch):
         """The exact hole: advertise() returned None with no log line, and
         its caller prints only on success, so "the watch cannot find this
         computer" was reported nowhere."""
+        def taken(*a, **k):
+            raise OSError("address in use")
         monkeypatch.setattr(watch_relay.shutil, "which", lambda _name: None)
-        assert watch_relay.advertise(8977) is None
-        assert [c["key"] for c in watch_relay.conditions()] == ["bonjour"]
+        monkeypatch.setattr(watch_relay._host, "Announcer", taken)
+        assert watch_relay.advertise(8977, {}) is None
+        (told,) = watch_relay.conditions()
+        assert told["key"] == "bonjour" and "address by hand" in str(told)
 
     def test_a_successful_start_withdraws_the_complaint(self, monkeypatch):
         """At startup the announcer is withdrawn on exec — there is no
@@ -30412,13 +30768,17 @@ class TestOneSimulatorRunAtATimeOnThisMac:
 
     def test_the_ci_job_outlasts_its_wait_for_a_turn(self):
         """The wait counts against the job's clock: at 45 minutes a run that
-        waited behind another was cancelled, which read as a failure."""
+        waited behind another was cancelled, which read as a failure. At
+        ninety, one that waited the whole hour and was then given the turn was
+        cancelled in its flows (2026-12-17). Besides the wait a run needs
+        about nine minutes before it, for the Python checks, and up to
+        thirty-five after it."""
         (workflow,) = _ci_files(".github/workflows/tests.yml")
         mini = workflow[workflow.index("runs-on: [self-hosted, macOS, tapproval-mini]"):]
         minutes = int(re.search(r"timeout-minutes: (\d+)", mini).group(1))
         turn = open(self.TURN, encoding="utf-8").read()
         wait = int(re.search(r"limit=\$\{SIM_TURN_WAIT:-(\d+)\}", turn).group(1))
-        assert minutes * 60 >= wait + 25 * 60, "the job is cancelled while it waits its turn"
+        assert minutes * 60 >= wait + 50 * 60, "a run that waited its whole hour is cancelled at its work"
 
     def test_a_run_started_in_another_language_still_holds_its_turn(self, tmp_path):
         """A waiter compares the holder's start time with what it reads
@@ -37617,3 +37977,1563 @@ class TestHereDocumentsNeverHideCommands:
             "command": "x=$(cat <<A <<B\na\nA\nb\nB\n) && rm -rf ~/work"}, Risk.HIGH)["headline"]
         assert "more" in headline or "rm" in headline or "Delete" in headline
 
+
+
+class TestTheHookAndTheRelayShareOneAnswerEach:
+    """Three facts the hook and the relay each spelled out for themselves,
+    each with a comment asking the other to keep the same: the length of a
+    wrist answer, the two folders of the wrist gate, and how a bridge's
+    version is read. One home each now (tapproval_wire, bridge_install)."""
+
+    def test_the_answer_limit_is_one_number(self):
+        import tapproval_wire
+        assert crc.ANSWER_CHARS == watch_relay.ANSWER_CHARS == tapproval_wire.ANSWER_CHARS == 2000
+
+    def test_both_sides_find_the_gates_folders_in_the_same_place(self):
+        assert (crc.WRIST_BRIEFED_DIR, crc.WRIST_SENT_DIR) == \
+            (watch_relay.WRIST_BRIEFED_DIR, watch_relay.WRIST_SENT_DIR)
+
+    def test_the_folders_follow_their_variables_and_default_to_the_data_folder(self, monkeypatch,
+                                                                              tmp_path):
+        import tapproval_wire
+        monkeypatch.delenv("TAPPROVAL_WRIST_BRIEFED_DIR", raising=False)
+        monkeypatch.delenv("TAPPROVAL_WRIST_SENT_DIR", raising=False)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        data = os.path.join(str(tmp_path), ".tapproval", "data")
+        assert tapproval_wire.wrist_dirs() == (os.path.join(data, "wrist-briefed"),
+                                               os.path.join(data, "wrist-sent"))
+        monkeypatch.setenv("TAPPROVAL_WRIST_BRIEFED_DIR", str(tmp_path / "b"))
+        monkeypatch.setenv("TAPPROVAL_WRIST_SENT_DIR", str(tmp_path / "s"))
+        assert tapproval_wire.wrist_dirs() == (str(tmp_path / "b"), str(tmp_path / "s"))
+
+    @pytest.mark.parametrize("text, expected", [
+        ("1.1.4", (1, 1, 4)), ("1.0.0", (1, 0, 0)), ("2", (2,)),
+        ("", None), (None, None), ("1.1.4-beta", None), ("1..1", None), ("v1.1", None)])
+    def test_a_bridge_version_is_read_one_way(self, text, expected):
+        import bridge_install
+        assert bridge_install.version_tuple(text) == expected
+
+    @pytest.mark.parametrize("installed, registers", [
+        ("1.1.0", True), ("1.1.4", True), ("1.0.9", False), (None, False), ("junk", False)])
+    def test_whether_a_bridge_registers_itself_is_read_as_before(self, monkeypatch,
+                                                                  installed, registers):
+        import bridge_install
+        monkeypatch.setattr(bridge_install, "installed_version", lambda app=None: installed)
+        assert bridge_install.registers_itself("x.app") is registers
+        assert watch_relay._bridge_version("x.app") == bridge_install.version_tuple(installed)
+
+
+class TestTheRecoveryCommands:
+    """`--pair`, `--pair-reset` and `--rotate-token` are what a user's agent
+    runs when a watch cannot connect (run_admin). No test ran them: a
+    wrong path would open no pairing, and a missed failure would print
+    "Pairing is open" over nothing. The relay is never asked for real
+    here: _admin_call is recorded."""
+
+    @staticmethod
+    def _args(pair=False, pair_reset=False, rotate_token=False):
+        import argparse
+        return argparse.Namespace(pair=pair, pair_reset=pair_reset, rotate_token=rotate_token)
+
+    @pytest.fixture
+    def relay(self, monkeypatch):
+        """A running relay that answers each admin path with ``replies``."""
+        state = {"running": True, "asked": [], "replies": {}}
+        monkeypatch.setattr(watch_relay, "_probe_relay",
+                            lambda timeout=2: {"ok": True} if state["running"] else None)
+
+        def call(path, timeout=5):
+            state["asked"].append(path)
+            return state["replies"].get(path)
+        monkeypatch.setattr(watch_relay, "_admin_call", call)
+        return state
+
+    def test_nothing_is_asked_of_a_relay_that_is_not_running(self, relay, capsys):
+        relay["running"] = False
+        for args in (self._args(pair=True), self._args(pair_reset=True),
+                     self._args(rotate_token=True)):
+            assert watch_relay.run_admin(args) == 1
+        assert relay["asked"] == []
+        said = capsys.readouterr()
+        assert said.out == "", "stdout says nothing when nothing was done"
+        assert said.err.count("Tapproval is not running on this computer") == 3
+
+    def test_pair_opens_pairing_and_says_for_how_long(self, relay, capsys):
+        relay["replies"]["/admin/pair-open"] = {"ok": True, "seconds": 300}
+        assert watch_relay.run_admin(self._args(pair=True)) == 0
+        assert relay["asked"] == ["/admin/pair-open"]
+        out = capsys.readouterr().out
+        assert "Pairing is open for 5 minutes" in out
+        assert "Forgot" not in out
+
+    def test_an_answer_without_a_length_says_the_usual_one(self, relay, capsys):
+        relay["replies"]["/admin/pair-open"] = {"ok": True}
+        assert watch_relay.run_admin(self._args(pair=True)) == 0
+        minutes = int(watch_relay.PAIR_WINDOW_SECONDS) // 60
+        assert "Pairing is open for %d minutes" % minutes in capsys.readouterr().out
+
+    def test_pair_reset_forgets_every_device_first(self, relay, capsys):
+        relay["replies"]["/admin/pair-reset"] = {"ok": True, "seconds": 120}
+        assert watch_relay.run_admin(self._args(pair_reset=True)) == 0
+        assert relay["asked"] == ["/admin/pair-reset"], "a reset never only opens pairing"
+        out = capsys.readouterr().out
+        assert out.index("Forgot every paired device.") < out.index("Pairing is open for 2 minutes")
+
+    @pytest.mark.parametrize("flag, path", [("pair", "/admin/pair-open"),
+                                            ("pair_reset", "/admin/pair-reset")])
+    def test_a_refused_pairing_is_a_failure_and_claims_nothing(self, relay, capsys, flag, path):
+        assert watch_relay.run_admin(self._args(**{flag: True})) == 1
+        assert relay["asked"] == [path]
+        said = capsys.readouterr()
+        assert said.out == ""
+        assert "Could not open pairing." in said.err
+
+    def test_rotate_replaces_the_keys_and_opens_no_pairing(self, relay, capsys):
+        relay["replies"]["/admin/rotate"] = {"ok": True}
+        assert watch_relay.run_admin(self._args(rotate_token=True)) == 0
+        assert relay["asked"] == ["/admin/rotate"]
+        out = capsys.readouterr().out
+        assert out.startswith("New keys in place.") and "Pairing is open" not in out
+
+    def test_a_refused_rotation_is_a_failure_and_claims_nothing(self, relay, capsys):
+        assert watch_relay.run_admin(self._args(rotate_token=True)) == 1
+        assert relay["asked"] == ["/admin/rotate"]
+        said = capsys.readouterr()
+        assert said.out == "" and "Could not rotate the keys." in said.err
+
+    def test_rotation_wins_over_pairing_when_both_are_asked(self, relay, capsys):
+        relay["replies"]["/admin/rotate"] = {"ok": True}
+        assert watch_relay.run_admin(self._args(pair=True, rotate_token=True)) == 0
+        assert relay["asked"] == ["/admin/rotate"]
+
+
+class TestTheEncryptedListenerStarts:
+    """_start_tls decides whether the encrypted listener runs beside the
+    main one, and its four outcomes had no test: loopback (nobody to
+    encrypt for), no identity, a taken port (said on the wrist, and the
+    relay carries on), and running. Nothing here binds a real port."""
+
+    @staticmethod
+    def _args(host="0.0.0.0", tls_port=18443):
+        import argparse
+        return argparse.Namespace(host=host, tls_port=tls_port, allow_simulator=False, port=18977)
+
+    @pytest.fixture(autouse=True)
+    def _isolate(self, monkeypatch):
+        monkeypatch.setattr(watch_relay, "TLS_INFO", None)
+        watch_relay.clear_condition("no_tls")
+        yield
+        watch_relay.clear_condition("no_tls")
+
+    @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
+    def test_a_relay_on_loopback_encrypts_nothing_and_makes_no_certificate(self, monkeypatch, host):
+        made = []
+        monkeypatch.setattr(watch_relay, "ensure_tls_identity", lambda *a, **k: made.append(1))
+        assert watch_relay._start_tls(self._args(host=host), None, None) is False
+        assert made == [] and watch_relay.TLS_INFO is None
+
+    def test_no_identity_means_no_listener(self, monkeypatch):
+        monkeypatch.setattr(watch_relay, "ensure_tls_identity", lambda *a, **k: None)
+        served = []
+        monkeypatch.setattr(watch_relay, "serve_tls", lambda *a, **k: served.append(1))
+        assert watch_relay._start_tls(self._args(), None, None) is False
+        assert served == [] and watch_relay.TLS_INFO is None
+
+    @pytest.mark.parametrize("error", [OSError(48, "Address already in use"), ValueError("bad key")])
+    def test_a_taken_port_is_said_on_the_wrist_and_costs_only_the_encryption(self, monkeypatch,
+                                                                            capsys, error):
+        monkeypatch.setattr(watch_relay, "ensure_tls_identity", lambda *a, **k: ("c.pem", "k.pem"))
+
+        def refuse(*a, **k):
+            raise error
+        monkeypatch.setattr(watch_relay, "serve_tls", refuse)
+        assert watch_relay._start_tls(self._args(tls_port=18443), None, None) is None
+        said = {c["key"]: c for c in watch_relay.conditions()}
+        assert "no_tls" in said
+        assert "18443" in json.dumps(said["no_tls"]), "the wrist is told which port"
+        assert watch_relay.TLS_INFO is None, "no fingerprint for a listener that is not there"
+        assert "encrypted port 18443 unavailable" in capsys.readouterr().err
+
+    def test_a_running_listener_hands_out_its_port_and_fingerprint(self, monkeypatch):
+        monkeypatch.setattr(watch_relay, "ensure_tls_identity", lambda *a, **k: ("c.pem", "k.pem"))
+        monkeypatch.setattr(watch_relay, "tls_fingerprint", lambda cert: "ab" * 32)
+        served = []
+
+        class Server:
+            def serve_forever(self):
+                served.append("serving")
+
+        given = {}
+
+        def serve(host, port, cert, key, **kw):
+            given.update(host=host, port=port, cert=cert, key=key, **kw)
+            return Server(), None
+        monkeypatch.setattr(watch_relay, "serve_tls", serve)
+        queue, auth = object(), object()
+        server = watch_relay._start_tls(self._args(host="0.0.0.0", tls_port=18443), queue, auth)
+        assert isinstance(server, Server)
+        assert given["port"] == 18443 and given["cert"] == "c.pem" and given["key"] == "k.pem"
+        assert given["queue"] is queue and given["auth"] is auth, "the main listener's own routes"
+        assert given["plain_port"] == 18977
+        assert watch_relay.TLS_INFO == {"port": 18443, "sha256": "ab" * 32}
+        for _ in range(50):
+            if served:
+                break
+            time.sleep(0.02)
+        assert served == ["serving"], "the listener was never started"
+        assert "no_tls" not in {c["key"] for c in watch_relay.conditions()}
+@pytest.mark.private_layout
+class TestTheSimulatorKeyIsIssuedInOnePlace:
+    """Eight e2e scripts carried the same seven lines that issue the
+    Simulator a device key (it cannot pair). They are e2e_issue_key in
+    e2e-lib.sh now: one copy to keep right, and every script uses it."""
+
+    LIB = os.path.join(_ROOT, "WatchApp", "e2e-lib.sh")
+
+    def test_no_script_issues_a_key_of_its_own(self):
+        scripts = sorted(glob.glob(os.path.join(_ROOT, "WatchApp", "*-e2e.sh")))
+        if not scripts:
+            pytest.skip("no e2e scripts in this layout")
+        own = [os.path.basename(p) for p in scripts
+               if "issue_device(" in open(p, encoding="utf-8").read()]
+        # setup-e2e.sh's issue also marks the setup card as owed, which
+        # must happen in the same breath as the key: its own on purpose.
+        assert own == ["setup-e2e.sh"], "issue the key with e2e_issue_key: %s" % own
+        using = [os.path.basename(p) for p in scripts
+                 if "e2e_issue_key " in open(p, encoding="utf-8").read()]
+        assert len(using) >= 8, using
+
+    def test_the_key_it_prints_is_one_the_relay_in_that_home_accepts(self, tmp_path):
+        """Run for real, in a throwaway home: the printed key opens the
+        relay's own key file there, and no other home is touched."""
+        if not os.path.isfile(self.LIB) or not shutil.which("bash"):
+            pytest.skip("no e2e library or bash here")
+        home = tmp_path / "home"
+        home.mkdir()
+        done = subprocess.run(
+            ["bash", "-c", '. "$1" || exit 1; e2e_issue_key "$2" sim-test HOME="$3"',
+             "e2e", self.LIB, _ROOT, str(home)],
+            capture_output=True, text=True, timeout=60,
+            env={k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_RISK_")})
+        assert done.returncode == 0, done.stderr
+        key = done.stdout.strip()
+        assert key and "\n" not in key, done.stdout
+        auth = watch_relay.Auth(path=str(home / ".tapproval" / "data" / "auth.json"))
+        assert auth.device_for(key) is not None, "the relay in that home does not know the key"
+        assert auth.device_for(key + "x") is None
+class TestTheUntestedCornersOfTheClassifier:
+    """Branches of the decision code that no test reached, found by
+    measuring the suite (2026-12-17). Each holds a tier the classifier
+    already gives; a change that lowers one now fails here first."""
+
+    B = "{a,b,c,d,e,f,g,h}" * 4          # more spellings than anyone reads
+
+    def _tier(self, command):
+        result = crc.classify({"tool_name": "Bash", "tool_input": {"command": command}})
+        return result["risk"], result["rules"]
+
+    @pytest.mark.parametrize("command", ["rm -rf ~/" + B, "rm -rf $HOME/" + B,
+                                         "rm -rf /" + B, "rm -rf {~,/x}" + B])
+    def test_a_delete_from_home_or_the_root_too_wide_to_read_is_critical(self, command):
+        risk, rules = self._tier(command)
+        assert risk == crc.Risk.CRITICAL and "rm-catastrophic" in rules, (command, rules)
+
+    def test_a_secret_folder_too_wide_to_read_is_a_secret(self):
+        risk, rules = self._tier("cat ~/." + self.B)
+        assert risk >= crc.Risk.HIGH and "secret-access" in rules, rules
+
+    def test_a_wide_spelling_in_a_plain_folder_stays_a_read(self):
+        risk, _ = self._tier("cat docs/" + self.B)
+        assert risk == crc.Risk.SAFE
+
+    @pytest.mark.parametrize("command", ["echo $(ls", "echo `ls", "x=$(rm -rf /"])
+    def test_a_substitution_that_cannot_be_read_is_critical(self, command):
+        risk, rules = self._tier(command)
+        assert risk == crc.Risk.CRITICAL and "cmd-substitution-unread" in rules, rules
+
+    def test_substitutions_nested_past_any_honest_command_are_critical(self):
+        depth = crc._SUBSTITUTION_DEPTH + 2
+        risk, rules = self._tier("echo " + "$(" * depth + "ls" + ")" * depth)
+        assert risk == crc.Risk.CRITICAL, rules
+        assert any(rule.endswith("cmd-substitution-unread") for rule in rules), rules
+
+    def test_administrator_privileges_asked_from_inline_code_count_as_sudo(self):
+        command = ("python3 -c 'import os; os.system(\"osascript -e \\\"do shell script "
+                   "\\\\\\\"id\\\\\\\" with administrator privileges\\\"\")'")
+        risk, rules = self._tier(command)
+        assert risk >= crc.Risk.HIGH and "sudo" in rules, rules
+
+    @pytest.mark.parametrize("command", ["env -S 'rm -rf ~", "ssh host 'rm -rf /"])
+    def test_an_unclosed_quote_does_not_hide_what_runs(self, command):
+        risk, rules = self._tier(command)
+        assert risk == crc.Risk.CRITICAL, (command, rules)
+
+    @pytest.mark.parametrize("tool, given, tier, rule", [
+        ("WebSearch", {"query": "x"}, "LOW", "web-search"),
+        ("WebFetch", {"url": "https://example.com"}, "MEDIUM", "network-egress"),
+        ("Task", {"prompt": "x"}, "MEDIUM", "spawns-agents"),
+        ("Agent", {"prompt": "x"}, "MEDIUM", "spawns-agents"),
+        ("Workflow", {"script": "x"}, "MEDIUM", "spawns-agents"),
+    ])
+    def test_each_tool_kind_keeps_its_tier(self, tool, given, tier, rule):
+        result = crc.classify({"tool_name": tool, "tool_input": given})
+        assert result["risk"] == crc.Risk[tier] and result["rules"] == [rule]
+
+
+class TestTheHookFallsBackToAHuman:
+    """Hard constraint 3: whatever goes wrong, the hook leaves the question
+    with the human and still writes a valid answer. The two ways in that
+    no test reached: an event that is not an object, and a fault inside."""
+
+    def _run(self, raw):
+        out = io.StringIO()
+        code = crc.run_hook(stdin=io.StringIO(raw), stdout=out)
+        return code, json.loads(out.getvalue())
+
+    @pytest.mark.parametrize("raw", ["[1, 2]", '"Bash"', "42"])
+    def test_an_event_that_is_not_an_object_goes_to_the_human(self, raw, capsys):
+        code, said = self._run(raw)
+        assert said == crc.ESCALATE_FALLBACK
+        assert "decision" not in json.dumps(said), "no decision: the human answers"
+        assert "not a JSON object" in capsys.readouterr().err
+
+    def test_a_fault_while_classifying_goes_to_the_human(self, monkeypatch, capsys):
+        def broken(event):
+            raise RuntimeError("a fault nobody planned for")
+        monkeypatch.setattr(crc, "classify", broken)
+        event = {"hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                 "tool_input": {"command": "ls"}, "session_id": "s", "cwd": "/tmp"}
+        code, said = self._run(json.dumps(event))
+        assert said == crc.ESCALATE_FALLBACK
+        assert "a fault nobody planned for" in capsys.readouterr().err
+
+    def test_a_reader_that_goes_away_early_is_not_an_error(self, monkeypatch):
+        def write():
+            raise BrokenPipeError
+        closed = []
+        monkeypatch.setattr(crc.sys, "stdout", type("Out", (), {"close": lambda self: closed.append(1)})())
+        assert crc._guarded(write) == 0
+        assert closed == [1]
+class TestTheHostsLocksAndPrivacyChecks:
+    """tapproval_host's locks keep two writers off one card file, and
+    owner_only decides whether the key file is private. The suite ran
+    neither the waiting lock nor Windows' reading of grants (measured
+    2026-12-17). Every test here runs on every host: the Windows reading
+    is pure text, fed the grants a real file would give."""
+
+    def test_a_held_lock_turns_a_second_holder_away_until_let_go(self, tmp_path):
+        path = str(tmp_path / "card.lock")
+        first = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        second = os.open(path, os.O_RDWR)
+        try:
+            tapproval_host.lock(first)
+            assert tapproval_host.try_lock(second) is False
+            tapproval_host.unlock(first)
+            assert tapproval_host.try_lock(second) is True
+            tapproval_host.unlock(second)
+        finally:
+            os.close(first)
+            os.close(second)
+
+    def test_letting_go_twice_or_of_a_closed_file_never_raises(self, tmp_path):
+        descriptor = os.open(str(tmp_path / "x"), os.O_RDWR | os.O_CREAT, 0o600)
+        tapproval_host.unlock(descriptor)
+        os.close(descriptor)
+        tapproval_host.unlock(descriptor)
+
+    def test_a_failure_that_is_not_contention_is_not_read_as_taken(self, tmp_path):
+        # A closed descriptor is EBADF, not "someone else holds it".
+        descriptor = os.open(str(tmp_path / "x"), os.O_RDWR | os.O_CREAT, 0o600)
+        os.close(descriptor)
+        with pytest.raises(OSError):
+            tapproval_host.try_lock(descriptor)
+
+    SID = "S-1-5-21-1-2-3-1001"
+
+    def _windows(self, monkeypatch, sddl, sid=SID, spellings=None):
+        monkeypatch.setattr(tapproval_host, "native_windows", lambda: True)
+        monkeypatch.setattr(tapproval_host, "_windows_user_sid", lambda: sid)
+        monkeypatch.setattr(tapproval_host, "_windows_dacl", lambda path: sddl)
+        monkeypatch.setattr(tapproval_host, "_windows_sid_spellings",
+                            lambda s: spellings or {s})
+        return tapproval_host.owner_only("C:\\Users\\x\\.tapproval\\keys.json")
+
+    def test_on_windows_one_protected_grant_to_this_user_is_private(self, monkeypatch):
+        assert self._windows(monkeypatch, "D:P(A;;FA;;;%s)" % self.SID) is True
+        assert self._windows(monkeypatch, "D:PAI(A;OICI;FA;;;%s)" % self.SID) is True
+
+    @pytest.mark.parametrize("sddl, why", [
+        ("D:(A;;FA;;;%s)" % SID, "grants inherited from the folder above can return"),
+        ("D:P(A;;FA;;;%s)(A;;FR;;;S-1-5-32-545)" % SID, "every user of the computer may read"),
+        ("D:P(A;;FA;;;%s)(A;;FR;;;WD)" % SID, "everyone may read"),
+        ("D:P(A;ID;FA;;;%s)" % SID, "the grant is inherited"),
+        ("D:P", "no grant at all"),
+        ("D:P(A;;FA;;;S-1-5-21-9-9-9-500)", "a grant to someone else only"),
+    ])
+    def test_on_windows_anything_else_is_not_private(self, monkeypatch, sddl, why):
+        assert self._windows(monkeypatch, sddl) is False, why
+
+    def test_on_windows_a_denial_does_not_count_as_a_grant(self, monkeypatch):
+        sddl = "D:P(D;;FA;;;WD)(A;;FA;;;%s)" % self.SID
+        assert self._windows(monkeypatch, sddl) is True
+
+    def test_on_windows_this_user_may_be_spelled_by_name(self, monkeypatch):
+        sddl = "D:P(A;;FA;;;OW)"
+        assert self._windows(monkeypatch, sddl, spellings={self.SID, "OW"}) is True
+
+    @pytest.mark.parametrize("sid, sddl", [
+        ("", "D:P(A;;FA;;;%s)" % SID),          # this user unknown
+        (SID, ""),                               # the grants unreadable
+        (SID, "O:BAG:SY"),                       # no list of grants at all
+    ])
+    def test_on_windows_what_cannot_be_told_is_none_never_yes(self, monkeypatch, sid, sddl):
+        assert self._windows(monkeypatch, sddl, sid=sid) is None
+
+    def test_on_windows_a_failing_call_is_none(self, monkeypatch):
+        def fails(path):
+            raise OSError("access denied")
+        monkeypatch.setattr(tapproval_host, "native_windows", lambda: True)
+        monkeypatch.setattr(tapproval_host, "_windows_user_sid", lambda: self.SID)
+        monkeypatch.setattr(tapproval_host, "_windows_dacl", fails)
+        assert tapproval_host.owner_only("x") is None
+
+    def test_on_windows_making_a_file_private_writes_one_grant(self, monkeypatch):
+        written = []
+        monkeypatch.setattr(tapproval_host, "native_windows", lambda: True)
+        monkeypatch.setattr(tapproval_host, "_windows_user_sid", lambda: self.SID)
+        monkeypatch.setattr(tapproval_host, "_windows_set_dacl",
+                            lambda path, sddl: written.append((path, sddl)) or True)
+        assert tapproval_host.restrict_to_owner("f") is True
+        assert tapproval_host.restrict_to_owner("d", folder=True) is True
+        assert written == [("f", "D:P(A;;FA;;;%s)" % self.SID),
+                           ("d", "D:P(A;OICI;FA;;;%s)" % self.SID)]
+        # What it writes, the check reads as private.
+        for _path, sddl in written:
+            assert self._windows(monkeypatch, sddl) is True
+
+    def test_on_windows_making_private_without_knowing_the_user_says_no(self, monkeypatch):
+        monkeypatch.setattr(tapproval_host, "native_windows", lambda: True)
+        monkeypatch.setattr(tapproval_host, "_windows_user_sid", lambda: "")
+        assert tapproval_host.restrict_to_owner("f") is False
+class TestTheRelayLosesNothingWhenAWriteFails:
+    """Failure paths in the relay that no test reached (measured
+    2026-12-17): a private file written whole or not at all, the lock that
+    keeps two relays from starting at once, Claude Code's own config when
+    the relay trusts a folder for it, and Stop from the wrist when a reply
+    will not end. Each keeps the old state and says what happened."""
+
+    # A private file (keys, state): whole or not at all.
+
+    @pytest.mark.parametrize("fault", [OSError("disk full"), KeyboardInterrupt()])
+    def test_a_failed_private_write_keeps_the_old_file_and_leaves_no_temporary(
+            self, tmp_path, monkeypatch, fault):
+        own = tmp_path / "own"
+        own.mkdir()
+        path = own / "keys.json"
+        path.write_text("old", encoding="utf-8")
+
+        def replace(src, dst):
+            raise fault
+        monkeypatch.setattr(watch_relay.os, "replace", replace)
+        with pytest.raises(type(fault)):
+            watch_relay._write_private_atomic(str(path), "new")
+        assert path.read_text(encoding="utf-8") == "old"
+        assert sorted(p.name for p in own.iterdir()) == ["keys.json"]
+
+    # One relay starting at a time.
+
+    def test_the_start_lock_turns_a_second_starter_away(self, tmp_path):
+        path = str(tmp_path / "data" / "start.lock")
+        with watch_relay._process_lock(path) as first:
+            assert first is True
+            with watch_relay._process_lock(path) as second:
+                assert second is False
+        with watch_relay._process_lock(path) as again:
+            assert again is True, "a lock let go is free again"
+        assert os.path.exists(path), "never unlinked: contenders lock one file"
+
+    def test_a_starter_that_may_wait_waits_its_time_then_gives_up(self, tmp_path):
+        path = str(tmp_path / "start.lock")
+        with watch_relay._process_lock(path):
+            began = time.monotonic()
+            with watch_relay._process_lock(path, wait=0.3) as waited:
+                assert waited is False
+            assert time.monotonic() - began >= 0.3
+
+    def test_a_starter_that_waits_gets_the_lock_once_it_is_let_go(self, tmp_path, monkeypatch):
+        path = str(tmp_path / "start.lock")
+        answers = iter([False, False, True])
+        monkeypatch.setattr(watch_relay._host, "try_lock", lambda descriptor: next(answers))
+        with watch_relay._process_lock(path, wait=5) as got:
+            assert got is True
+
+    def test_a_lock_that_cannot_be_asked_for_is_not_held(self, tmp_path, monkeypatch):
+        def broken(descriptor):
+            raise OSError("no locks on this disk")
+        monkeypatch.setattr(watch_relay._host, "try_lock", broken)
+        with watch_relay._process_lock(str(tmp_path / "start.lock"), wait=5) as got:
+            assert got is False
+        blocked = tmp_path / "a-file"
+        blocked.write_text("", encoding="utf-8")
+        with watch_relay._process_lock(str(blocked / "start.lock")) as got:
+            assert got is False, "a folder that cannot be made is no lock"
+
+    # Claude Code's config, when a folder started from the wrist is trusted.
+
+    def _config(self, tmp_path, projects):
+        tmp_path = tmp_path / "own"
+        tmp_path.mkdir()
+        config = tmp_path / "claude.json"
+        config.write_text(json.dumps({"projects": projects, "other": 1}), encoding="utf-8")
+        folder = tmp_path / "work"
+        folder.mkdir()
+        return config, str(folder)
+
+    def test_an_entry_that_is_not_a_table_is_left_as_it_is(self, tmp_path):
+        config, folder = self._config(tmp_path, {})
+        before = json.dumps({"projects": {folder: "odd"}, "other": 1})
+        config.write_text(before, encoding="utf-8")
+        assert watch_relay.trust_folder(folder, str(config)) is False
+        assert config.read_text(encoding="utf-8") == before
+
+    def test_a_config_claude_code_keeps_rewriting_is_never_replaced(self, tmp_path, monkeypatch):
+        config, folder = self._config(tmp_path, {})
+        real = watch_relay.tempfile.mkstemp
+        rewrites = []
+
+        def meanwhile(*args, **kwargs):
+            made = real(*args, **kwargs)
+            text = json.dumps({"projects": {}, "other": len(rewrites) + 2})
+            config.write_text(text + " " * len(rewrites), encoding="utf-8")
+            rewrites.append(text)
+            return made
+        monkeypatch.setattr(watch_relay.tempfile, "mkstemp", meanwhile)
+        assert watch_relay.trust_folder(folder, str(config)) is False
+        assert len(rewrites) == 2, "read again once, then left to the person at the Mac"
+        assert '"hasTrustDialogAccepted"' not in config.read_text(encoding="utf-8")
+        assert [p.name for p in config.parent.iterdir() if p.name.startswith(".claude.json.")] == []
+
+    def test_a_write_that_fails_keeps_claude_codes_config_and_no_temporary(
+            self, tmp_path, monkeypatch):
+        config, folder = self._config(tmp_path, {})
+        before = config.read_text(encoding="utf-8")
+
+        def chmod(path, mode):
+            raise OSError("read-only disk")
+        monkeypatch.setattr(watch_relay.os, "chmod", chmod)
+        assert watch_relay.trust_folder(folder, str(config)) is False
+        assert config.read_text(encoding="utf-8") == before
+        assert sorted(p.name for p in config.parent.iterdir()) == ["claude.json", "work"]
+
+    def test_trusting_touches_that_one_key_and_nothing_else(self, tmp_path):
+        config, folder = self._config(tmp_path, {"/elsewhere": {"x": 1}})
+        assert watch_relay.trust_folder(folder, str(config)) is True
+        after = json.loads(config.read_text(encoding="utf-8"))
+        assert after == {"projects": {"/elsewhere": {"x": 1},
+                                      folder: {"hasTrustDialogAccepted": True}},
+                         "other": 1}
+
+    # Stop from the wrist, when the reply will not end or cannot be reached.
+
+    SID = "e0e0e0e0-2222-4000-8000-00000000stop"
+
+    def _stop(self, monkeypatch, kill, gone):
+        monkeypatch.setattr(watch_relay, "session_registry", lambda: {})
+        monkeypatch.setattr(watch_relay, "resolve_session",
+                            lambda prefix, registry=None: (self.SID, "/tmp"))
+        monkeypatch.setattr(watch_relay, "_wrist_runs", lambda sid: [4242])
+        monkeypatch.setattr(watch_relay, "END_WAIT_SECONDS", 0.3)
+        monkeypatch.setattr(watch_relay, "_gone", gone)
+        monkeypatch.setattr(watch_relay.os, "kill", kill)
+        return watch_relay.stop_session(self.SID[:8])
+
+    def test_a_reply_that_will_not_end_is_said_so(self, monkeypatch):
+        said = self._stop(monkeypatch, lambda pid, sig: None, lambda pid: False)
+        assert said == "Still running; try again"
+
+    def test_a_reply_already_gone_counts_as_stopped(self, monkeypatch):
+        def kill(pid, sig):
+            raise ProcessLookupError
+        assert self._stop(monkeypatch, kill, lambda pid: True) == "stopped"
+
+    def test_a_reply_this_user_may_not_signal_is_left_to_the_computer(self, monkeypatch):
+        def kill(pid, sig):
+            raise PermissionError
+        said = self._stop(monkeypatch, kill, lambda pid: False)
+        assert said == "Only the computer can stop this session"
+
+    @pytest.mark.parametrize("found", [None, OSError("unreadable"), ValueError("not a rollout")])
+    def test_a_codex_chat_that_cannot_be_found_is_named_unknown(self, monkeypatch, found):
+        import codex_sessions
+
+        def find(prefix):
+            if isinstance(found, Exception):
+                raise found
+            return found
+        monkeypatch.setattr(codex_sessions, "find_rollout", find)
+        assert watch_relay.stop_session("thread", agent="codex") == "Unknown Codex chat"
+
+
+class TestTheUsersOwnSettingsAreNeverLost:
+    """Claude Code's settings.json and Codex's hooks.json hold the user's
+    own hooks and settings, not only ours. The ways a write fails, and the
+    files the installer will not read, ran in no test (measured
+    2026-12-17). Each must leave the user's file exactly as it was."""
+
+    @pytest.fixture
+    def codex(self, tmp_path, monkeypatch):
+        home = tmp_path / "codex"
+        home.mkdir()
+        monkeypatch.setenv("CODEX_HOME", str(home))
+        return home / "hooks.json"
+
+    @pytest.mark.parametrize("fault", [OSError("disk full"), KeyboardInterrupt()])
+    def test_a_settings_write_that_fails_keeps_the_old_file_and_no_temporary(
+            self, tmp_path, monkeypatch, fault):
+        folder = tmp_path / "own"
+        folder.mkdir()
+        path = folder / "settings.json"
+        path.write_text('{"mine": true}\n', encoding="utf-8")
+
+        def replace(src, dst):
+            raise fault
+        monkeypatch.setattr(crc.os, "replace", replace)
+        with pytest.raises(type(fault)):
+            crc._write_settings(str(path), {"mine": True, "hooks": {}})
+        assert path.read_text(encoding="utf-8") == '{"mine": true}\n'
+        assert sorted(p.name for p in folder.iterdir()) == ["settings.json"]
+
+    def test_a_settings_file_behind_a_link_is_written_where_it_lives(self, tmp_path):
+        real = tmp_path / "dotfiles" / "settings.json"
+        real.parent.mkdir()
+        real.write_text("{}", encoding="utf-8")
+        link = tmp_path / "claude" / "settings.json"
+        link.parent.mkdir()
+        try:
+            os.symlink(str(real), str(link))
+        except (OSError, NotImplementedError):
+            pytest.skip("this host makes no links without rights")
+        crc._write_settings(str(link), {"written": 1})
+        assert os.path.islink(str(link)), "the link stays a link"
+        assert json.loads(real.read_text(encoding="utf-8")) == {"written": 1}
+
+    @pytest.mark.parametrize("text", ["{not json", '{"hooks": ["theirs"]}', '{"hooks": 5}',
+                                      '{"hooks": {"PermissionRequest": {"theirs": 1}}}'])
+    def test_codex_hooks_it_cannot_read_are_left_exactly_alone(self, codex, text, capsys):
+        codex.write_text(text, encoding="utf-8")
+        assert crc.install_codex() is None
+        assert crc.uninstall_codex() is False
+        assert codex.read_text(encoding="utf-8") == text
+        assert "left alone" in capsys.readouterr().out
+        assert [p.name for p in codex.parent.iterdir()] == ["hooks.json"], "no backup of nothing"
+
+    def test_uninstall_without_us_in_codex_changes_nothing(self, codex):
+        theirs = {"hooks": {"PermissionRequest": [{"matcher": "*", "hooks": [
+            {"type": "command", "command": "someone-else", "timeout": 5}]}]}}
+        codex.write_text(json.dumps(theirs), encoding="utf-8")
+        before = codex.read_text(encoding="utf-8")
+        assert crc.uninstall_codex() is False
+        assert codex.read_text(encoding="utf-8") == before
+        assert [p.name for p in codex.parent.iterdir()] == ["hooks.json"]
+
+    def test_uninstall_keeps_the_rest_and_drops_only_an_emptied_hooks_table(self, codex):
+        codex.write_text(json.dumps({"model": "x"}), encoding="utf-8")
+        assert crc.install_codex() == "installed"
+        assert crc.uninstall_codex() is True
+        assert json.loads(codex.read_text(encoding="utf-8")) == {"model": "x"}
+        backups = [p.name for p in codex.parent.iterdir() if ".bak-" in p.name]
+        assert len(backups) == 2, "each write was backed up first"
+
+    def test_no_codex_here_means_no_codex_file(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "absent"))
+        assert crc.install_codex() is None
+        assert crc.uninstall_codex() is False
+        assert not (tmp_path / "absent").exists()
+
+
+class TestANewSessionFromTheWristStartsOnceOrNotAtAll:
+    """New session from the wrist carries a request id, so a retry over a
+    bad connection reads the first answer instead of starting a second
+    session. Its refusals (a bad id, a store that cannot be read, a second
+    send while one runs, too many at once) ran in no test (measured
+    2026-12-17). Each must answer plainly and start nothing."""
+
+    ID = "7" * 32
+
+    @pytest.fixture
+    def relay(self, fresh_auth, monkeypatch):
+        watch_relay.LIMITS.reset()
+        ran = []
+        monkeypatch.setattr(watch_relay, "start_session",
+                            lambda path, text: ran.append((path, text)) or "started")
+        server, _queue = watch_relay.serve(port=0, auth=_known_watch(fresh_auth))
+        _serve(server)
+        yield "http://127.0.0.1:%d" % server.server_address[1], ran
+        server.shutdown()
+        server.server_close()
+        watch_relay.LIMITS.reset()
+
+    def _new(self, base, request_id=ID, text="go"):
+        return relay_call(base + "/new", token="bootstraptoken", method="POST",
+                          body={"path": "/p", "text": text, "request_id": request_id})
+
+    @pytest.mark.parametrize("bad", ["not-an-id", "../../keys", "", "7" * 31])
+    def test_a_request_id_that_is_not_one_starts_nothing(self, relay, bad):
+        base, ran = relay
+        assert self._new(base, bad) == (400, {"ok": False, "status": "invalid request id"})
+        reply = relay_call(base + "/new-receipt?id=" + bad, token="bootstraptoken")
+        assert reply == (400, {"ok": False, "status": "invalid request id"})
+        assert ran == []
+
+    def test_a_receipt_store_that_cannot_be_read_starts_nothing(self, relay, monkeypatch):
+        base, ran = relay
+
+        def broken(self, key, fingerprint=None):
+            raise watch_relay.NewReceipts.Error("database is locked")
+        monkeypatch.setattr(watch_relay.NewReceipts, "read", broken)
+        assert self._new(base) == (503, {"ok": False, "status": "receipt unavailable"})
+        reply = relay_call(base + "/new-receipt?id=" + self.ID, token="bootstraptoken")
+        assert reply == (503, {"ok": False, "status": "unknown"})
+        assert ran == []
+
+    def test_a_second_send_while_one_runs_starts_nothing(self, relay):
+        base, ran = relay
+        gate = watch_relay.LIMITS.gate("say", 1)
+        assert gate.acquire(blocking=False)
+        try:
+            reply = self._new(base)
+        finally:
+            gate.release()
+        assert reply == (429, {"ok": False, "status": "a message is already being sent"})
+        assert ran == []
+        assert self._new(base) == (200, {"ok": True, "status": "started"}), \
+            "refused, not claimed: the same id goes through once the other send ends"
+        assert ran == [("/p", "go")]
+
+    def test_too_many_new_sessions_in_a_minute_are_refused(self, relay):
+        base, ran = relay
+        answers = [self._new(base, "%032x" % n, text="go %d" % n)[0] for n in range(8)]
+        assert answers[:6] == [200] * 6
+        assert answers[6:] == [429, 429]
+        assert len(ran) == 6
+
+    def test_an_unknown_receipt_is_said_so(self, relay):
+        base, ran = relay
+        reply = relay_call(base + "/new-receipt?id=" + "8" * 32, token="bootstraptoken")
+        assert reply == (404, {"ok": False, "status": "unknown"})
+        assert ran == []
+
+
+class TestARepairThatCannotFinishLosesNothing:
+    """Repair puts the helper's checkout on a signed release, keeping what
+    was there first. Each step can fail: git refusing to keep the old
+    commit or the edits, a listing that fails, a loose file that will not
+    move, the last checkout. No test made them fail (measured
+    2026-12-17). Whichever fails, it must say why and run nothing
+    destructive after it: no reset, no checkout."""
+
+    class Git:
+        """A stand-in for git: each subcommand answers as told."""
+
+        def __init__(self, fail=(), dirty=False, ours="", theirs=""):
+            self.fail, self.dirty, self.ours, self.theirs = set(fail), dirty, ours, theirs
+            self.ran = []
+
+        def __call__(self, here, *args, timeout=30):
+            step = next(a for a in args if a != "-c" and not a.startswith("user."))
+            step = {"stash": "stash", "update-ref": "update-ref:" + args[1].split("-")[0]}.get(
+                step, step)
+            self.ran.append(step)
+            out, code = "", 0
+            if step == "stash":
+                out = "abc123\n" if "stash" not in self.fail else ""
+            elif step == "diff":
+                code = 1 if self.dirty else 0
+            elif step == "ls-files":
+                out = self.ours
+            elif step == "ls-tree":
+                out = self.theirs
+            if step in self.fail and step != "stash":
+                code = 128
+            return subprocess.CompletedProcess(args, code, out, "fatal: %s refused\n" % step)
+
+    def _repair(self, tmp_path, monkeypatch, git):
+        here = tmp_path / "helper"
+        (here / ".git").mkdir(parents=True)
+        monkeypatch.setattr(watch_relay, "_git", git)
+        return here, watch_relay._put_on_release(str(here), "c0ffee")
+
+    @pytest.mark.parametrize("fail, dirty, said", [
+        ({"update-ref:refs/tapproval/before"}, False, "fatal: update-ref:refs/tapproval/before refused"),
+        ({"stash"}, True, "the edits here could not be kept"),
+        ({"update-ref:refs/tapproval/edits"}, True, "fatal: update-ref:refs/tapproval/edits refused"),
+        ({"ls-files"}, False, "fatal: ls-files refused"),
+        ({"ls-tree"}, False, "fatal: ls-tree refused"),
+    ])
+    def test_a_step_that_fails_stops_before_anything_is_thrown_away(
+            self, tmp_path, monkeypatch, fail, dirty, said):
+        git = self.Git(fail=fail, dirty=dirty)
+        _, why = self._repair(tmp_path, monkeypatch, git)
+        assert said in why
+        assert "reset" not in git.ran and "checkout" not in git.ran, git.ran
+
+    def test_a_loose_file_that_will_not_move_stops_it(self, tmp_path, monkeypatch):
+        git = self.Git(ours="new_file.py\0", theirs="new_file.py\0ClaudeRiskClassifier.py\0")
+        here = tmp_path / "helper"
+        (here / ".git").mkdir(parents=True)
+        (here / "new_file.py").write_text("loose\n", encoding="utf-8")
+        real = os.replace
+
+        def stuck(src, dst):
+            if str(src).endswith("new_file.py"):
+                raise PermissionError("in use")
+            return real(src, dst)
+        monkeypatch.setattr(watch_relay, "_git", git)
+        monkeypatch.setattr(watch_relay.os, "replace", stuck)
+        why = watch_relay._put_on_release(str(here), "c0ffee")
+        assert why == "new_file.py could not be moved aside (PermissionError)"
+        assert (here / "new_file.py").read_text(encoding="utf-8") == "loose\n"
+        assert "checkout" not in git.ran
+
+    def test_files_the_release_does_not_know_are_never_moved(self, tmp_path, monkeypatch):
+        git = self.Git(ours="data/auth.json\0new_file.py\0", theirs="new_file.py\0")
+        here = tmp_path / "helper"
+        (here / ".git").mkdir(parents=True)
+        (here / "data").mkdir()
+        (here / "data" / "auth.json").write_text("the key file", encoding="utf-8")
+        (here / "new_file.py").write_text("loose\n", encoding="utf-8")
+        monkeypatch.setattr(watch_relay, "_git", git)
+        assert watch_relay._put_on_release(str(here), "c0ffee") == ""
+        assert (here / "data" / "auth.json").read_text(encoding="utf-8") == "the key file"
+        assert [p.read_text(encoding="utf-8") for p in here.glob("repair-*/new_file.py")] == ["loose\n"]
+
+    def test_the_last_checkout_failing_is_said(self, tmp_path, monkeypatch):
+        git = self.Git(fail={"checkout"})
+        _, why = self._repair(tmp_path, monkeypatch, git)
+        assert why == "fatal: checkout refused"
+
+    def test_edits_are_kept_before_they_are_reset(self, tmp_path, monkeypatch):
+        git = self.Git(dirty=True)
+        _, why = self._repair(tmp_path, monkeypatch, git)
+        assert why == ""
+        order = [step for step in git.ran if step in (
+            "update-ref:refs/tapproval/before", "update-ref:refs/tapproval/edits", "reset", "checkout")]
+        assert order == ["update-ref:refs/tapproval/before", "update-ref:refs/tapproval/edits",
+                         "reset", "checkout"]
+
+
+class TestACardTheRelayCannotHoldFallsBackToTheTerminal:
+    """POST /card is how every question reaches the wrist. When the relay
+    cannot hold one (32 already waiting) it must answer "none", so the
+    terminal asks as if no watch were there. That, a wait time that is
+    not a number, and the clamp on it ran in no test (measured
+    2026-12-17)."""
+
+    CARD = {"tier": "HIGH", "headline": "rm -rf build", "detail": "rm -rf build"}
+
+    @pytest.fixture
+    def relay(self, fresh_auth):
+        watch_relay.LIMITS.reset()
+        auth = _known_watch(fresh_auth)
+        auth.devices = []
+        server, queue = watch_relay.serve(port=0, auth=auth)
+        _serve(server)
+        yield "http://127.0.0.1:%d" % server.server_address[1], queue, auth
+        server.shutdown()
+        server.server_close()
+        watch_relay.LIMITS.reset()
+
+    @pytest.fixture
+    def waits(self, relay, monkeypatch):
+        """Each wait the relay asks the queue for, answered at once."""
+        _, queue, _ = relay
+        seen = []
+
+        def submit(card, wait, **_):
+            seen.append(wait)
+            return "c1", "none", None
+        monkeypatch.setattr(queue, "submit", submit)
+        return seen
+
+    def _post(self, relay, **body):
+        base, _, auth = relay
+        return signed_call(base + "/card", auth.bootstrap, dict({"card": self.CARD}, **body))[:2]
+
+    def test_a_full_relay_answers_none_and_holds_nothing(self, relay):
+        _, queue, _ = relay
+        gate = watch_relay.LIMITS.gate("card", 32)
+        taken = 0
+        while gate.acquire(blocking=False):
+            taken += 1
+        try:
+            status, body = self._post(relay, wait=30)
+        finally:
+            for _ in range(taken):
+                gate.release()
+        assert taken == 32
+        assert (status, body) == (200, {"id": "", "decision": "none"})
+        assert queue.pending() == [], "no card the watch could answer for nobody"
+
+    @pytest.mark.parametrize("wait, expected", [
+        ("soon", watch_relay.DEFAULT_WAIT), (None, watch_relay.DEFAULT_WAIT),
+        ([5], watch_relay.DEFAULT_WAIT), (-3, 0.0), (10 ** 9, watch_relay.MAX_WAIT),
+        (2.5, 2.5)])
+    def test_the_wait_is_a_number_inside_its_bounds(self, relay, waits, wait, expected):
+        status, body = self._post(relay, wait=wait)
+        assert (status, body["decision"]) == (200, "none")
+        assert waits == [expected]
+
+    def test_no_wait_given_is_the_default(self, relay, waits):
+        assert self._post(relay)[0] == 200
+        assert waits == [watch_relay.DEFAULT_WAIT]
+
+    def test_a_codex_card_yields_without_a_second_question(self, relay, waits):
+        base, queue, auth = relay
+        card = dict(self.CARD, agent="codex")
+        status, body = signed_call(base + "/card", auth.bootstrap, {"card": card, "wait": 30})[:2]
+        assert (status, body) == (200, {"id": "", "decision": "none"})
+        assert waits == [], "Codex asks on its own; a second card would be a second approval"
+
+    def test_dont_ask_reaches_every_hook_as_an_allow(self, relay, monkeypatch):
+        _, queue, _ = relay
+        monkeypatch.setattr(queue, "submit", lambda card, wait, **_: ("c2", "dont_ask", None))
+        assert self._post(relay, wait=1) == (
+            200, {"id": "c2", "decision": "allow", "dont_ask": True})
+
+
+class TestDontAskSaysEverythingItWouldAllow:
+    """"Don't ask again" on the wrist writes a rule the terminal keeps. The
+    row's words are the only place the wearer sees what that rule allows,
+    so a row that grants both a folder and commands must name both. Those
+    rows, and a write row naming too many folders, ran in no test
+    (measured 2026-12-17)."""
+
+    @staticmethod
+    def _rules(*commands):
+        return {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+                "rules": [{"toolName": "Bash", "ruleContent": c} for c in commands]}
+
+    @staticmethod
+    def _dirs(*dirs, where="localSettings"):
+        return {"type": "addDirectories", "destination": where, "directories": list(dirs)}
+
+    def _row(self, tool, *updates):
+        return crc.dont_ask_row({"tool_name": tool, "cwd": "/w",
+                                 "permission_suggestions": list(updates)})
+
+    def test_one_folder_and_one_command_are_both_named(self):
+        label, kept = self._row("Bash", self._dirs("/data"), self._rules("npm test:*"))
+        assert "/data" in label and "npm test:*" in label
+        assert len(kept) == 2
+
+    def test_several_folders_and_commands_are_all_named(self):
+        label, kept = self._row("Bash", self._dirs("/a", "/b"), self._rules("ls:*", "cat:*"))
+        for word in ("/a", "/b", "ls:*", "cat:*"):
+            assert word in label, word
+        assert kept == [self._dirs("/a", "/b"), self._rules("ls:*", "cat:*")]
+
+    def test_a_row_too_long_to_read_is_no_row(self):
+        assert self._row("Bash", self._dirs("/" + "d" * 90), self._rules("c" * 90 + ":*")) is None
+
+    def test_a_write_row_naming_too_many_folders_is_no_row(self):
+        dirs = ["/f%d" % n for n in range(crc.DONT_ASK_MAX_ITEMS + 1)]
+        assert self._row("Edit", self._dirs(*dirs, where="session")) is None
+        assert self._row("Edit", self._dirs(*dirs[:2], where="session")) is not None
+
+    def test_a_rule_for_another_tool_hidden_in_a_bash_row_is_no_row(self):
+        sneaky = self._rules("ls:*")
+        sneaky["rules"].append({"toolName": "Write", "ruleContent": "/etc/**"})
+        assert self._row("Bash", sneaky) is None
+
+
+class TestAWristMessageGoesToTheRightAgent:
+    """say_to_session sends a wrist message to the agent whose session it
+    is. Codex's chats go to Codex; a message marked for Claude Code never
+    goes to a Codex chat; an agent that is not installed starts nothing.
+    Those routes ran in no test (measured 2026-12-18)."""
+
+    @pytest.fixture
+    def world(self, monkeypatch):
+        import codex_sessions
+        import codex_talk
+        seen = {"codex": [], "claude": [], "noted": []}
+        monkeypatch.setattr(codex_sessions, "find_rollout", lambda prefix, *a, **k: None)
+        monkeypatch.setattr(codex_sessions, "matching_rollouts", lambda prefix, *a, **k: [])
+        monkeypatch.setattr(codex_sessions, "_rollout_meta",
+                            lambda path: {"session_id": "cx-full-id"})
+        monkeypatch.setattr(crc, "ensure_codex_on_path", lambda: "/bin/codex")
+        monkeypatch.setattr(codex_talk, "send",
+                            lambda prefix, text, binary, *a, **k:
+                            seen["codex"].append((prefix, text, binary)) or "sent")
+        monkeypatch.setattr(watch_relay, "_spawn_detached",
+                            lambda command, *a, **k: seen["claude"].append(command))
+        monkeypatch.setattr(watch_relay.wrist_turns, "note",
+                            lambda session, agent: seen["noted"].append((session, agent)))
+        monkeypatch.setattr(watch_relay, "session_registry", lambda: {})
+        monkeypatch.setattr(watch_relay, "resolve_session",
+                            lambda prefix, projects, registry=None: ("abcdef1234", "/tmp"))
+        monkeypatch.setattr(watch_relay, "say_guard", lambda *a, **k: None)
+        monkeypatch.setattr(watch_relay, "ensure_claude_on_path", lambda: True)
+        monkeypatch.setattr(watch_relay, "signed_in", lambda *a, **k: True)
+        return seen
+
+    def _codex_chat(self, monkeypatch):
+        import codex_sessions
+        monkeypatch.setattr(codex_sessions, "find_rollout",
+                            lambda prefix, *a, **k: "/rollouts/rollout-cx.jsonl")
+
+    def test_an_agent_nobody_knows_starts_nothing(self, world):
+        assert watch_relay.say_to_session("abcdef", "hi", agent="grok") == "unknown agent"
+        assert world == {"codex": [], "claude": [], "noted": []}
+
+    def test_a_codex_chat_goes_to_codex_and_its_turn_is_watched(self, world, monkeypatch):
+        self._codex_chat(monkeypatch)
+        assert watch_relay.say_to_session("cx", "what is left?") == "sent"
+        assert world["codex"] == [("cx", "what is left?", "/bin/codex")]
+        assert world["claude"] == []
+        assert world["noted"] == [("cx-full-id", "codex")]
+
+    def test_a_message_for_claude_never_reaches_a_codex_chat(self, world, monkeypatch):
+        self._codex_chat(monkeypatch)
+        assert (watch_relay.say_to_session("cx", "hi", agent="claude")
+                == "session belongs to Codex")
+        assert world == {"codex": [], "claude": [], "noted": []}
+
+    def test_codex_not_installed_starts_nothing(self, world, monkeypatch):
+        self._codex_chat(monkeypatch)
+        monkeypatch.setattr(crc, "ensure_codex_on_path", lambda: None)
+        assert (watch_relay.say_to_session("cx", "hi")
+                == "Codex is not installed on your computer")
+        assert world == {"codex": [], "claude": [], "noted": []}
+
+    def test_a_codex_send_that_fails_is_not_watched_for_a_turn(self, world, monkeypatch):
+        import codex_talk
+        self._codex_chat(monkeypatch)
+        monkeypatch.setattr(codex_talk, "send", lambda *a, **k: "Codex is busy")
+        assert watch_relay.say_to_session("cx", "hi") == "Codex is busy"
+        assert world["noted"] == []
+
+    def test_claude_not_installed_starts_nothing(self, world, monkeypatch):
+        monkeypatch.setattr(watch_relay, "ensure_claude_on_path", lambda: False)
+        assert watch_relay.say_to_session("abcdef", "hi") == "claude not on PATH"
+        assert world == {"codex": [], "claude": [], "noted": []}
+
+    def test_a_claude_message_starts_claude_once_and_is_watched(self, world):
+        assert watch_relay.say_to_session("abcdef", "hi") == "sent"
+        assert len(world["claude"]) == 1 and world["claude"][0][:3] == [
+            "claude", "--resume", "abcdef1234"]
+        assert world["codex"] == []
+        assert world["noted"] == [("abcdef1234", "claude")]
+
+
+class TestAnArchiveFromTheWristActsOnceOrNotAtAll:
+    """A swipe to archive carries a request id, so a retry over a bad
+    connection reads the first answer instead of archiving twice. Its
+    refusals (an id used for another session, a second swipe while one
+    runs, a receipt store that fails half-way, a wearer's approval found
+    later) ran in no test (measured 2026-12-18). Each must answer plainly
+    and act at most once."""
+
+    ID = "5" * 32
+
+    @pytest.fixture
+    def relay(self, fresh_auth, monkeypatch):
+        watch_relay.LIMITS.reset()
+        acted = []
+        answer = {"status": "archived"}
+        monkeypatch.setattr(watch_relay, "archive_session",
+                            lambda sid, waiting=(), agent=None:
+                            acted.append(sid) or answer["status"])
+        monkeypatch.setattr(watch_relay, "claude_app_archived", lambda *a, **k: False)
+        server, _queue = watch_relay.serve(port=0, auth=_known_watch(fresh_auth))
+        _serve(server)
+        yield "http://127.0.0.1:%d" % server.server_address[1], acted, answer
+        server.shutdown()
+        server.server_close()
+        watch_relay.LIMITS.reset()
+
+    def _archive(self, base, request_id=ID, session="abc12345"):
+        return relay_call(base + "/archive", token="bootstraptoken", method="POST",
+                          body={"session_id": session, "request_id": request_id})
+
+    def test_a_retry_reads_the_first_answer_and_archives_once(self, relay):
+        base, acted, _ = relay
+        assert self._archive(base) == (200, {"ok": True, "status": "archived"})
+        assert self._archive(base) == (200, {"ok": True, "status": "archived"})
+        assert acted == ["abc12345"]
+
+    def test_a_request_id_that_is_not_one_archives_nothing(self, relay):
+        base, acted, _ = relay
+        assert self._archive(base, "not-an-id") == (400, {"ok": False, "status": "invalid request id"})
+        assert acted == []
+
+    def test_an_id_used_for_another_session_archives_nothing(self, relay):
+        base, acted, _ = relay
+        assert self._archive(base)[0] == 200
+        assert self._archive(base, session="other999") == (
+            409, {"ok": False, "status": "request id already used"})
+        assert acted == ["abc12345"]
+
+    def test_a_receipt_store_that_cannot_be_read_archives_nothing(self, relay, monkeypatch):
+        base, acted, _ = relay
+
+        def broken(self, key, fingerprint=None):
+            raise watch_relay.NewReceipts.Error("database is locked")
+        monkeypatch.setattr(watch_relay.NewReceipts, "read", broken)
+        assert self._archive(base) == (503, {"ok": False, "status": "receipt unavailable"})
+        assert acted == []
+
+    def test_a_claim_that_cannot_be_written_archives_nothing(self, relay, monkeypatch):
+        base, acted, _ = relay
+
+        def broken(self, key, fingerprint, now=None):
+            raise OSError("disk full")
+        monkeypatch.setattr(watch_relay.NewReceipts, "claim", broken)
+        assert self._archive(base) == (503, {"ok": False, "status": "unknown"})
+        assert acted == []
+
+    def test_a_second_swipe_while_one_runs_archives_nothing(self, relay):
+        base, acted, _ = relay
+        gate = watch_relay.LIMITS.gate("say", 1)
+        assert gate.acquire(blocking=False)
+        try:
+            reply = self._archive(base)
+        finally:
+            gate.release()
+        assert reply == (429, {"ok": False, "status": "a message is already being sent"})
+        assert acted == []
+        assert self._archive(base) == (200, {"ok": True, "status": "archived"}), \
+            "refused, not claimed: the same id goes through once the other send ends"
+        assert acted == ["abc12345"]
+
+    def test_too_many_archives_in_a_minute_are_refused(self, relay):
+        base, acted, _ = relay
+        answers = [self._archive(base, "%032x" % n, session="s%07d" % n)[0] for n in range(8)]
+        assert answers[:6] == [200] * 6
+        assert answers[6:] == [429, 429]
+        assert len(acted) == 6
+
+    def test_an_answer_the_wearer_finishes_later_is_read_again_not_redone(self, relay, monkeypatch):
+        """"asked" means the app put the question to the wearer; a retry
+        reads the app's own record, and once it says archived, so does
+        the receipt, without archiving a second time."""
+        base, acted, answer = relay
+        answer["status"] = "asked"
+        assert self._archive(base) == (200, {"ok": True, "status": "asked"})
+        assert self._archive(base) == (200, {"ok": True, "status": "asked"})
+        monkeypatch.setattr(watch_relay, "claude_app_archived", lambda *a, **k: True)
+        watch_relay.LIMITS.reset()
+        assert self._archive(base) == (200, {"ok": True, "status": "archived"})
+        monkeypatch.setattr(watch_relay, "claude_app_archived", lambda *a, **k: False)
+        assert self._archive(base) == (200, {"ok": True, "status": "archived"}), \
+            "the receipt keeps what the app's record said"
+        assert acted == ["abc12345"]
+
+    def test_a_failed_archive_says_why_and_is_kept_as_said(self, relay):
+        base, acted, answer = relay
+        answer["status"] = "a card is waiting"
+        assert self._archive(base) == (200, {"ok": False, "status": "a card is waiting"})
+        assert self._archive(base) == (200, {"ok": False, "status": "a card is waiting"})
+        assert acted == ["abc12345"]
+
+
+class TestFindingTheRelaysOwnProcesses:
+    """pids_running is how the relay finds a stray copy of itself or an old
+    travel tunnel to stop. On a Mac and Linux it asks pgrep; that branch
+    ran in no test (measured 2026-12-18). It must return only whole pids,
+    and nothing when pgrep cannot answer: a wrong pid would be stopped."""
+
+    @pytest.fixture
+    def host(self, monkeypatch):
+        import subprocess
+        import tapproval_host
+        asked = []
+        reply = {"out": "", "raise": None}
+
+        def run(command, **kwargs):
+            asked.append(command)
+            if reply["raise"]:
+                raise reply["raise"]
+            return subprocess.CompletedProcess(command, 0, stdout=reply["out"], stderr="")
+        monkeypatch.setattr(tapproval_host, "native_windows", lambda: False)
+        monkeypatch.setattr(subprocess, "run", run)
+        return tapproval_host, asked, reply
+
+    def test_it_asks_pgrep_for_the_whole_command_line(self, host):
+        h, asked, reply = host
+        reply["out"] = "4242\n17\n"
+        assert h.pids_running("watch_relay.py --host") == [4242, 17]
+        assert asked == [["pgrep", "-f", "watch_relay.py --host"]]
+
+    def test_only_whole_numbers_are_pids(self, host):
+        h, _asked, reply = host
+        reply["out"] = "4242\npgrep: warning\n-1\n12a\n"
+        assert h.pids_running("x") == [4242]
+
+    def test_nothing_found_is_an_empty_list(self, host):
+        h, _asked, _reply = host
+        assert h.pids_running("x") == []
+
+    @pytest.mark.parametrize("failure", ["missing", "slow"])
+    def test_a_pgrep_that_cannot_answer_names_no_process(self, host, failure):
+        import subprocess
+        h, _asked, reply = host
+        reply["raise"] = (FileNotFoundError("pgrep") if failure == "missing"
+                          else subprocess.TimeoutExpired("pgrep", 5))
+        assert h.pids_running("x") == []
+
+
+class TestTheAnnouncerWatchdogBacksOff:
+    """The watchdog looks at the network announcer every few seconds and
+    restarts it when it died. Its pacing ran in no test (measured
+    2026-12-18): a relay restarting a dying announcer every five seconds
+    for ever is a fork bomb with good intentions. Each restart in a row
+    must double the wait up to the cap, a good look must bring it back,
+    the address must be asked after only on good looks, and "none" or
+    "down" must end the loop."""
+
+    def _run(self, monkeypatch, outcomes):
+        advertiser = watch_relay._Advertiser.__new__(watch_relay._Advertiser)
+        slept, followed = [], []
+        script = iter(outcomes)
+        here, real_sleep = threading.current_thread(), time.sleep
+        # time is one module for every thread: count only this loop's sleeps.
+        monkeypatch.setattr(watch_relay.time, "sleep", lambda seconds: slept.append(seconds)
+                            if threading.current_thread() is here else real_sleep(seconds))
+        advertiser.check_once = lambda: next(script)
+        advertiser.follow_address = lambda: followed.append(sum(slept))
+        advertiser._watch()
+        return slept, followed
+
+    def test_restarts_in_a_row_double_the_wait_up_to_the_cap(self, monkeypatch):
+        slept, _ = self._run(monkeypatch, ["restarted"] * 6 + ["down"])
+        assert slept == [5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 60.0]
+
+    def test_a_good_look_brings_the_wait_straight_back(self, monkeypatch):
+        slept, _ = self._run(monkeypatch, ["restarted", "restarted", "fine", "none"])
+        assert slept == [5.0, 10.0, 20.0, 5.0]
+
+    def test_the_address_is_asked_after_once_a_minute_of_good_looks(self, monkeypatch):
+        slept, followed = self._run(monkeypatch, ["fine"] * 25 + ["none"])
+        assert followed == [60.0, 120.0]
+
+    def test_the_address_is_not_asked_after_while_restarting(self, monkeypatch):
+        _, followed = self._run(monkeypatch, ["restarted"] * 6 + ["none"])
+        assert followed == []
+
+    @pytest.mark.parametrize("end", ["none", "down"])
+    def test_nothing_left_to_watch_ends_the_loop(self, monkeypatch, end):
+        slept, followed = self._run(monkeypatch, [end])
+        assert slept == [5.0] and followed == []
+
+
+class TestEachFlagRunsItsOwnCommand:
+    """main() turns the command line into one action. Most flags ran only
+    in subprocesses, where no line is counted (measured 2026-12-18), and
+    a flag sent to the wrong action would be quiet about it: --uninstall
+    running the hook waits on stdin; --no-watch running --watch does the
+    opposite of what was asked. Each flag must reach its own action, and
+    only it."""
+
+    class Ran(list):
+        """What ran, in order, and what the install stand-in answers."""
+
+    @pytest.fixture
+    def ran(self, monkeypatch):
+        ran = self.Ran()
+        for name in ("run_hook", "run_uninstall", "run_quiet", "run_watch", "run_status",
+                     "run_report", "run_explain"):
+            monkeypatch.setattr(crc, name, lambda *a, _name=name, **k:
+                                ran.append((_name, a, k)) or 0)
+        install = {"code": 0}
+        monkeypatch.setattr(crc, "run_install", lambda **k:
+                            ran.append(("run_install", (), k)) or install["code"])
+        ran.install = install
+        return ran
+
+    @pytest.mark.parametrize("argv, expected", [
+        ([], [("run_hook", (), {"agent": None})]),
+        (["--agent", "codex"], [("run_hook", (), {"agent": "codex"})]),
+        (["--agent", "claude"], [("run_hook", (), {"agent": "claude"})]),
+        # Past the hook's fast path, through argparse: still that agent's hook.
+        (["--agent", "codex", "--tool", "Bash"], [("run_hook", (), {"agent": "codex"})]),
+        (["--uninstall"], [("run_uninstall", (), {})]),
+        (["--quiet"], [("run_quiet", (True,), {})]),
+        (["--no-quiet"], [("run_quiet", (False,), {})]),
+        (["--watch"], [("run_watch", (True,), {})]),
+        (["--no-watch"], [("run_watch", (False,), {})]),
+        (["--status"], [("run_status", (), {})]),
+        (["--report"], [("run_report", (), {})]),
+        (["--explain", "rm -rf /"], [("run_explain", ("rm -rf /", "Bash"), {})]),
+        (["--explain", "/etc/hosts", "--tool", "Write"],
+         [("run_explain", ("/etc/hosts", "Write"), {})]),
+        (["--install"], [("run_install", (), {"then_watch": False, "bridge": None})]),
+        (["--install", "--no-bridge"],
+         [("run_install", (), {"then_watch": False, "bridge": False})]),
+        (["--install", "--bridge"],
+         [("run_install", (), {"then_watch": False, "bridge": True})]),
+        (["--install", "--watch"], [("run_install", (), {"then_watch": True, "bridge": None}),
+                                    ("run_watch", (True,), {})]),
+    ])
+    def test_each_flag_reaches_its_own_action(self, ran, argv, expected, capsys):
+        assert crc.main(argv) == 0
+        assert list(ran) == expected
+
+    def test_an_install_that_failed_does_not_go_on_to_the_watch(self, ran):
+        ran.install["code"] = 1
+        assert crc.main(["--install", "--watch"]) == 1
+        assert [name for name, _a, _k in ran] == ["run_install"]
+
+    def test_a_flag_it_does_not_know_runs_nothing(self, ran, capsys):
+        # A shortened flag is still taken ("--uninstal" uninstalls):
+        # argparse's own default, left as it is.
+        with pytest.raises(SystemExit) as stopped:
+            crc.main(["--frobnicate"])
+        assert stopped.value.code == 2
+        assert list(ran) == []
+
+
+class TestAWristTurnIsToldOnceAndForgottenInTime:
+    """The edges of the "Claude finished" news (#722 D, #1009) no test
+    reached (measured 2026-12-18): a message whose turn never ends, one
+    session that cannot be read beside one that can, a Codex chat, and a
+    note that names no session or an agent nobody knows. Each must leave
+    the others' news intact and never hold a message for ever."""
+
+    @pytest.fixture(autouse=True)
+    def _clean(self):
+        import wrist_turns
+        wrist_turns.reset()
+        yield
+        wrist_turns.reset()
+
+    @staticmethod
+    def _iso(moment):
+        return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(moment)) + ".000Z"
+
+    def _turns(self, sent):
+        return [{"role": "user", "kind": "text", "text": "go", "at": self._iso(sent + 1)},
+                {"role": "assistant", "kind": "text", "text": "done", "at": self._iso(sent + 5)}]
+
+    def test_a_note_without_a_session_or_with_an_unknown_agent_waits_for_nothing(self):
+        import wrist_turns
+        for session, agent in (("", "claude"), (None, "claude"), ("abc", "grok"), ("abc", None)):
+            wrist_turns.note(session, agent, now=1000.0)
+        assert wrist_turns._WAITING == {}
+
+    def test_a_message_whose_turn_never_ends_is_forgotten_after_two_hours(self):
+        import wrist_turns
+        sent = 3_000_000.0
+        read = []
+        wrist_turns.note("abc", "claude", now=sent)
+        reader = lambda agent, sid: read.append(sid) or ([], False, lambda: "")  # noqa: E731
+        assert wrist_turns.finished(now=sent + 60, reader=reader) == []
+        assert read == ["abc"]
+        assert wrist_turns.finished(now=sent + wrist_turns.HELD_SECONDS + 60, reader=reader) == []
+        assert read == ["abc"], "a message past two hours is dropped, not read again"
+        assert wrist_turns._WAITING == {}
+
+    def test_one_session_that_cannot_be_read_leaves_the_others_news(self):
+        import wrist_turns
+        sent = 3_000_000.0
+        wrist_turns.note("broken", "claude", now=sent)
+        wrist_turns.note("fine", "claude", now=sent)
+
+        def reader(agent, sid):
+            if sid == "broken":
+                raise OSError("permission denied")
+            return self._turns(sent), True, lambda: "Login fix"
+        events = wrist_turns.finished(now=sent + 6, reader=reader)
+        assert [e["session_id"] for e in events] == ["fine"]
+        assert ("claude", "broken") in wrist_turns._WAITING, "it is tried again next time"
+
+    def test_a_codex_chat_that_went_idle_is_codexs_news(self, monkeypatch):
+        import codex_sessions
+        import wrist_turns
+        sent = 3_000_000.0
+        monkeypatch.setattr(codex_sessions, "find_rollout", lambda sid, *a, **k: "/r/rollout-cx.jsonl")
+        monkeypatch.setattr(codex_sessions, "thread_info",
+                            lambda path: {"state": "idle", "turns": self._turns(sent)})
+        monkeypatch.setattr(codex_sessions, "catalog_snapshot", lambda *a, **k: {
+            "sessions": [{"session_id": "other", "title": "Not this"},
+                         {"session_id": "cx-1", "title": "Release notes"}]})
+        wrist_turns.note("cx-1", "codex", now=sent)
+        [event] = wrist_turns.finished(now=sent + 6)
+        assert (event["agent"], event["heading"], event["title"]) == (
+            "codex", "Codex finished", "Release notes")
+
+    def test_a_codex_chat_still_working_is_not_finished(self, monkeypatch):
+        import codex_sessions
+        import wrist_turns
+        sent = 3_000_000.0
+        monkeypatch.setattr(codex_sessions, "find_rollout", lambda sid, *a, **k: "/r/rollout-cx.jsonl")
+        monkeypatch.setattr(codex_sessions, "thread_info",
+                            lambda path: {"state": "running", "turns": self._turns(sent)})
+        wrist_turns.note("cx-1", "codex", now=sent)
+        assert wrist_turns.finished(now=sent + 6) == []
+
+    def test_a_codex_chat_with_no_catalog_is_still_told_without_a_title(self, monkeypatch):
+        import codex_sessions
+        import wrist_turns
+        sent = 3_000_000.0
+        monkeypatch.setattr(codex_sessions, "find_rollout", lambda sid, *a, **k: "/r/rollout-cx.jsonl")
+        monkeypatch.setattr(codex_sessions, "thread_info",
+                            lambda path: {"state": "idle", "turns": self._turns(sent)})
+        monkeypatch.setattr(codex_sessions, "catalog_snapshot",
+                            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("not loaded")))
+        wrist_turns.note("cx-1", "codex", now=sent)
+        [event] = wrist_turns.finished(now=sent + 6)
+        assert event["title"] == ""
+
+    def test_a_named_claude_session_is_told_by_its_name(self, monkeypatch):
+        import wrist_turns
+        monkeypatch.setattr(watch_dashboard, "session_registry",
+                            lambda *a, **k: {"abc": {"name": "Ship 3.0.10"}})
+        assert wrist_turns._claude_title("abc", "/nowhere.jsonl") == "Ship 3.0.10"
+
+    def test_a_claude_title_that_cannot_be_read_is_empty_not_an_error(self, monkeypatch):
+        import wrist_turns
+        monkeypatch.setattr(watch_dashboard, "session_registry",
+                            lambda *a, **k: (_ for _ in ()).throw(OSError("gone")))
+        assert wrist_turns._claude_title("abc", "/nowhere.jsonl") == ""
+
+
+class TestATunnelThatDiesOnTheWayUpIsSaid:
+    """A travel tunnel whose cloudflared exits, or never names an address,
+    used to leave the Connection screen silent: the away address simply
+    never came. The sentence that now says so had never been seen to
+    fire (measured 2026-12-18), and a reporting path nobody has seen fire
+    is not one (#38)."""
+
+    @pytest.fixture(autouse=True)
+    def _state(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(watch_relay, "TUNNEL_URL", None)
+        monkeypatch.setattr(watch_relay, "TUNNEL_LOG", str(tmp_path / "tunnel.log"))
+        monkeypatch.setattr(watch_relay, "TUNNEL_STATE", str(tmp_path / "tunnel.json"))
+        monkeypatch.setattr(watch_relay, "_cloudflared", lambda: "/usr/bin/true")
+        monkeypatch.setattr(watch_relay, "_adoptable_tunnel", lambda port: None)
+        monkeypatch.setattr(watch_relay, "_reap_stale_tunnels", lambda port, keep=None: None)
+        watch_relay.clear_condition("tunnel")
+        yield
+        watch_relay.clear_condition("tunnel")
+
+    def _start(self, monkeypatch, exits, banner=""):
+        class Proc:
+            pid = 5152
+
+            def poll(self):
+                return 1 if exits else None
+
+        def popen(args, **kwargs):
+            fd = kwargs.get("stderr")
+            if banner and isinstance(fd, int) and fd >= 0:
+                os.write(fd, banner.encode())
+            return Proc()
+        monkeypatch.setattr(watch_relay.subprocess, "Popen", popen)
+        return watch_relay.start_tunnel(8978, "tok")
+
+    def _said(self):
+        return [c for c in watch_relay.conditions() if c["key"] == "tunnel"]
+
+    def test_a_cloudflared_that_exits_at_once_is_said(self, monkeypatch, capsys):
+        self._start(monkeypatch, exits=True, banner="ERR failed to dial\n")
+        said = _wait_until(self._said, what="the tunnel condition")
+        assert "not working" in said[0]["detail"]
+        assert "your own Wi-Fi" in said[0]["detail"]
+        assert watch_relay.TUNNEL_URL is None
+        _wait_until(lambda: "tunnel did not open" in capsys.readouterr().err,
+                    what="the log line")
+
+    def test_one_that_never_names_an_address_is_said_when_the_wait_ends(self, monkeypatch):
+        monkeypatch.setattr(watch_relay, "TUNNEL_ANNOUNCE_WAIT", 0.3)
+        self._start(monkeypatch, exits=False, banner="INF still starting\n")
+        said = _wait_until(self._said, what="the tunnel condition")
+        assert "not working" in said[0]["detail"]
+        assert watch_relay.TUNNEL_URL is None
+
+    def test_one_that_names_its_address_says_nothing(self, monkeypatch):
+        monkeypatch.setattr(watch_relay, "_remember_tunnel", lambda *a: None)
+        self._start(monkeypatch, exits=False,
+                    banner="INF |  https://quiet-calm-sea.trycloudflare.com  |\n")
+        _wait_until(lambda: watch_relay.TUNNEL_URL, what="the tunnel address")
+        assert self._said() == []
+
+
+class TestThePermissionToolFailsClosed:
+    """A run started from the wrist asks this permission tool, not a person
+    at the keyboard. Its own failures ran in no test (measured
+    2026-12-18): a classifier that throws, one that cannot be loaded, a
+    folder deleted under the run, and the protocol's odd lines. Each must
+    end in a refusal in words, or a plain protocol error, and the tool
+    must go on answering the next request."""
+
+    class Throwing:
+        """A classifier that fails on every call."""
+
+        def __getattr__(self, name):
+            def fail(*args, **kwargs):
+                raise RuntimeError("classifier broke")
+            return fail
+
+    def test_it_loads_the_real_classifier(self):
+        assert wpt._classifier() is crc
+
+    def test_a_classifier_that_throws_is_a_refusal_in_words(self):
+        out = wpt.decide("Bash", {"command": "ls"}, crc=self.Throwing(), cwd="/tmp")
+        assert out["behavior"] == "deny"
+        assert "could not ask your watch" in out["message"]
+        assert "classifier broke" in out["message"]
+
+    def test_an_answer_in_a_shape_nobody_expected_is_a_refusal(self):
+        """Past the classifier's own guard: the watch's reply is read
+        outside it, and a malformed one must still end in a refusal."""
+        class Odd:
+            def load_policy(self):
+                return {"relay": "http://127.0.0.1:9"}
+
+            def build_response(self, event, policy):
+                return None, {"effective": "ask", "decision": "ask", "tier": "HIGH"}, {}
+
+            def wrist_decision(self, *args, **kwargs):
+                return {"not": "a decision"}, {}
+        out = wpt.decide("Bash", {"command": "rm -rf build"}, crc=Odd(), cwd="/tmp")
+        assert out["behavior"] == "deny"
+        assert "could not ask your watch" in out["message"]
+
+    def test_no_classifier_is_a_refusal_in_words(self, monkeypatch):
+        monkeypatch.setattr(wpt, "_classifier", lambda: None)
+        out = wpt.decide("Bash", {"command": "ls"}, crc=None, cwd="/tmp")
+        assert out == {"behavior": "deny", "message": (
+            "Tapproval could not read its own classifier on this computer, so it "
+            "cannot describe this command to your watch. Answer it at the keyboard.")}
+
+    def test_a_folder_deleted_under_the_run_still_gets_an_answer(self, monkeypatch):
+        def gone():
+            raise FileNotFoundError("deleted")
+        monkeypatch.setattr(wpt.os, "getcwd", gone)
+        monkeypatch.setattr(wpt, "_classifier", lambda: None)
+        out = wpt.decide("Bash", {"command": "ls"})
+        assert out["behavior"] == "deny"
+        assert "own classifier" in out["message"], "the missing folder is not the failure"
+
+    def _serve(self, lines):
+        import io
+        out = io.StringIO()
+        wpt.serve(stdin=iter(lines), stdout=out, crc=crc)
+        return [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_odd_lines_are_skipped_or_refused_and_the_next_is_answered(self):
+        call = {"jsonrpc": "2.0", "id": "café-9", "method": "tools/list"}
+        replies = self._serve([
+            b"\n",                                                     # blank
+            b'{"jsonrpc": "2.0", "method": "notifications/initialized"}\n',  # no answer
+            b'{"jsonrpc": "2.0", "id": 7, "method": "resources/list"}\n',
+            b"\xff\xfe\n",                                             # not UTF-8
+            (json.dumps(call, ensure_ascii=False) + "\n").encode("utf-8"),
+        ])
+        assert [r.get("id") for r in replies] == [7, None, "café-9"]
+        assert replies[0]["error"]["code"] == -32601
+        assert "resources/list" in replies[0]["error"]["message"]
+        assert replies[1]["error"]["code"] == -32700
+        assert "result" in replies[2]

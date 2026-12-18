@@ -36,6 +36,23 @@ import re
 # answers with proofs only a holder of the same key can make.
 
 
+# A wrist answer's words: up to four whole option labels, one per line,
+# or a plan's dictated edits. 600 cut the fourth of four long labels, and
+# a cut label is no longer one of the options (2026-10-16). The hook and
+# the relay both keep this one number.
+ANSWER_CHARS = 2000
+
+
+def wrist_dirs():
+    """(briefed, sent): where the relay remembers which session was told
+    what, and where it writes down each wrist message it posts, for the
+    hook's gate to find. Read when asked, so a module that reads it as it
+    loads sees the variables of that moment, as before."""
+    data = os.path.join(os.path.expanduser("~/.tapproval"), "data")
+    return (os.environ.get("TAPPROVAL_WRIST_BRIEFED_DIR") or os.path.join(data, "wrist-briefed"),
+            os.environ.get("TAPPROVAL_WRIST_SENT_DIR") or os.path.join(data, "wrist-sent"))
+
+
 def signature_message(method, path, stamp, nonce, body=b"", query=None):
     """What a signature covers. v1 (``query`` None) is the method, the path
     (percent-decoded, no query), the time, the nonce and the body; v2

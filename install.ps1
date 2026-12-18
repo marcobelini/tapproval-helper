@@ -5,7 +5,8 @@
 # install.sh's twin for PowerShell (2026-10-28: the helper runs on every
 # host). Installs onto the computer where Claude Code runs, registers the
 # risk-triage hook, and wires the relay to start itself with every Claude
-# Code session. Needs Git for Windows and Python 3.9 or later; standard
+# Code session. Needs Git for Windows and Python 3.9 or later, and gets them
+# with Windows' own installer (winget) where they are missing; standard
 # library Python only. Windows PowerShell 5.1 and PowerShell 7 alike.
 $ErrorActionPreference = "Stop"
 
@@ -15,7 +16,10 @@ $Repo = "https://github.com/marcobelini/tapproval-helper.git"
 function Find-Python {
     # The py launcher first: python.org's installer always brings it, and a
     # bare "python3" on Windows is often the Store's placeholder, which
-    # opens the Store instead of running anything.
+    # opens the Store instead of running anything. It complains as it does,
+    # and Windows PowerShell 5.1 takes any complaint for the end of the
+    # script while errors stop it: here they only mean "try the next one".
+    $ErrorActionPreference = "Continue"
     foreach ($candidate in @(@("py", "-3"), @("python"), @("python3"))) {
         $exe = Get-Command $candidate[0] -ErrorAction SilentlyContinue
         if (-not $exe) { continue }
@@ -23,16 +27,50 @@ function Find-Python {
         $path = & $exe.Source @rest -c "import sys; print(sys.executable) if sys.version_info >= (3, 9) else sys.exit(1)" 2>$null
         if ($LASTEXITCODE -eq 0 -and $path) { return $path.Trim() }
     }
-    throw "Python 3.9 or later was not found. Install it from https://www.python.org/downloads/windows/ and run this again."
+    return $null
 }
 
-if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-    throw "Git was not found. Install Git for Windows from https://git-scm.com/downloads/win and run this again."
+function Get-WithWindows($name, $id, $scope) {
+    # A fresh PC has neither Git nor Python (2026-12-17). Windows' own
+    # installer gets them; what it is about to do is said first.
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        Write-Host "Tapproval needs $name, which is free. Getting it with Windows' own installer."
+        Write-Host "  If Windows asks whether it may make changes, click Yes."
+        $ask = @("install", "--id", $id, "--exact", "--source", "winget", "--silent",
+                 "--accept-package-agreements", "--accept-source-agreements") + $scope
+        & winget @ask | Out-Host
+        # This window still has the search path it opened with.
+        $env:Path = (@($env:Path) + @("Machine", "User" |
+            ForEach-Object { [Environment]::GetEnvironmentVariable("Path", $_) }) |
+            Where-Object { $_ }) -join ";"
+    }
 }
+
+# Both are looked for before anything is changed.
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+    $page = "https://git-scm.com/downloads/win"
+    Get-WithWindows "Git" "Git.Git" @()
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        throw "Tapproval is not installed yet: this computer lacks Git. Get it from $page, install it, then run this again in a new window."
+    }
+}
+$Python = Find-Python
+if (-not $Python) {
+    $page = "https://www.python.org/downloads/windows/"
+    Get-WithWindows "Python" "Python.Python.3.13" @("--scope", "user")
+    $Python = Find-Python
+    if (-not $Python) {
+        throw "Tapproval is not installed yet: this computer lacks Python 3.9 or later. Get it from $page, install it, then run this again in a new window."
+    }
+}
+$NoDownload = "Tapproval is not installed yet: it could not be downloaded. Check that this computer is on the internet, then run this again."
 
 if (Test-Path (Join-Path $Dir ".git")) {
+    $ErrorActionPreference = "Continue"     # as in Find-Python: a refusal is an answer
     git -C $Dir pull -q --ff-only 2>$null
-    if ($LASTEXITCODE -ne 0) {
+    $pulled = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($pulled -ne 0) {
         # As install.sh: a fresh clone beside it, swapped in only once whole,
         # carrying the helper's data (the paired watches' keys), logs and site rules.
         Write-Host "update: fetching a fresh copy (the existing one could not fast-forward)"
@@ -81,16 +119,20 @@ if (Test-Path (Join-Path $Dir ".git")) {
     # A folder that is not a checkout (a plugin install's data and logs):
     # made a checkout in place, keeping what is there.
     git -C $Dir init -q
+    $ErrorActionPreference = "Continue"     # it may be there already
     git -C $Dir remote add origin $Repo 2>$null
-    if ($LASTEXITCODE -ne 0) { git -C $Dir remote set-url origin $Repo }
+    $added = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($added -ne 0) { git -C $Dir remote set-url origin $Repo }
     git -C $Dir fetch -q --depth 1 origin main
+    if ($LASTEXITCODE -ne 0) { throw $NoDownload }
     git -C $Dir checkout -q -f -B main --track origin/main
+    if ($LASTEXITCODE -ne 0) { throw $NoDownload }
 } else {
     git clone -q --depth 1 $Repo $Dir
-    if ($LASTEXITCODE -ne 0) { throw "could not download the helper from $Repo" }
+    if ($LASTEXITCODE -ne 0) { throw $NoDownload }
 }
 
-$Python = Find-Python
 # Which agents were here before the install, for the next steps at the end.
 $CodexDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME ".codex" }
 $HadCodex = Test-Path $CodexDir
@@ -100,27 +142,30 @@ $HadClaude = [bool](Get-Command claude -ErrorAction SilentlyContinue) -or (Test-
 & $Python (Join-Path $Dir "ClaudeRiskClassifier.py") --install --watch
 if ($LASTEXITCODE -ne 0) { throw "the hook could not be installed (exit $LASTEXITCODE)" }
 & $Python (Join-Path $Dir "watch_relay.py") --ensure
+if ($LASTEXITCODE -ne 0) { throw "Tapproval is installed, but it did not start. Run this once more." }
 
 Write-Host ""
 Write-Host "TAPPROVAL_BASE_READY"
 Write-Host "OK: Tapproval is ready. Keep this computer on and awake: while it sleeps,"
-Write-Host "    your agent pauses and the watch waits."
+Write-Host "    Claude and Codex pause and the watch waits."
 Write-Host "    No watch app yet? https://apps.apple.com/app/tapproval/id6805869018"
 Write-Host "    or the beta, where the unlock is free: https://testflight.apple.com/join/DWQq5jqa"
 Write-Host "    Downloaded it but it's not on the watch? On the iPhone, open the"
 Write-Host "    Watch app and tap Install under Available Apps."
 # The one step left comes first, then the agents' notes, as in install.sh.
 Write-Host ""
-Write-Host "Next: open Tapproval on your watch, on the same Wi-Fi, and tap Allow on the"
-Write-Host "     card `"Tapproval is set up`"."
+Write-Host "Next: open Tapproval on your watch, on the same Wi-Fi as this computer."
+Write-Host "     When it shows `"Tapproval is set up`", tap Allow."
 if ($HadCodex -or $HadClaude) {
   Write-Host ""
   Write-Host "After that:"
   if ($HadCodex) {
-    Write-Host "  Codex: when it next starts, choose `"Trust all`" for Tapproval's two hooks"
-    Write-Host "     (in the ChatGPT app: Settings, Hooks). Until then it asks on the computer."
+    Write-Host "  ChatGPT (Codex): open Settings, then Hooks, and choose `"Trust all`". Then start"
+    Write-Host "     a new chat and send any message. Codex in a terminal: open it again and"
+    Write-Host "     choose `"Trust all and continue`". Until then it asks on the computer."
   }
   if ($HadClaude) {
-    Write-Host "  Claude Code: your next session sends its questions to the watch."
+    Write-Host "  Claude: nothing more to do. If an open chat still asks on the computer,"
+    Write-Host "     start a new one."
   }
 }

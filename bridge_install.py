@@ -213,14 +213,18 @@ def installed_version(app=None):
     return value if isinstance(value, str) else None
 
 
+def version_tuple(text):
+    """"1.1.4" as (1, 1, 4), or None for anything else, nothing included."""
+    try:
+        return tuple(int(part) for part in (text or "").split("."))
+    except ValueError:
+        return None
+
+
 def registers_itself(app=None):
     """Does this bridge register its own login item (1.1.0 and later)?"""
-    try:
-        version = tuple(int(part) for part in
-                        (installed_version(app) or "").split("."))
-    except ValueError:
-        return False
-    return version >= REGISTERS_ITSELF
+    version = version_tuple(installed_version(app))
+    return version is not None and version >= REGISTERS_ITSELF
 
 
 def executable(app):
