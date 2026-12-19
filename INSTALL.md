@@ -127,8 +127,9 @@ irm https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/install.
 - It needs [Git for Windows](https://git-scm.com/downloads/win) and Python
   3.9 or later. Where one is missing it gets it with Windows' own installer
   (`winget`), and says so first.
-- Tapproval announces itself on your network, so the watch finds the PC. If
-  Windows Firewall asks about Python, allow it on private networks.
+- Tapproval announces itself on your network, so the watch finds the PC.
+  When Windows Firewall asks whether Python may use public and private
+  networks, click **Allow**: the watch cannot reach the PC otherwise.
 - The Claude Code plugin works on Windows through Git Bash, Claude Code's
   default shell there. Without Git Bash no card is sent and the ordinary
   prompt appears, so nothing is ever approved by mistake.
@@ -163,6 +164,13 @@ tapproval pair
 python3 ~/.tapproval/watch_relay.py --pair
 # on a Claude Code plugin install:
 python3 ~/.claude/plugins/cache/tapproval/tapproval-helper/*/watch_relay.py --pair
+```
+
+On Windows there is no short command, and `python3` opens the Microsoft
+Store, so in PowerShell type:
+
+```powershell
+py "$HOME\.tapproval\watch_relay.py" --pair
 ```
 
 Then open Tapproval on the watch. Once paired, the watch also learns how

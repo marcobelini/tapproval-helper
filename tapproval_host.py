@@ -985,6 +985,11 @@ def _which(name):
     return shutil.which(name)
 
 
+#: The pairing Popup's style: Yes/No, a warning, No the default, in front.
+POPUP_STYLE = 4 + 48 + 256 + 4096
+_CREATE_NO_WINDOW = 0x08000000
+
+
 def ask_person(title, text, allow, deny, seconds):
     """Ask whoever sits at this Linux or Windows computer a yes-or-no on its
     screen. (True, how) only when they chose ``allow``; (False, why)
@@ -998,16 +1003,21 @@ def ask_person(title, text, allow, deny, seconds):
         if native_windows():
             # WScript.Shell's Popup is the one built-in dialog that gives up
             # by itself. 4 = Yes and No, 48 = a warning, 256 = No is the
-            # default; 6 is Yes. The words go in by the environment, never
-            # into the script's text.
+            # default, 4096 = in front of every window; 6 is Yes. Without
+            # 4096 it opened behind the others, shown only by a flashing
+            # taskbar button (Windows VM check, 2026-12-19). The words go in
+            # by the environment, never into the script's text.
             script = ("$s = New-Object -ComObject WScript.Shell; "
-                      "exit $s.Popup($env:TAPPROVAL_ASK_TEXT, %d, $env:TAPPROVAL_ASK_TITLE, 308)"
-                      % int(seconds))
+                      "exit $s.Popup($env:TAPPROVAL_ASK_TEXT, %d, $env:TAPPROVAL_ASK_TITLE, %d)"
+                      % (int(seconds), POPUP_STYLE))
             env = dict(os.environ, TAPPROVAL_ASK_TEXT="%s\n\nYes: %s.  No: %s."
                        % (text, allow, deny), TAPPROVAL_ASK_TITLE=title)
             done = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive",
                                    "-Command", script], env=env, capture_output=True,
-                                  timeout=seconds + 15)
+                                  timeout=seconds + 15,
+                                  # The relay has no console, so Windows gave
+                                  # PowerShell an empty one beside the dialog.
+                                  creationflags=_CREATE_NO_WINDOW)
             if done.returncode == 6:
                 return True, "allowed on this computer"
             return False, "not answered" if done.returncode == -1 else "not allowed"
@@ -1071,13 +1081,27 @@ def old_login_file_paths(beside):
             if os.path.basename(beside) != name]
 
 
+def quiet_python(python):
+    """On Windows, ``pythonw.exe`` beside ``python`` when it is there: the
+    same Python with no console window. Elsewhere, or with none beside it,
+    ``python`` as it is.
+
+    Every relay is started with it, from the installer, a session or the
+    login file alike. Windows Firewall asks once per program, and the
+    installer's relay ran under python.exe while the login file's ran under
+    pythonw.exe, so the question came back after the first restart (Windows
+    VM check, 2026-12-19)."""
+    if not is_windows():
+        return python
+    quiet = os.path.join(os.path.dirname(python), "pythonw.exe")
+    return quiet if os.path.exists(quiet) else python
+
+
 def login_file_text(python, relay):
     """The login file's contents, running ``relay --ensure`` once: it starts
     the relay if none answers and exits, as the Mac's job does."""
     if is_windows():
-        quiet = os.path.join(os.path.dirname(python), "pythonw.exe")
-        if os.path.exists(quiet):
-            python = quiet                       # no console window at login
+        python = quiet_python(python)            # no console window at login
         # In a batch file %name% is a variable and a lone % is dropped: a
         # percent sign that is part of a path is written twice.
         return '@echo off\r\nstart "" "%s" "%s" --ensure\r\n' % (

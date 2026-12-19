@@ -1885,8 +1885,9 @@ def _ensure_running(updated=False):
               % (DEFAULT_PORT, RELAY_LOG), file=sys.stderr)
         return 0
     log_path = RELAY_LOG
+    # The program the login file runs, too, so Windows Firewall asks once.
     error = _spawn_detached(                     # which rotates the log
-        [sys.executable, os.path.abspath(__file__),
+        [_host.quiet_python(sys.executable), os.path.abspath(__file__),
          "--host", "0.0.0.0", "--tunnel"], log_path)
     if error:
         print("relay: could not start (%s)" % error, file=sys.stderr)

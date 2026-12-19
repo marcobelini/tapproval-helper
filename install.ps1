@@ -141,8 +141,23 @@ $HadClaude = [bool](Get-Command claude -ErrorAction SilentlyContinue) -or (Test-
 # One call: --watch wires enforce mode and the relay address, as install.sh.
 & $Python (Join-Path $Dir "ClaudeRiskClassifier.py") --install --watch
 if ($LASTEXITCODE -ne 0) { throw "the hook could not be installed (exit $LASTEXITCODE)" }
+Write-Host "Starting Tapproval. If Windows asks whether Python may use public and private"
+Write-Host "networks, click Allow: that is how your watch reaches this computer."
 & $Python (Join-Path $Dir "watch_relay.py") --ensure
-if ($LASTEXITCODE -ne 0) { throw "Tapproval is installed, but it did not start. Run this once more." }
+if ($LASTEXITCODE -ne 0) {
+    # --ensure waits a few seconds; a first start on Windows can take longer,
+    # while the firewall question is open (Windows VM check, 2026-12-19).
+    # Only /health is asked: loopback alone opens nothing else.
+    $Started = $false
+    for ($i = 0; $i -lt 30 -and -not $Started; $i++) {
+        Start-Sleep -Seconds 2
+        try {
+            $null = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 "http://127.0.0.1:8977/health"
+            $Started = $true
+        } catch { }
+    }
+    if (-not $Started) { throw "Tapproval is installed, but it did not start. Run this once more." }
+}
 
 Write-Host ""
 Write-Host "TAPPROVAL_BASE_READY"
