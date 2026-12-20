@@ -330,6 +330,48 @@ class TestTheShortCommand:
         assert "/plugin uninstall" in capsys.readouterr().out
         assert not launcher.exists() and not os.path.exists(login)
 
+    @staticmethod
+    def _codex_with_our_hook(tmp_path, monkeypatch):
+        """A throwaway Codex home whose hooks.json holds our hook and
+        somebody else's."""
+        codex = tmp_path / "codex-home"
+        codex.mkdir()
+        monkeypatch.setenv("CODEX_HOME", str(codex))
+        theirs = {"type": "command", "command": "python3 probe.py", "timeout": 5}
+        ours = {"type": "command", "command": crc._codex_command(), "timeout": 5}
+        hooks = codex / "hooks.json"
+        hooks.write_text(json.dumps({"hooks": {"PermissionRequest": [
+            {"matcher": "*", "hooks": [theirs, ours]}]}}), encoding="utf-8")
+        assert crc._is_our_hook(ours) and not crc._is_our_hook(theirs)
+        return hooks, theirs
+
+    @staticmethod
+    def _codex_commands(hooks):
+        data = json.loads(hooks.read_text(encoding="utf-8"))
+        return [h["command"] for entry in data["hooks"]["PermissionRequest"]
+                for h in entry["hooks"]]
+
+    def test_uninstall_takes_codex_hooks_when_the_settings_cannot_be_read(
+            self, settings, tmp_path, monkeypatch, capsys):
+        """Review 2026-12-19: Codex's hooks were taken out only after the
+        two early ends, so an unreadable settings.json left Codex pointing
+        at a helper uninstall.sh then deletes."""
+        hooks, theirs = self._codex_with_our_hook(tmp_path, monkeypatch)
+        settings.write_text("{ this is not json", encoding="utf-8")
+        assert crc.run_uninstall() == 1
+        assert self._codex_commands(hooks) == [theirs["command"]]
+        assert "Removed from Codex's hooks too." in capsys.readouterr().out
+        assert settings.read_text(encoding="utf-8") == "{ this is not json"
+
+    def test_uninstall_takes_codex_hooks_from_a_plugin_install_too(
+            self, settings, tmp_path, monkeypatch, capsys):
+        hooks, theirs = self._codex_with_our_hook(tmp_path, monkeypatch)
+        monkeypatch.setattr(crc, "_plugin_only_install", lambda: {"root": "/synthetic/plugin"})
+        assert crc.run_uninstall() == 1
+        assert self._codex_commands(hooks) == [theirs["command"]]
+        out = capsys.readouterr().out
+        assert "/plugin uninstall" in out and "Removed from Codex's hooks too." in out
+
     def test_with_nowhere_to_put_it_the_install_says_nothing(self, settings, capsys):
         assert crc.run_install() == 0                             # the autouse: nowhere
         assert "Shortcut" not in capsys.readouterr().out

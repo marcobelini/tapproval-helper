@@ -159,12 +159,17 @@ class TestAnE2ERunRefusesATakenPort:
         lib = self._library()
         defined = set(re.findall(r"^(e2e_[a-z_]+)\(\) \{", lib, re.M))
 
+        # The Python beside the scripts (e2e_fixture.py, which a heredoc
+        # imports): a module's name, never a shell function.
+        modules = {os.path.basename(path)[:-3]
+                   for path in glob.glob(os.path.join(_ROOT, "WatchApp", "e2e_*.py"))}
+
         def calls(text):
             # Code only: a comment naming a function is not a call, nor is
             # the name in front of "()" in its own definition (one-liners too).
             code = re.sub(r"^\s*#[^\n]*$", "", text, flags=re.M)
             code = re.sub(r"^e2e_[a-z_]+\(\)", "", code, flags=re.M)
-            return set(re.findall(r"\b(e2e_[a-z_]+)\b", code))
+            return set(re.findall(r"\b(e2e_[a-z_]+)\b", code)) - modules
 
         sourcing, used = [], calls(lib)
         for path in self._scripts():
@@ -2169,7 +2174,7 @@ class TestScreenshotsBuildOnceAndShootTwoFacesAtATime:
         import shutil
         app = tmp_path / "WatchApp"
         app.mkdir()
-        for name in ("watch-shots.sh", "e2e-lib.sh", "sim-udid.sh", "sim-devtype.sh",
+        for name in ("watch-shots.sh", "e2e-lib.sh", "e2e_shots.py", "sim-udid.sh", "sim-devtype.sh",
                      "sim-turn.sh", "sim-runtime.sh", "sim-shared.sh", "sim-own.sh",
                      "sim-retire.sh", "sim-tidy.sh"):
             shutil.copy(os.path.join(_ROOT, "WatchApp", name), app / name)

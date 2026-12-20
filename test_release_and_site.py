@@ -741,7 +741,7 @@ class TestTheChangelogPageNeverGoesBlank:
 
     def test_a_failing_gh_leaves_the_page_and_says_so(self, tmp_path):
         result, page = self._run(tmp_path, "echo 'HTTP 401' >&2; exit 1\n")
-        assert result.returncode == 0
+        assert result.returncode == 3, "its own status: the syncs must not publish this page"
         assert page == "the page we had"
         assert "NOT re-rendered" in result.stderr
 
@@ -761,8 +761,35 @@ class TestTheChangelogPageNeverGoesBlank:
 
     def test_no_releases_leaves_the_page_and_says_so(self, tmp_path):
         result, page = self._run(tmp_path, "echo '[]'\n")
+        assert result.returncode == 3
         assert page == "the page we had"
         assert "NOT re-rendered" in result.stderr
+
+    @pytest.mark.parametrize("failure", [
+        subprocess.CalledProcessError(1, ["gh"]), OSError("no gh here"),
+        ValueError("not a list")])
+    def test_a_page_that_was_not_rendered_is_its_own_status(self, tmp_path, monkeypatch,
+                                                            capsys, failure):
+        """It answered 0, so the sync went on and wrote the committed page,
+        which is not the published one and ends sixteen releases back, into
+        the website (review 2026-12-19). 3 says "the page is not this
+        run's": the syncs leave the changelog out on it."""
+        if not os.path.exists(self.SCRIPT):
+            pytest.skip("render-changelog.py lives in the product repo only")
+        spec = importlib.util.spec_from_file_location("render_changelog_status", self.SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        out = tmp_path / "changelog.html"
+        out.write_text("the page we had")
+        monkeypatch.setattr(module, "OUT", str(out))
+
+        def fails():
+            raise failure
+        monkeypatch.setattr(module, "fetch_releases", fails)
+        assert module.NOT_RENDERED == 3
+        assert module.main() == 3
+        assert out.read_text() == "the page we had"
+        assert "NOT re-rendered" in capsys.readouterr().err
 
 
 @pytest.mark.private_layout
@@ -1142,6 +1169,68 @@ class TestTheReleaseWritesTheWebsite:
         assert failed.returncode == 1 and "privacy.html" in failed.stderr
         assert git(bare, "rev-parse", "main") == before
 
+    def test_a_changelog_that_was_not_rendered_is_left_out(self, tmp_path):
+        """sync-helper.sh says so with SYNC_SITE_KEEP_CHANGELOG when the
+        render did not happen: the site keeps its own changelog, and the
+        policy and the sitemap still go (review 2026-12-19)."""
+        product, bare, env, git = self._setup(tmp_path)
+        done = self._run(product, dict(env, SYNC_SITE_KEEP_CHANGELOG="1"))
+        assert done.returncode == 0, done.stderr
+        assert "keeps its own changelog" in done.stderr
+        assert git(bare, "show", "main:src/content/pages/changelog.ts") == "old\n"
+        files = git(bare, "show", "--name-only", "--format=", "main").split()
+        assert sorted(files) == ["public/sitemap.xml", "src/content/pages/privacy.ts"]
+
+    def _on_its_own(self, tmp_path, changelog_status):
+        """sync-site.sh without --rendered: it renders first. The renderers
+        are stand-ins; the changelog's ends with the status given."""
+        product, bare, env, git = self._setup(tmp_path)
+        (product / "render-privacy.py").write_text(
+            "open('helper/docs/privacy.html', 'w').write('<p>policy two</p>\\n')\n")
+        (product / "render-changelog.py").write_text(
+            "import sys\n"
+            "if %d == 0:\n"
+            "    open('helper/docs/changelog.html', 'w').write('<p>changelog two</p>\\n')\n"
+            "sys.exit(%d)\n" % (changelog_status, changelog_status))
+        git(product, "add", "-A")
+        git(product, "commit", "-q", "-m", "renderers")
+        fake = tmp_path / "bin"
+        fake.mkdir()
+        (fake / "uvx").write_text("#!/bin/sh\nexit 0\n")
+        (fake / "uvx").chmod(0o755)
+        env = dict(env, PATH="%s:%s" % (fake, env["PATH"]))
+        done = subprocess.run([str(product / "sync-site.sh")], env=env,
+                              capture_output=True, text=True, timeout=60)
+        return done, bare, git
+
+    def test_on_its_own_a_rendered_changelog_goes(self, tmp_path):
+        done, bare, git = self._on_its_own(tmp_path, 0)
+        assert done.returncode == 0, done.stderr
+        assert "changelog two" in git(bare, "show", "main:src/content/pages/changelog.ts")
+        assert "policy two" in git(bare, "show", "main:src/content/pages/privacy.ts")
+
+    def test_on_its_own_a_changelog_that_was_not_rendered_is_left_out(self, tmp_path):
+        done, bare, git = self._on_its_own(tmp_path, 3)
+        assert done.returncode == 0, done.stderr
+        assert "keeps its own changelog" in done.stderr
+        assert git(bare, "show", "main:src/content/pages/changelog.ts") == "old\n"
+        assert "policy two" in git(bare, "show", "main:src/content/pages/privacy.ts")
+
+    def test_on_its_own_a_renderer_that_crashed_writes_nothing(self, tmp_path):
+        done, bare, git = self._on_its_own(tmp_path, 1)
+        assert done.returncode != 0
+        assert git(bare, "log", "--format=%s", "main") == "site\n"
+
+    def test_the_sync_tells_it_before_either_run(self):
+        """Read from the source: sync-helper.sh sets the word on the
+        renderer's status 3, before every line that runs sync-site.sh."""
+        sync = self._script("sync-helper.sh")
+        told = sync.index("export SYNC_SITE_KEEP_CHANGELOG=1")
+        assert sync.index("render-changelog.py") < told
+        assert told < sync.index("./sync-site.sh --rendered")
+        site = self._script("sync-site.sh")
+        assert "${SYNC_SITE_KEEP_CHANGELOG:-0}" in site
+
     def test_it_never_force_pushes_the_shared_history(self):
         script = self._script("sync-site.sh")
         pushes = [line for line in script.splitlines() if "push" in line and "git" in line]
@@ -1188,7 +1277,7 @@ class TestTheSyncRefusesAStalePage:
         return text[start:end]
 
     def _repo(self, tmp_path, gh_body, privacy_changed=False,
-              page_tag="v1.0.1"):
+              page_tag="v1.0.1", tail=""):
         block = self._block()
         env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null",
                    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
@@ -1217,7 +1306,7 @@ class TestTheSyncRefusesAStalePage:
         path = "%s:/usr/bin:/bin" % fake
         if shutil.which("uvx", path=path):
             pytest.skip("uvx is on the system PATH here")
-        (tmp_path / "block.sh").write_text("set -euo pipefail\n" + block)
+        (tmp_path / "block.sh").write_text("set -euo pipefail\n" + block + tail)
         return subprocess.run(["/bin/bash", str(tmp_path / "block.sh")], cwd=repo,
                               env=dict(env, PATH=path), capture_output=True,
                               text=True, timeout=60)
@@ -1238,9 +1327,37 @@ class TestTheSyncRefusesAStalePage:
         assert "NOT re-rendered" in done.stderr
 
     def test_a_gh_that_cannot_answer_is_said_not_hidden(self, tmp_path):
-        done = self._repo(tmp_path, "exit 1\n")
+        """It went "as it stands, unchecked": the committed page, which is
+        not the published one. The website now keeps its own instead."""
+        done = self._repo(tmp_path, "exit 1\n", tail='echo "KEEP=${SYNC_SITE_KEEP_CHANGELOG:-}"\n')
         assert done.returncode == 0, done.stderr
-        assert "unchecked" in done.stderr
+        assert "keeps its own changelog" in done.stderr
+        assert "KEEP=1" in done.stdout
+
+    @pytest.mark.parametrize("status, ends, keeps", [(0, 0, ""), (3, 0, "1"), (1, 1, None)])
+    def test_with_uvx_a_changelog_that_was_not_rendered_is_left_out(self, tmp_path, status,
+                                                                    ends, keeps):
+        """render-changelog.py answers 3 when gh could not give it the
+        releases. The sync goes on (a classifier fix does not wait on gh)
+        but tells sync-site.sh to leave the changelog out; any other
+        failure stops it (review 2026-12-19)."""
+        fake = tmp_path / "bin"
+        fake.mkdir()
+        (fake / "uvx").write_text("#!/bin/sh\nexit 0\n")
+        (fake / "python3").write_text(
+            '#!/bin/sh\ncase "$1" in render-changelog.py) exit %d;; esac\nexit 0\n' % status)
+        for tool in ("uvx", "python3"):
+            (fake / tool).chmod(0o755)
+        (tmp_path / "block.sh").write_text(
+            "set -euo pipefail\n" + self._block()
+            + 'echo "KEEP=${SYNC_SITE_KEEP_CHANGELOG:-}"\n')
+        done = subprocess.run(["/bin/bash", str(tmp_path / "block.sh")], cwd=tmp_path,
+                              env=dict(os.environ, PATH="%s:/usr/bin:/bin" % fake),
+                              capture_output=True, text=True, timeout=60)
+        assert done.returncode == ends, done.stderr
+        if keeps is not None:
+            assert "KEEP=%s\n" % keeps in done.stdout
+        assert ("keeps its own changelog" in done.stderr) == (status == 3)
 
 
 class TestTheGuideSaysHowTheInstallingSessionJoinsIn:
@@ -1574,6 +1691,20 @@ class TestTheReleaseToolsSayWhenAStepFailed:
         assert ".tapproval-crashes.jsonl" in script
         assert ".tapproval.superseded-" in script
 
+    def test_no_program_uninstall_runs_reads_the_piped_script(self):
+        """Under `curl ... | bash` the script arrives on bash's input, and a
+        program that reads its input swallows every line after it: the
+        uninstall would end early without a word, hooks removed and the
+        pairing key still on disk. install.sh's lines are held the same way
+        (2026-12-01); these two were not (review 2026-12-19)."""
+        held = []
+        for line in self._read("uninstall.sh").splitlines():
+            code = line.split("#", 1)[0]
+            if re.search(r"(^|\s)python3 ", code) or "--unregister" in code:
+                held.append(code)
+                assert "</dev/null" in code, line
+        assert len(held) == 2, held
+
     @posix_scripts
     def test_uninstall_stops_its_own_relay_by_pid_not_every_relay_by_name(self, tmp_path):
         """`pkill -f watch_relay.py` killed every relay this user runs — on
@@ -1681,7 +1812,9 @@ class TestTheReleaseToolsSayWhenAStepFailed:
         script = self._read(os.path.join("WatchApp", "watch-shots.sh"))
         export = script[script.index("xcresulttool export attachments"):]
         assert "FAILED=1" in export[:400]
-        assert "<<'PY' || FAILED=1" in script
+        # The naming step is WatchApp/e2e_shots.py now (it was a heredoc).
+        naming = [line for line in script.splitlines() if "e2e_shots.py" in line]
+        assert naming and all(line.rstrip().endswith("|| FAILED=1") for line in naming)
 
     @pytest.mark.private_layout
     def test_a_failed_flow_names_its_test(self):
@@ -2002,6 +2135,76 @@ class TestSignHelperRelease:
                     "stranger" if case == "a stranger's key" else "owner")
         assert reply.returncode != 0, case
         assert run.git("tag", "--list") == before, case
+
+    @staticmethod
+    def _line(run_dir, name):
+        pub = (run_dir / ("key-%s.pub" % name)).read_text().split()[:2]
+        return 'tapproval-release namespaces="git" %s\n' % " ".join(pub)
+
+    @pytest.mark.parametrize("flags", [(), ("--dry-run",)])
+    def test_a_key_the_last_release_does_not_trust_is_refused(self, run, tmp_path, flags):
+        """An installed helper checks a new tag against the list in the
+        version it already runs, so a tag only the NEW list accepts would
+        strand every computer for good (review 2026-12-19). Release 1
+        trusts the owner's key; release 2 trusts only another key and is
+        signed with it."""
+        run.publish()
+        assert run().returncode == 0
+        run.publish("1.2.4", self._line(tmp_path, "stranger"))
+        before = run.git("tag", "--list")
+        reply = run("v1.2.4", "stranger", *flags)
+        assert reply.returncode != 0, reply.stdout
+        assert "two releases" in reply.stderr, reply.stderr
+        assert "v1.2.3" in reply.stderr, "it names the release whose list refused"
+        assert run.git("tag", "--list") == before
+
+    def test_the_same_key_on_the_next_release_still_passes(self, run):
+        run.publish()
+        assert run().returncode == 0
+        run.publish("1.2.4")
+        reply = run("v1.2.4")
+        assert reply.returncode == 0, reply.stderr
+        assert "v1.2.3" in reply.stdout, "it says which earlier list it asked"
+        assert run.git("tag", "--list").split() == ["v1.2.3", "v1.2.4"]
+
+    def test_a_key_change_over_two_releases_passes(self, run, tmp_path):
+        """RELEASING.md's road: add the new key in a release the old key
+        signs, then switch."""
+        old, new = self._line(tmp_path, "owner"), self._line(tmp_path, "stranger")
+        run.publish()
+        assert run().returncode == 0
+        run.publish("1.2.4", old + new)
+        assert run("v1.2.4", "owner").returncode == 0
+        run.publish("1.2.5", new)
+        reply = run("v1.2.5", "stranger")
+        assert reply.returncode == 0, reply.stderr
+
+    def test_the_newest_earlier_release_is_the_one_asked(self, run, tmp_path):
+        """By version, not by name: v1.2.10 is newer than v1.2.9."""
+        old, new = self._line(tmp_path, "owner"), self._line(tmp_path, "stranger")
+        run.publish("1.2.9")
+        assert run("v1.2.9").returncode == 0
+        run.publish("1.2.10", old + new)
+        assert run("v1.2.10").returncode == 0
+        run.publish("1.2.11", new)
+        reply = run("v1.2.11", "stranger")
+        assert reply.returncode == 0, reply.stderr
+        assert "v1.2.10" in reply.stdout
+
+    @pytest.mark.parametrize("case", ["no earlier release", "no list in it", "no key in it"])
+    def test_an_earlier_release_without_a_list_is_said_and_skipped(self, run, case):
+        """The first signed release has nothing earlier to ask, and the
+        releases before signing carried no key; it says so and goes on."""
+        if case != "no earlier release":
+            run.publish("1.2.2", signers="")
+            if case == "no list in it":
+                run.git("rm", "-q", "allowed_signers")
+                run.git("commit", "-q", "-m", "no list")
+            run.git("tag", "-a", "v1.2.2", "-m", "before signing")
+        run.publish()
+        reply = run()
+        assert reply.returncode == 0, reply.stderr
+        assert "not checked against an earlier release" in reply.stdout, reply.stdout
 
 
 class TestHereDocumentsNeverHideCommands:

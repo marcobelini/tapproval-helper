@@ -1020,7 +1020,10 @@ def ask_person(title, text, allow, deny, seconds):
                                   creationflags=_CREATE_NO_WINDOW)
             if done.returncode == 6:
                 return True, "allowed on this computer"
-            return False, "not answered" if done.returncode == -1 else "not allowed"
+            # The Popup gives up with -1, which Windows hands on unsigned:
+            # Python sees 4294967295 (review 2026-12-19).
+            return False, ("not answered" if done.returncode in (-1, 0xFFFFFFFF)
+                           else "not allowed")
         if _which("zenity"):
             done = subprocess.run(["zenity", "--question", "--title", title, "--text", text,
                                    "--ok-label", allow, "--cancel-label", deny,

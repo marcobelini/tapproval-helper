@@ -70,7 +70,6 @@ import tempfile
 import threading
 import time
 import traceback
-import urllib.error
 import urllib.request
 import uuid
 from collections import OrderedDict, deque
@@ -2808,6 +2807,12 @@ _TTY_URL = re.compile(r"https://[^\s\x1b\x07]+")
 _PASTED_CODE = re.compile(r"[A-Za-z0-9_#-]{1,512}")
 SIGNIN_CODE_RESULT_WAIT = 20.0
 # The terminal each Claude Code sign-in runs on: agent -> (process, fd).
+# The descriptor is the typing's own copy of the terminal's main end, made
+# at launch and closed only under _SIGNIN_RUNS_LOCK when the sign-in ends;
+# send_signin_code copies it again under that lock for each typing. The
+# reader thread closes the original when the sign-in goes, and a code
+# typed to that number an instant later went into whatever file or
+# connection had since been given it (review 2026-12-19).
 _SIGNIN_TTY = {}
 _DEVICE_CODE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b")
 
@@ -3076,13 +3081,30 @@ def _launch_claude_on_terminal(command, popen, master, slave):
             except OSError:
                 pass
 
+    # The typing's own descriptor (see _SIGNIN_TTY). Without one there is
+    # no pasting a code: the browser on the computer still signs in.
+    try:
+        writer = os.dup(master)
+    except OSError:
+        writer = None
+    typing = {"fd": writer}
+
     def closed():
+        # Its own copy goes whether or not the table still names this run
+        # (a later sign-in may have taken the row), and only once.
         with _SIGNIN_RUNS_LOCK:
             if _SIGNIN_TTY.get("claude", (None,))[0] is proc:
                 del _SIGNIN_TTY["claude"]
+            fd, typing["fd"] = typing["fd"], None
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     with _SIGNIN_RUNS_LOCK:
-        _SIGNIN_TTY["claude"] = (proc, master)
+        if writer is not None:
+            _SIGNIN_TTY["claude"] = (proc, writer)
     threading.Thread(target=read, daemon=True, name="signin-read").start()
     _watch_signin("claude", proc, on_end=closed)
     found.wait(SIGNIN_CODE_WAIT)
@@ -3106,14 +3128,28 @@ def send_signin_code(agent, code, wait=SIGNIN_CODE_RESULT_WAIT):
         tty = _SIGNIN_TTY.get("claude")
         proc = run.get("proc") if run else None
         live = bool(proc is not None and tty and tty[0] is proc and proc.poll() is None)
-    if not live:
-        return {"ok": False, "status": "No sign-in is waiting. Tap Sign in again."}
+        if not live:
+            return {"ok": False, "status": "No sign-in is waiting. Tap Sign in again."}
+        # A descriptor for this one typing, taken while the lock still
+        # holds the sign-in's own open (see _SIGNIN_TTY): nothing else can
+        # close it, so its number cannot become another file's before the
+        # code is written. The typing itself is outside the lock, where a
+        # terminal that will not take it holds up nothing else.
+        try:
+            mine = os.dup(tty[1])
+        except OSError:
+            return {"ok": False, "status": "No sign-in is waiting. Tap Sign in again."}
     try:
-        os.write(tty[1], code.strip().encode())
+        os.write(mine, code.strip().encode())
         time.sleep(0.3)   # typed, then Return: as one paste it was not taken
-        os.write(tty[1], b"\r")
+        os.write(mine, b"\r")
     except OSError:
         return {"ok": False, "status": "No sign-in is waiting. Tap Sign in again."}
+    finally:
+        try:
+            os.close(mine)
+        except OSError:
+            pass
     try:
         result = proc.wait(timeout=wait)
     except Exception:  # noqa: BLE001 — still checking

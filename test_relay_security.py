@@ -2618,6 +2618,61 @@ class TestSigningInFromTheWrist:
         answer = watch_relay.send_signin_code("claude", "abc#def", wait=1)
         assert answer["status"] == "No sign-in is waiting. Tap Sign in again."
 
+    def test_a_code_never_lands_in_a_file_that_took_the_terminals_number(
+            self, monkeypatch, quiet_ends, tmp_path):
+        """Review 2026-12-19: the sign-in ended between "is it waiting?" and
+        the typing, its terminal was closed, and the next file the relay
+        opened was given the same number, so the code was written into it.
+        The typing has a descriptor of its own now, which nothing else
+        closes."""
+        mains = []
+        real = watch_relay._launch_claude_on_terminal
+
+        def launch(command, popen, main, program):
+            mains.append(main)
+            return real(command, popen, main, program)
+        monkeypatch.setattr(watch_relay, "_launch_claude_on_terminal", launch)
+        proc = self._TtyProc()
+        self._start_on_terminal(monkeypatch, proc)   # skips where there is no terminal
+        main = mains[0]
+        # Its end of the terminal closes an instant before it is seen to
+        # have ended: the relay's reader closes the main end ...
+        with proc.lock:
+            fd, proc.fd = proc.fd, None
+            os.close(fd)
+
+        def closed():
+            try:
+                os.fstat(main)
+            except OSError:
+                return True
+            return False
+        _wait_until(closed, what="the reader to close the terminal")
+        # ... and something else is opened under the same number.
+        other = tmp_path / "devices.json"
+        opened = os.open(str(other), os.O_CREAT | os.O_WRONLY, 0o600)
+        try:
+            if opened != main:
+                os.dup2(opened, main)
+                os.close(opened)
+            watch_relay.send_signin_code("claude", "SECRET-code#state", wait=0.2)
+        finally:
+            os.close(main)
+            proc.done.set()
+        assert other.read_bytes() == b"", "the code was written into another file"
+
+    def test_the_typing_descriptor_is_closed_when_the_sign_in_ends(self, monkeypatch, quiet_ends):
+        """One descriptor per sign-in, and none left behind."""
+        proc = self._TtyProc()
+        self._start_on_terminal(monkeypatch, proc)
+        writer = watch_relay._SIGNIN_TTY["claude"][1]
+        os.fstat(writer)   # open while the sign-in waits
+        proc.done.set()
+        _wait_until(lambda: "claude" not in watch_relay._SIGNIN_TTY,
+                    what="the sign-in to be forgotten")
+        with pytest.raises(OSError):
+            os.fstat(writer)
+
     def test_with_no_terminal_claude_code_still_opens_the_browser(self, monkeypatch, quiet_ends):
         """Windows has no terminal to give it: the browser alone, as before."""
         monkeypatch.setattr(watch_relay, "ensure_claude_on_path", lambda: True)

@@ -6895,6 +6895,19 @@ class TestEveryHostHasItsOwnWindows:
         assert "it's" not in argv[-1] and "Popup($env:TAPPROVAL_ASK_TEXT, 30" in argv[-1]
         assert "it's 'quoted'" in kwargs["env"]["TAPPROVAL_ASK_TEXT"]
 
+    @pytest.mark.parametrize("code", [-1, 4294967295])
+    def test_a_windows_question_nobody_answered_is_not_a_refusal(
+            self, windows, monkeypatch, code):
+        """Review 2026-12-19: the Popup gives up with -1, and Windows hands
+        an exit status on unsigned, so Python sees 4294967295. That read as
+        "not allowed", and the watch was told the pairing was refused when
+        the question had only run out."""
+        monkeypatch.setattr(subprocess, "run", lambda argv, **k:
+                            subprocess.CompletedProcess(argv, code, b"", b""))
+        answer = tapproval_host.ask_person("Tapproval", "x", "Allow", "Don't Allow", 30)
+        assert answer == (False, "not answered")
+        assert watch_relay._pair_why(answer[1]) == "expired"
+
     def test_the_windows_question_comes_to_the_front_with_no_console(
             self, windows, monkeypatch):
         """It opened behind every window, shown only by a flashing taskbar

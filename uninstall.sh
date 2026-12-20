@@ -21,7 +21,10 @@ echo ""
 if [ -f "$HOME/.tapproval/ClaudeRiskClassifier.py" ]; then
   # Not fatal: "installed as a plugin" is an answer, and stopping here left
   # the relay running and the pairing key on disk (2026-09-30 review).
-  python3 "$HOME/.tapproval/ClaudeRiskClassifier.py" --uninstall \
+  # It does not read this script's input (</dev/null): under `curl | bash`
+  # that input is the rest of this script, and a program that read it would
+  # end the uninstall here without a word, as install.sh once ended.
+  python3 "$HOME/.tapproval/ClaudeRiskClassifier.py" --uninstall </dev/null \
     || echo "(continuing: the rest is removed either way)"
 else
   echo "(~/.tapproval not found — nothing registered to remove)"
@@ -64,7 +67,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
   # it out again, or Login Items keeps a "Tapproval" row for a deleted app.
   BRIDGE_APP="$HOME/.tapproval/bridge-app/Tapproval.app"
   if [ -x "$BRIDGE_APP/Contents/MacOS/Tapproval" ]; then
-    "$BRIDGE_APP/Contents/MacOS/Tapproval" --unregister >/dev/null 2>&1 || true
+    "$BRIDGE_APP/Contents/MacOS/Tapproval" --unregister </dev/null >/dev/null 2>&1 || true
   fi
   launchctl bootout "gui/$(id -u)/com.tapproval.bridge" 2>/dev/null || true
   launchctl bootout "gui/$(id -u)/com.tapproval.bridge.login" 2>/dev/null || true

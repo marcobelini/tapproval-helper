@@ -113,7 +113,7 @@ class Risk(IntEnum):
 # One number the whole install can be identified by. Surfaced by --status
 # and by the relay's /health, so a support question ("what are you
 # running?") has an answer that does not depend on the user knowing.
-__version__ = "1.1.166"
+__version__ = "1.1.167"
 
 # The project's own public page. Not a deployment hostname — those belong
 # in site-rules.json — but a constant of the project itself, the same way
@@ -1530,12 +1530,106 @@ GH_API_METHOD = re.compile(r"(?:^|\s)(?:-X|--method)(?:\s+|=)?(?P<method>\S*)")
 GH_API_FIELDS = re.compile(r"(^|\s)(-[fF]|--field|--raw-field|--input)")
 
 
+# What `gh api` takes that only reads: the answer's headers, a filter over
+# it, more pages, a cache. Letters and long names with a value say so, the
+# value being the rest of the word or the next one.
+_GH_API_READ_SHORT = {"i": False, "H": True, "q": True, "p": True, "t": True}
+_GH_API_READ_LONG = {"--include": False, "--paginate": False, "--silent": False,
+                     "--slurp": False, "--verbose": False, "--help": False, "--cache": True,
+                     "--header": True, "--hostname": True, "--jq": True,
+                     "--preview": True, "--template": True}
+
+
+_SUBSTITUTION_SPAN = re.compile(r"\$\([^()]*\)|`[^`]*`")
+_SUBSTITUTION_OPEN = re.compile(r"\$\(|`")
+_FLAG_WORD = re.compile(r"--?[A-Za-z]")
+
+
+def _without_substitutions(text):
+    """``text`` with each `$(…)` made one word: what stands in it is
+    another command's words, read in its own right. One the splitter cut
+    open takes the rest of the piece with it."""
+    for _ in range(4):
+        shorter = _SUBSTITUTION_SPAN.sub("$X", text)
+        if shorter == text:
+            break
+        text = shorter
+    cut = _SUBSTITUTION_OPEN.search(text)
+    return text[:cut.start()] + "$X" if cut else text
+
+
+def _gh_api_words(segment):
+    """The words after `gh api` as gh receives them, quotes dropped; the
+    plain split where the splitter cut a quote in half."""
+    text = _LEADING_PAREN.sub("", _ENV_ASSIGNS.sub("", _without_substitutions(segment.strip())))
+    try:
+        words = shlex.split(text)
+    except ValueError:
+        words = _QUOTING.sub("", text).split()
+    return words[words.index("api") + 1:] if "api" in words else None
+
+
+def _gh_api_only_reads(segment):
+    """Whether every dash word of this `gh api` is one known to read. gh
+    reads its short flags as a cluster: `-iXDELETE` is `-i -X DELETE` and
+    `-if title=x` is `-i -f title=x`, and a pattern that wanted the flag
+    at the start of a word read both SAFE (2026-12-19 review). So the
+    words are read as gh reads them, and anything not known to read (a
+    method other than a literal GET, a field, a flag this does not know)
+    is not recognised."""
+    words = _gh_api_words(segment)
+    if words is None:
+        return False
+    i = 0
+    while i < len(words):
+        word = words[i]
+        i += 1
+        if word == "--":
+            return False
+        if word.startswith("--") and _FLAG_WORD.match(word):
+            name, attached, value = word.partition("=")
+            if name == "--method":
+                if not attached:
+                    value, i = (words[i] if i < len(words) else ""), i + 1
+                if value.upper() != "GET":
+                    return False
+                continue
+            takes_value = _GH_API_READ_LONG.get(name)
+            if takes_value is None:
+                return False
+            if takes_value and not attached:
+                i += 1
+        elif _FLAG_WORD.match(word):
+            # (`-)` and `-1` are no flags: a piece of a filter the
+            # splitter cut, and gh would refuse them before any request.)
+            for k, letter in enumerate(word[1:], 1):
+                rest = word[k + 1:]
+                if letter == "X":
+                    if rest[:1] == "=":
+                        rest = rest[1:]
+                    elif not rest:
+                        rest, i = (words[i] if i < len(words) else ""), i + 1
+                    if rest.upper() != "GET":
+                        return False
+                    break
+                takes_value = _GH_API_READ_SHORT.get(letter)
+                if takes_value is None:
+                    return False
+                if takes_value:
+                    i += 0 if rest else 1
+                    break
+    return True
+
+
 def _gh_api_mutates(segment):
     if GH_API_FIELDS.search(segment):
         return True
     # As gh receives it: the shell has dropped the quotes by then.
-    return any(found.group("method").upper() != "GET"
-               for found in GH_API_METHOD.finditer(_QUOTING.sub("", segment)))
+    if any(found.group("method").upper() != "GET"
+           for found in GH_API_METHOD.finditer(_QUOTING.sub("", segment))):
+        return True
+    # And word by word, which can only add to the two readings above.
+    return not _gh_api_only_reads(segment)
 
 
 def _subcommand_risk(segment, token):
@@ -3285,6 +3379,68 @@ CREDENTIAL_READS = re.compile(
     r"|\byq\b[^|;&]*\b(?:str)?env\s*\(")
 
 
+# ps, read by its words. A dash before the first option makes `e` "every
+# process" (`ps -ef`); without one it is "and each one's environment"
+# (`ps ax -e`, `ps auxe`), and `E` is the environment either way. One
+# pattern over the line saw a few spellings of that and read the rest SAFE
+# (2026-12-19 review).
+_PS_VALUE_LETTERS = frozenset("oOpuUtgGCqsk")
+_PS_BARE_VALUE_LETTERS = frozenset("oOptUkq")
+# Every letter either ps takes as an option: a bare word of other letters
+# is a file name or prose, not options.
+_PS_LETTERS = frozenset("AaCcdEefFGgHhjkLlMmNnOopqrSsTtUuVvwXxyZ")
+# The letters `-e` keeps its System V meaning beside, in its own word. Any
+# other there (the BSD `x` of `-axe`) has Linux read the line the BSD way.
+_PS_SYSV_LETTERS = frozenset("AadefFjlLmMwHyTcZN") | _PS_VALUE_LETTERS
+_PS_LONG_VALUES = frozenset(
+    "--pid --ppid --user --User --group --Group --format --sort --tty --sid "
+    "--cols --columns --width --rows --lines --quick-pid".split())
+_PS_REDIRECT = re.compile(r"\d*(?:[<>]+&?|&>+)")
+
+
+def _ps_shows_environment(segment):
+    """Whether this `ps` prints the environment of the processes it
+    lists. Format lists, pids, users and terminals are an option's value,
+    never options: `ps -o etime,pid` and `ps -u someone` show none."""
+    words = [_QUOTING.sub("", w) for w in _tokens(_without_substitutions(segment))]
+    if not words or os.path.basename(words[0]).lower() != "ps":
+        return False
+    clusters = []  # (the option letters of a word, whether a dash led it)
+    i = 1
+    while i < len(words):
+        word = words[i]
+        i += 1
+        redirect = _PS_REDIRECT.match(word)
+        if redirect:
+            i += 1 if redirect.end() == len(word) else 0
+            continue
+        if word.startswith("--"):
+            i += 1 if word in _PS_LONG_VALUES else 0
+            continue
+        dashed = word.startswith("-")
+        letters = word[1:] if dashed else word
+        values = _PS_VALUE_LETTERS if dashed else _PS_BARE_VALUE_LETTERS
+        if not dashed and not (letters.isalpha() and set(letters) <= _PS_LETTERS):
+            # A pid, a file name, prose. Where the first option would
+            # stand it still means no dash led the options.
+            if not clusters:
+                clusters.append(("", False))
+            continue
+        for k, letter in enumerate(letters):
+            if letter in values:
+                i += 0 if letters[k + 1:] else 1
+                letters = letters[:k + 1]
+                break
+        clusters.append((letters if letters.isalpha() else "", dashed))
+    if any("E" in letters for letters, _ in clusters):
+        return True
+    if not any("e" in letters for letters, _ in clusters):
+        return False
+    return not (clusters[0][1] and all(
+        dashed and ("e" not in letters or set(letters) <= _PS_SYSV_LETTERS)
+        for letters, dashed in clusters))
+
+
 def _gh_shows_token(segment):
     """Whether `gh auth status` here prints the live token. gh reads its
     short flags as getopt clusters, so `-th host` is `-t -h host` and
@@ -3360,6 +3516,172 @@ def _bare_flags(segment):
     return " ".join(bare) if bare != words else segment
 
 
+# Brace expansion, as bash and zsh do it before the program starts:
+# `git {push,--force}` is `git push --force`, and `gh api r {-X,DELETE}`
+# deletes. Read as written, the braces were one harmless word, and a
+# recognised read stayed SAFE (2026-12-19 review). Each command is read a
+# second time with its braces written out, beside the reading as written,
+# so this can only raise. More words than anyone would write is not read
+# at all, and says so.
+_BRACE_WORDS = 64
+_BRACE_SEQUENCE = re.compile(
+    r"(?:(-?\d+)\.\.(-?\d+)|([A-Za-z])\.\.([A-Za-z]))(?:\.\.(-?\d+))?")
+
+
+class _BraceRefused(Exception):
+    """More words than `_BRACE_WORDS`, or braces nested past reading."""
+
+
+def _taken_as_written(text):
+    """For each character of ``text``, whether the shell takes it as it
+    stands: in quotes, after a backslash, in a comment, or a quote mark
+    itself. And whether a quote is still open at the end."""
+    n = len(text)
+    mask, quote, i, word_start = [False] * n, None, 0, True
+    while i < n:
+        c = text[i]
+        if quote is None:
+            if c == "#" and word_start:
+                end = text.find("\n", i)
+                end = n if end < 0 else end
+                mask[i:end] = [True] * (end - i)
+                i = end
+                continue
+            if c == "\\":
+                mask[i:i + 2] = [True] * len(mask[i:i + 2])
+                i, word_start = i + 2, False
+                continue
+            if c in "'\"":
+                # `$'…'` keeps its backslashes; '…' does not.
+                quote = "$" if c == "'" and text[i - 1:i] == "$" else c
+                mask[i] = True
+            word_start = c in " \t\n;|&("
+        else:
+            mask[i] = True
+            if c == "\\" and quote != "'":
+                mask[i:i + 2] = [True] * len(mask[i:i + 2])
+                i += 2
+                continue
+            if c == ("'" if quote == "$" else quote):
+                quote = None
+        i += 1
+    return mask, quote is not None
+
+
+def _brace_group(word, mask, at, budget):
+    """The brace group opening at ``word[at]``: (end, [(from, to), ...])
+    with ``end`` past its `}` and each choice's place in the word, or None
+    when the shell would leave it as it is (`{}`, `{one}`, `${name}` and a
+    brace never closed)."""
+    depth, i, n = 0, at, len(word)
+    cuts = [at]
+    budget[1] -= n - at
+    if budget[1] < 0:
+        raise _BraceRefused()
+    while i < n:
+        c = word[i]
+        if not mask[i]:
+            if c == "$" and word[i + 1:i + 2] == "{":
+                close = word.find("}", i)
+                if close < 0:
+                    return None
+                i = close + 1
+                continue
+            if c == "{":
+                depth += 1
+            elif c == "," and depth == 1:
+                cuts.append(i)
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    cuts.append(i)
+                    break
+        i += 1
+    else:
+        return None
+    choices = [(cuts[k] + 1, cuts[k + 1]) for k in range(len(cuts) - 1)]
+    if len(choices) > 1:
+        return i + 1, choices, None
+    sequence = _BRACE_SEQUENCE.fullmatch(word[choices[0][0]:choices[0][1]])
+    if not sequence or any(mask[choices[0][0]:choices[0][1]]):
+        return None
+    first, last, low, high, step = sequence.groups()
+    step = abs(int(step)) if step and int(step) else 1
+    if first is not None:
+        a, b, show = int(first), int(last), str
+    else:
+        a, b, show = ord(low), ord(high), chr
+    if abs(b - a) // step >= _BRACE_WORDS:
+        raise _BraceRefused()
+    return i + 1, None, [show(v) for v in range(a, b + (1 if b >= a else -1),
+                                                step if b >= a else -step)]
+
+
+def _brace_words(word, mask, budget):
+    """The words the shell writes for ``word``; [word] when it has no
+    brace to expand."""
+    i, n = 0, len(word)
+    while i < n:
+        c = word[i]
+        if not mask[i] and c == "$" and word[i + 1:i + 2] == "{":
+            close = word.find("}", i)
+            if close < 0:
+                break
+            i = close
+        elif not mask[i] and c == "{":
+            group = _brace_group(word, mask, i, budget)
+            if group is not None:
+                end, choices, sequence = group
+                # The rest first, once: every choice is followed by the same.
+                tails = _brace_words(word[end:], mask[end:], budget)
+                if sequence is not None:
+                    middles = sequence
+                else:
+                    middles = []
+                    for start, stop in choices:
+                        middles.extend(_brace_words(word[start:stop], mask[start:stop], budget))
+                budget[0] -= len(middles) * len(tails)
+                if budget[0] < 0:
+                    raise _BraceRefused()
+                return [word[:i] + middle + tail for middle in middles for tail in tails]
+        i += 1
+    return [word]
+
+
+def _braces_written_out(segment, mask=None):
+    """``segment`` with every brace the shell expands written out as the
+    words it makes; None when there is none. ``mask`` says which of its
+    characters the shell takes as written (a brace in quotes expands to
+    nothing); read from the segment itself when not given. Raises
+    _BraceRefused for more than `_BRACE_WORDS` words."""
+    if "{" not in segment or ("," not in segment and ".." not in segment):
+        return None
+    if mask is None:
+        mask = _taken_as_written(segment)[0]
+    # Words still to be made, and characters still to be read.
+    budget = [_BRACE_WORDS, 16 * len(segment) + 4096]
+    out, changed, start, n = [], False, None, len(segment)
+    try:
+        for i in range(n + 1):
+            if i < n and (mask[i] or segment[i] not in " \t\n"):
+                if start is None:
+                    start = i
+                continue
+            if start is None:
+                continue
+            word = segment[start:i]
+            words = _brace_words(word, mask[start:i], budget) if "{" in word else [word]
+            if words != [word]:
+                changed = True
+                # A choice left empty is no word at all: `npm {publish,}`.
+                words = [w for w in words if w]
+            out.extend(words)
+            start = None
+    except RecursionError:
+        raise _BraceRefused() from None
+    return " ".join(out) if changed else None
+
+
 _SUBSTITUTION_DEPTH = 16
 # Wrappers inside wrappers: `sudo env nice timeout 5 bash -c …` is six.
 _WRAPPER_DEPTH = 32
@@ -3371,12 +3693,14 @@ def classify_bash(command):
     return risk, rules
 
 
-def _classify_bash(command, _depth, fragment=False):
+def _classify_bash(command, _depth, fragment=False, reread=False):
     """classify_bash, with the tier each rule reached, so a substitution
     can be named by the rule that made it what it is. ``fragment`` is a
     piece the segment splitter cut out (it knows neither quotes nor
     heredocs): its substitutions were read whole from the command it came
-    from, so one left open in the piece is the cut, not the shell."""
+    from, so one left open in the piece is the cut, not the shell.
+    ``reread`` is a fragment a shell reads a second time (`eval`'s), so
+    its braces expand though the line's own reading had them quoted."""
     if not command or not command.strip():
         return Risk.MEDIUM, ["empty-command"], {"empty-command": Risk.MEDIUM}
 
@@ -3507,7 +3831,9 @@ def _classify_bash(command, _depth, fragment=False):
                 # was never read, and unread is the worst it could be.
                 bump("wrapped-unread", Risk.CRITICAL)
                 continue
-            sub_risk, sub_rules, _ = _classify_bash(inner, _depth + 1, fragment=True)
+            sub_risk, sub_rules, _ = _classify_bash(
+                inner, _depth + 1, fragment=True,
+                reread=os.path.basename(_first_token(segment)).lower() == "eval")
             bump("wrapped:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
             # Grouping and a leading backslash change nothing but aliases.
             # A real wrapper can: `env LD_PRELOAD=x.so ls` runs x.so. It
@@ -3546,7 +3872,8 @@ def _classify_bash(command, _depth, fragment=False):
                for name in _assigned_names(segment)):
             bump("env-prefix", Risk.MEDIUM)
 
-        if CREDENTIAL_READS.search(segment) or _gh_shows_token(segment):
+        if (CREDENTIAL_READS.search(segment) or _gh_shows_token(segment)
+                or (token == "ps" and _ps_shows_environment(segment))):
             bump("credential-read", Risk.HIGH)
         if (token in _FOLDER_READERS and token not in _NAME_LISTERS
                 and TRANSCRIPT_PATH.search(segment)):
@@ -3617,6 +3944,39 @@ def _classify_bash(command, _depth, fragment=False):
 
         # Unknown command: never assume it is safe.
         bump("unknown-command", Risk.MEDIUM)
+
+    # Each command once more with its braces written out, as the shell
+    # hands it to the program; counted only where it is worse, so a line
+    # it does not raise is named as it always was. Never a heredoc's body:
+    # nothing expands in a program's input. What is in quotes is read from
+    # the whole line, where the quotes are whole: a piece of it, cut by
+    # the splitter or with its quotes already dropped by an unwrapping,
+    # no longer says, and the line it came from was read already.
+    if "{" in command and (reread or not fragment):
+        text = _without_heredoc_bodies(command)
+        mask, left_open = _taken_as_written(text)
+        at = 0
+        for cut in ([] if fragment and left_open else
+                    list(SEGMENT_SPLIT.finditer(text)) + [None]):
+            end = cut.start() if cut else len(text)
+            segment, its_mask = text[at:end], mask[at:end]
+            at = cut.end() if cut else end
+            try:
+                written_out = _braces_written_out(segment, its_mask)
+            except _BraceRefused:
+                written_out = ""
+            if written_out is None:
+                continue
+            if not written_out.strip() or _depth >= _WRAPPER_DEPTH:
+                # Not read: more words than anyone would write.
+                if risk < Risk.MEDIUM:
+                    bump("brace-expansion", Risk.MEDIUM)
+                continue
+            sub_risk, sub_rules, sub_levels = _classify_bash(written_out, _depth + 1, fragment=True)
+            if sub_risk > risk:
+                top = max(sub_levels.values(), default=Risk.SAFE)
+                cause = next((r for r in sub_rules if sub_levels[r] == top), "?")
+                bump("brace-expansion:" + cause.split("brace-expansion:")[-1], sub_risk)
 
     # `$'…'` decoded, read beside the line as written: `\x2e` is a dot to
     # the shell, so `~/$'\x2e'ssh` is `~/.ssh` (2026-12-02 review).
@@ -7365,7 +7725,11 @@ def remove_codex_plugin():
     codex = ensure_codex_on_path()
     if codex:
         try:
+            # No input of ours: under `curl | bash` that is the rest of
+            # uninstall.sh, and a child that read it ended the uninstall
+            # early without a word (review 2026-12-19).
             done = subprocess.run([codex, "plugin", "remove", CODEX_PLUGIN],
+                                  stdin=subprocess.DEVNULL,
                                   capture_output=True, timeout=60)
             if done.returncode == 0 and not codex_plugin_enabled():
                 return "removed"
@@ -7820,6 +8184,12 @@ def run_uninstall():
     elif plugin_removal == "manual":
         print("The Codex plugin is still installed: remove it in Codex (Plugins,")
         print("Tapproval, Uninstall), or with: codex plugin remove %s" % CODEX_PLUGIN)
+    # Codex's hooks are in Codex's own file, so they go here too, before
+    # either early end below: left for after them, an unreadable
+    # settings.json or a plugin install kept Codex pointing at a helper
+    # that uninstall.sh then deletes (review 2026-12-19).
+    if uninstall_codex():
+        print("Removed from Codex's hooks too.")
     found = _settings_or_explain()
     if found is None:
         return 1
@@ -7837,8 +8207,6 @@ def run_uninstall():
 
     hooks = data.get("hooks")
     removed = _remove_our_hooks(hooks) if isinstance(hooks, dict) else False
-    if uninstall_codex():
-        print("Removed from Codex's hooks too.")
     if not removed:
         # The login job is ours whatever settings say: a hand edit or an
         # earlier --uninstall took the hooks and left it pointing at a

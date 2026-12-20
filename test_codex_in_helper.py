@@ -1508,6 +1508,22 @@ class TestCodexPluginInTheHelper:
         assert crc.remove_codex_plugin() == "removed"
         assert removed == [["/bin/codex-standin", "plugin", "remove", crc.CODEX_PLUGIN]]
 
+    def test_taking_the_plugin_out_never_reads_the_uninstallers_input(self, monkeypatch):
+        """Under `curl | bash` this process's input is the rest of
+        uninstall.sh; Codex must not be handed it (review 2026-12-19)."""
+        import subprocess
+        self._config()
+        monkeypatch.setattr(crc, "ensure_codex_on_path", lambda: "/bin/codex-standin")
+        given = []
+
+        def codex(argv, **kw):
+            given.append(kw)
+            self._config(enabled=False)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        monkeypatch.setattr(subprocess, "run", codex)
+        assert crc.remove_codex_plugin() == "removed"
+        assert given[0].get("stdin") == subprocess.DEVNULL
+
     def test_uninstall_without_codex_to_ask_says_how(self, monkeypatch):
         self._config()
         monkeypatch.setattr(crc, "ensure_codex_on_path", lambda: None)
