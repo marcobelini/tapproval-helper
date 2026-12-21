@@ -113,7 +113,7 @@ class Risk(IntEnum):
 # One number the whole install can be identified by. Surfaced by --status
 # and by the relay's /health, so a support question ("what are you
 # running?") has an answer that does not depend on the user knowing.
-__version__ = "1.1.168"
+__version__ = "1.1.169"
 
 # The project's own public page. Not a deployment hostname — those belong
 # in site-rules.json — but a constant of the project itself, the same way
@@ -256,6 +256,11 @@ _SECRET_FILES = (
     r"\bsecrets?\.toml\b|\.config[/\\]hub\b|\.bundle[/\\]config\b|\.circleci[/\\]cli\.ya?ml\b|"
     r"\.config[/\\]configstore[/\\]|\.config[/\\]hcloud[/\\]|\.(?:keystore|jks)\b|"
     r"\.tfvars\b|\bid_(?:ecdsa|dsa)(?:_sk)?\b|\.zsh_sessions[/\\]|(?<![\w-])\.histfile\b|"
+    # Hugging Face's, OpenAI's and Expo's saved logins (#1930). The shell's
+    # start-up files stay out, the owner's choice (2026-12-21): they are
+    # read every day and hold a key only now and then.
+    r"\.huggingface[/\\]token\b|\.cache[/\\]huggingface[/\\](?:stored_)?tokens?\b|"
+    r"\.config[/\\]openai[/\\]auth\b|\.expo[/\\]state\.json\b|"
     r"(?<![\w-])\.(?:aws|ssh|gnupg|appstoreconnect)(?![\w.-])|\.tapproval[/\\]data(?![\w.-]))")
 # A folder that holds one of the stores above, named on its own: a
 # recursive search, a diff or a listing of it reads the store (`grep -r .
@@ -1819,6 +1824,11 @@ WHOLE_LINE_RULES = [
                    ";&"),
              _Then(r"(\b((ba|z|k|da)?sh|eval|source)|(^|\s)\.)\s",
                    r"(\$\(|<\(|`)\s*(curl|wget)\b", ";|")), Risk.CRITICAL),
+    # The same with the script in disguise: `sh -c "$(echo … | base64 -d)"`
+    # read MEDIUM beside `base64 -d | sh`'s CRITICAL (#1930).
+    ("decode-and-run",
+     re.compile(r"\b(?:(?:ba|z|k|da|fi)?sh\s+(?:-\w+\s+)*-\w*c|eval)\s+[\"']?(?:\$\(|`)"
+                r"[^)`\n]*\bbase64\s+(?:-\w+\s+)*(?:-[dD]\b|--decode\b)"), Risk.CRITICAL),
     ("fork-bomb", re.compile(r":\s*\(\s*\)\s*\{.*\}\s*;\s*:"), Risk.CRITICAL),
     ("history-rewrite", re.compile(r"\bgit\s+filter-(branch|repo)\b"), Risk.CRITICAL),
     ("cmd-substitution", re.compile(r"\$\(|[<>]\(|(?<!\S)=\(|`"), Risk.MEDIUM),  # inner cmd classified in classify_bash()
@@ -1872,6 +1882,9 @@ SEGMENT_RULES = [
            r"(^|\s)-d\s|(^|\s)-F\s|(^|\s)-T\s"
            # Their value attached: `-d@data`, `-Fx=@f`, `-T./f` (2026-11-21).
            r"|(?-i:(^|\s)-[dFT][^\s-]))", "|;&", re.I), Risk.HIGH),
+    # tar's way to run a program at a checkpoint; what it runs is read too
+    # (_carried).
+    ("tar-runs-a-program", re.compile(r"--checkpoint-action[=\s]+[\"']?exec\b"), Risk.HIGH),
     ("remote-copy", re.compile(r"\b(scp|rsync|sftp|ftp)\b"), Risk.HIGH),
     ("install-from-url",
      _Then(r"\b(pip3?|uv|npm|yarn|pnpm)\s+(install|add)\b", r"(https?://|git\+|@github)",
@@ -2115,6 +2128,115 @@ def _rm_risk(segment):
 
 
 # Config keys whose value is a program git runs later.
+_MODE_FOR_ALL = re.compile(r"0?[0-7]?[0-7]{2}[2367]|(?:\S*,)?[ug]*[oa][ugoa]*[+=][rxXst]*w\S*"
+                           r"|(?:\S*,)?\+[rxXst]*w\S*")
+
+
+def _names_a_whole_place(word):
+    """The home folder, every home, the root, or a system folder itself;
+    not something inside one."""
+    # A bare `*` is this folder's files, never the root.
+    return _may_name_a_place(word) and (
+        _is_everything(word) or _reached_path(word).rstrip("/*") in SYSTEM_ROOTS)
+
+
+def _whole_place_risk(token, segment):
+    """`mv ~ /tmp/gone` takes the home folder away as surely as `rm -rf ~`,
+    and `chmod -R 777 ~` opens every file in it to every account; both read
+    MEDIUM (#1930). Only what is moved counts, never where it goes, and
+    only a change that goes through the whole tree."""
+    if token not in ("mv", "chmod", "chown", "chgrp"):
+        return None
+    try:
+        words = shlex.split(segment, comments=False)[1:]
+    except ValueError:
+        words = [_unquoted(w) for w in segment.split()[1:]]
+    flags = [w for w in words if w.startswith("-") and w != "-"]
+    names = [w for w in words if not w.startswith("-")]
+    if token == "mv":
+        into = any(re.match(r"-[A-Za-z]*t|--target-directory", f) for f in flags)
+        if any(_names_a_whole_place(w) for w in (names if into else names[:-1])):
+            return ("moves-everything", Risk.CRITICAL)
+        return None
+    if not any(re.match(r"-[A-Za-z]*R|--recursive$", f) for f in flags):
+        return None
+    if not any(_names_a_whole_place(w) for w in names[1:] or names):
+        return None
+    if token == "chmod" and names and _MODE_FOR_ALL.fullmatch(names[0]):
+        return ("permissions-opened-to-all", Risk.CRITICAL)
+    return ("permission-change-everywhere", Risk.HIGH)
+
+
+def _runs_a_download(segments):
+    """`curl -o x.sh … && sh x.sh`: the pipe into a shell in two steps
+    (#1930). True when a later command on the line runs, by its own name
+    or through an interpreter, a file an earlier one downloaded."""
+    fetched = set()
+    for segment in segments:
+        if not fetched and not re.search(r"\b(?:curl|wget)\b", segment):
+            continue
+        inner = _unwrapped(segment)
+        try:
+            # As written first: a quote left open is a piece the splitter
+            # cut out of a search pattern, not a command.
+            words = shlex.split(segment)
+            words = words if inner is None else shlex.split(inner)
+        except ValueError:
+            continue
+        while words and ENV_ASSIGN.match(words[0] + " "):
+            words.pop(0)
+        if not words:
+            continue
+        lead = os.path.basename(words[0]).lower()
+        if lead in ("curl", "wget"):
+            fetched |= _downloaded_names(lead, words[1:])
+            continue
+        run = words[0]
+        if lead in _SHELLS or lead in ("source", ".") or _INTERPRETER.fullmatch(lead):
+            # `python3 - page.html` and `perl -ne '…' page.html` run a
+            # program from elsewhere and only read the file: six real
+            # commands, while this was being checked.
+            run = ""
+            for word in words[1:]:
+                if word == "-" or re.match(r"-[A-Za-z]*[cemps]", word):
+                    break
+                if not word.startswith("-"):
+                    run = word
+                    break
+        elif "/" not in run:
+            continue
+        if run and posixpath.normpath(run) in fetched:
+            return True
+    return False
+
+
+_INTERPRETER = re.compile(r"python[\d.]*|node|perl|ruby|php|osascript")
+
+
+def _downloaded_names(lead, words):
+    """The files one curl or wget line writes, as paths."""
+    names, own_name = [], lead == "wget"
+    letter = "o" if lead == "curl" else "O"
+    for i, word in enumerate(words):
+        following = words[i + 1] if i + 1 < len(words) else ""
+        cluster = re.fullmatch(r"-([A-Za-z]*?)%s(.*)" % letter, word)
+        if word in ("--output", "--output-document"):
+            names.append(following)
+        elif word.startswith(("--output=", "--output-document=")):
+            names.append(word.split("=", 1)[1])
+        elif cluster and not word.startswith("--"):
+            names.append(cluster.group(2) or following)
+        elif lead == "curl" and (word == "--remote-name" or re.fullmatch(r"-[A-Za-z]*O[A-Za-z]*", word)):
+            own_name = True
+        elif re.fullmatch(r"1?>>?\|?", word):
+            names.append(following)
+        elif re.match(r"1?>>?\|?[^&>]", word):
+            names.append(word.lstrip("1>|"))
+    if own_name and not names:
+        names = [posixpath.basename(w.split("?")[0]) for w in words if "://" in w]
+    return {posixpath.normpath(n) for n in names if n and n not in ("-", "/dev/null")}
+
+
 _GIT_CONFIG_RUNS = re.compile(
     r"(^|\s)(core\.(pager|fsmonitor|sshcommand|hookspath|editor|askpass|gitproxy)"
     r"|pager\.\S+|(diff|merge)\.\S+\.(command|cmd|textconv|driver)|diff\.external"
@@ -2564,7 +2686,7 @@ _SSH_LIKE_VALUE_LETTERS = {"ssh": "bcDEeFIiJLlmOopQRSWwB", "scp": "cDFiJloPSX",
 # man's options that take a value; -P is its pager, run through the shell.
 _MAN_VALUE_LETTERS = "MPSmp"
 # The lead words _carried reads a carried command for.
-_CARRIERS = (frozenset(("git", "trap", "man")) | _AWKS | _VIMS
+_CARRIERS = (frozenset(("git", "trap", "man", "tar", "gtar", "bsdtar")) | _AWKS | _VIMS
              | frozenset(_SSH_LIKE_VALUE_LETTERS))
 
 
@@ -2682,6 +2804,9 @@ def _carried(segment):
                 out.append(args[j + 1])
             elif sub == "rebase" and arg.startswith("--exec="):
                 out.append(arg.split("=", 1)[1])
+    elif lead in ("tar", "gtar", "bsdtar"):
+        out += [found.group(1) for found in
+                (re.match(r"(?:--checkpoint-action=)?exec=(.+)", w, re.S) for w in rest) if found]
     elif lead == "trap" and rest and rest[0] not in ("-", "-l", "-p"):
         out.append(rest[0])
     elif lead in _AWKS:
@@ -3369,9 +3494,44 @@ _DO_SHELL_SCRIPT = re.compile(r"\bdo\s+shell\s+script\s+\"((?:\\.|[^\"\\])*)\"",
 _ADMIN = re.compile(r"\bwith\s+administrator\s+privileges\b", re.I)
 
 
+# A call that deletes a whole folder, in the languages above. It is read as
+# the `rm -rf` it is: `python3 -c '…shutil.rmtree(home)'` read MEDIUM
+# beside `rm -rf ~`'s CRITICAL (#1930).
+_DELETES_A_TREE = re.compile(
+    r"(?:\brmtree|\bremove_tree|\bFileUtils\.(?:rm_rf|rm_r|rmtree|remove_dir|remove_entry(?:_secure)?)"
+    r"|\b(?:rmSync|rimraf(?:\.sync)?|removeSync|rmdirSync)|\bfs(?:\.promises)?\.(?:rm|rmdir))"
+    r"\s*\(?\s*")
+_HOME_IN_CODE = re.compile(
+    r"(?:os\.path\.expanduser\(\s*['\"]~/?['\"]\s*\)|(?:pathlib\.)?Path\.home\(\)"
+    r"|(?:os\.)?environ(?:\[|\.get\()\s*['\"]HOME['\"]\s*[\])]|os\.getenv\(\s*['\"]HOME['\"]\s*\)"
+    r"|ENV\[\s*['\"]HOME['\"]\s*\]|Dir\.home|\$ENV\{\s*['\"]?HOME['\"]?\s*\}"
+    r"|(?:os|require\(\s*['\"](?:node:)?os['\"]\s*\))\.homedir\(\)|process\.env\.HOME"
+    r"|getenv\(\s*['\"]HOME['\"]\s*\))\s*(?=[,);}\]]|$)")
+
+
+def _tree_deletes(code):
+    """Each folder delete in ``code`` as the shell command it amounts to.
+    A target that is not written out is some folder: HIGH, as `rm -rf` of
+    one is."""
+    found = []
+    for call in _DELETES_A_TREE.finditer(code):
+        if code[:call.start()].rstrip().endswith(("import", "def", "function", ",")):
+            continue
+        literal = _LITERAL.match(code, call.end())
+        if literal:
+            target = literal.group(1) if literal.group(1) is not None else literal.group(2)
+            found.append("rm -rf " + shlex.quote(target))
+        elif _HOME_IN_CODE.match(code, call.end()):
+            found.append("rm -rf ~")
+        elif "(" in call.group():
+            found.append("rm -rf ./named-in-code")
+    return found
+
+
 def _commands_in_inline_code(command):
     """Every shell command an inline program on this line hands to a call
-    that runs one, and every `do shell script` an AppleScript runs."""
+    that runs one, every folder it deletes, and every `do shell script` an
+    AppleScript runs."""
     found = []
     for flag in _INLINE_FLAG.finditer(command):
         quoted = _QUOTED.match(command, flag.end())
@@ -3392,6 +3552,8 @@ def _commands_in_inline_code(command):
             if literal:
                 found.append(literal.group(1) if literal.group(1) is not None
                              else literal.group(2))
+        found.extend(_tree_deletes(code if quoted.group(1) is not None
+                                   else re.sub(r'\\(["\\$`])', r"\1", code)))
         # Backticks run a command in perl, ruby and php; in JavaScript
         # they are a template string.
         if flag.group(1) in ("perl", "ruby", "php"):
@@ -3846,6 +4008,10 @@ def _classify_bash(command, _depth, fragment=False, reread=False):
                 sub_risk, sub_rules, _ = _classify_bash(carried, _depth + 1, fragment=True)
                 bump("carried:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
 
+    if ("curl" in command or "wget" in command) and _runs_a_download(
+            _segments(_one_line_strings(_without_heredoc_bodies(command)))):
+        bump("fetch-and-run", Risk.CRITICAL)
+
     # Segments that put a keyed variable's value into a command, read with a
     # quoted heredoc's body left out: the shell expands nothing there.
     if any(("$" in segment or "printenv" in segment) and _reveals_a_keyed_variable(segment)
@@ -3934,6 +4100,14 @@ def _classify_bash(command, _depth, fragment=False, reread=False):
         named_effect = _ontology_risk(segment, verbs_in_words=is_command)
         if named_effect is not None:
             bump(*named_effect)
+
+        # The method joined to its flag, or in a cluster: `-iXDELETE`.
+        if token == "gh" and any(re.fullmatch(r"-i*X=?delete", word, re.I)
+                                 for word in _gh_api_words(segment) or ()):
+            bump("effect:destroy@project", Risk.HIGH)
+        whole = _whole_place_risk(token, segment)
+        if whole is not None:
+            bump(*whole)
 
         special = _rm_risk(segment) if token == "rm" else None
         if special is None and token == "git":
@@ -4047,6 +4221,125 @@ def _classify_bash(command, _depth, fragment=False, reread=False):
             bump("line-continuation:" + cause.split("line-continuation:")[-1], sub_risk)
 
     return risk, rules, levels
+
+
+# --------------------------------------------------------------------------
+# PowerShell (Claude Code's own tool for it, on Windows)
+# --------------------------------------------------------------------------
+
+# Every PowerShell command was an unknown tool, MEDIUM, and never read:
+# `Remove-Item -Recurse -Force $HOME` said MEDIUM on the card (#1930). It is
+# put into the shell words the rules above know, and read by them. MEDIUM
+# stays the floor: this reading can raise a command, never clear one.
+_PS_HOME = re.compile(
+    r"(?:\$\{?env:HOMEDRIVE\}?[\\/]?)?\$\{?env:(?:USERPROFILE|HOMEPATH|HOME)\}?(?![\w])"
+    r"|\$\{?HOME\}?(?![\w])|%USERPROFILE%", re.I)
+_PS_SYSTEM = re.compile(r"\$\{?env:(SystemRoot|windir|SystemDrive|ProgramFiles)\}?(?![\w])", re.I)
+_PS_AT_COMMAND = r"(?:^|(?<=[;|&{(\n=]))[ \t]*"
+_PS_WORDS = r"((?:\"[^\"\n]*\"|'[^'\n]*'|[^;|\n{}&\"'])*)"
+_PS_REMOVE = re.compile(_PS_AT_COMMAND + r"(?:cmd(?:\.exe)?\s+/c\s+)?"
+                        r"(?:Remove-Item|ri|rd|rmdir|del|erase|rm)(?=\s|$)" + _PS_WORDS, re.I | re.M)
+_PS_MOVE = re.compile(_PS_AT_COMMAND + r"(?:Move-Item|mi|move|mv)(?=\s)" + _PS_WORDS, re.I | re.M)
+_PS_LIST = re.compile(r"(?:Get-ChildItem|gci|ls|dir|Get-Item|gi)\b" + _PS_WORDS + r"\|\s*$", re.I)
+_PS_TOKEN = re.compile(r"(?:\"[^\"]*\"|'[^']*'|[^\s,\"'])+")
+_PS_RECURSE = re.compile(r"-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?(?::\$true)?|-rf|-fr|/s", re.I)
+_PS_PATH_FLAG = re.compile(r"-(?:p(?:a(?:t(?:h)?)?)?|l(?:i(?:t\w*)?)?|pspath)", re.I)
+_PS_VALUE_FLAG = re.compile(
+    r"-(?:fi\w*|i(?:n\w*)?|ex\w*|ea|erroraction|ev|errorvariable|stream|cred\w*|wa|warningaction)", re.I)
+_PS_FETCH = r"\b(?:iwr|irm|curl|wget|Invoke-WebRequest|Invoke-RestMethod|DownloadString|DownloadFile)\b"
+_PS_RULES = [
+    ("fetch-and-run", re.compile(
+        _PS_FETCH + r"[\s\S]*\|\s*(?:iex|Invoke-Expression)\b"
+        r"|\b(?:iex|Invoke-Expression)\b[^;\n]*" + _PS_FETCH, re.I), Risk.CRITICAL),
+    # A script handed over in base64: nobody has read it.
+    ("encoded-command", re.compile(
+        r"\b(?:powershell|pwsh)(?:\.exe)?\b[^;|\n]*\s-e(?:c|nc\w*)?\s+[\"']?[A-Za-z0-9+/=]{8,}", re.I),
+     Risk.CRITICAL),
+    ("format-disk", re.compile(r"\b(?:Format-Volume|Clear-Disk|Initialize-Disk|Remove-Partition)\b", re.I),
+     Risk.CRITICAL),
+    ("process-kill", re.compile(r"\b(?:Stop|Restart)-Computer\b", re.I), Risk.HIGH),
+    ("sudo", re.compile(r"-Verb\s+[\"']?RunAs\b", re.I), Risk.HIGH),
+    ("machine-settings", re.compile(
+        r"\bSet-ExecutionPolicy\b|\b(?:Set|New|Remove)-Item(?:Property)?\b[^;|\n]*\bHK(?:LM|CU|CR|U|CC):"
+        r"|\b(?:Set|Add)-MpPreference\b|\b(?:Register-ScheduledTask|New-Service)\b", re.I), Risk.HIGH),
+    ("credential-dump", re.compile(
+        r"\b(?:Get-ChildItem|gci|ls|dir|Get-Item|gi)\s+(?:-Path\s+)?[\"']?env:[\\/]?\*?(?=[\s\"';|)]|$)", re.I),
+     Risk.HIGH),
+]
+
+
+def _ps_as_paths(command):
+    """``command`` with its places in the spelling the shell rules read:
+    home as `~`, forward slashes, no drive letter."""
+    home = os.path.expanduser("~")
+    text = _PS_HOME.sub("~", re.sub(r"`\r?\n", " ", command).replace("`", ""))
+    text = _PS_SYSTEM.sub(lambda m: {"systemdrive": "C:", "programfiles": "C:/Program Files"}
+                          .get(m.group(1).lower(), "C:/Windows"), text)
+    if len(home) > 3:
+        text = re.sub(re.escape(home) + r"(?![\w.-])", "~", text, flags=re.I)
+    text = text.replace("\\", "/")
+    return re.sub(r"(?<![\w])[A-Za-z]:(?:(?=/)|(?=[\s\"',;)]|$))",
+                  lambda m: "" if text[m.end():m.end() + 1] == "/" else "/", text)
+
+
+def _ps_arguments(text):
+    """(recursive, targets) of a Remove-Item or Move-Item's words."""
+    recursive, targets, skip = False, [], False
+    for word in _PS_TOKEN.findall(text):
+        if skip:
+            skip = False
+        elif _PS_RECURSE.fullmatch(word):
+            recursive = True
+        elif _PS_PATH_FLAG.fullmatch(word) or re.fullmatch(r"/[a-z]", word, re.I):
+            continue
+        elif _PS_VALUE_FLAG.fullmatch(word):
+            skip = True
+        elif not word.startswith("-"):
+            targets.append(word.strip("()").strip("\"'"))
+    return recursive, [t for t in targets if t]
+
+
+def classify_powershell(command):
+    """Classify a PowerShell command. Returns ``(Risk, [rule_id, ...])``."""
+    risk, rules = Risk.MEDIUM, ["powershell"]
+
+    def bump(rule_id, level):
+        nonlocal risk
+        risk = max(risk, level)
+        if rule_id not in rules:
+            rules.append(rule_id)
+
+    text = _ps_as_paths(str(command or ""))
+    for rule_id, pattern, level in _PS_RULES:
+        if pattern.search(text):
+            bump(rule_id, level)
+    for found in _PS_REMOVE.finditer(text):
+        recursive, targets = _ps_arguments(found.group(1))
+        if not targets:
+            # `Get-ChildItem ~ | Remove-Item -Recurse`: what was listed.
+            listed = _PS_LIST.search(text[:found.start()].rstrip() if
+                                     text[:found.start()].rstrip().endswith("|") else "")
+            if listed:
+                targets = _ps_arguments(listed.group(1))[1]
+        for target in targets or ["./piped-in"]:
+            verdict = _rm_risk("rm %s%s" % ("-r " if recursive else "", target.replace(" ", "_")))
+            if verdict:
+                bump(*verdict)
+    for found in _PS_MOVE.finditer(text):
+        _, targets = _ps_arguments(re.sub(r"-Dest\w*\s+", "", found.group(1), flags=re.I))
+        verdict = _whole_place_risk("mv", "mv " + " ".join(shlex.quote(t) for t in targets))
+        if verdict:
+            bump(*verdict)
+    # The programs both shells run (git, npm, gh …), the secret files and
+    # the SQL, by the rules that already know them. Parameters that only
+    # carry the word are not a credential being read.
+    plain = re.sub(r"-(?:UseDefault)?Credentials?\b", "-Login", text, flags=re.I)
+    sub_risk, sub_rules, levels = _classify_bash(plain, 0, fragment=True)
+    if sub_risk > Risk.MEDIUM:
+        for rule_id in sub_rules:
+            if levels.get(rule_id, Risk.SAFE) > Risk.MEDIUM:
+                bump(rule_id, levels[rule_id])
+    return risk, rules
 
 
 # --------------------------------------------------------------------------
@@ -4582,6 +4875,10 @@ def classify(event):
             risk, rules = Risk.MEDIUM, rules + ["tool-runs-folder-config"]
         if odd:
             risk, rules = max(risk, Risk.MEDIUM), rules + ["command-not-text"]
+    elif tool == "PowerShell":
+        risk, rules = classify_powershell(tool_input.get("command", ""))
+        if odd:
+            rules = rules + ["command-not-text"]
     elif tool == "apply_patch":
         risk, rules = _patch_risk(tool_input.get("command", ""), cwd)
     elif tool in WRITE_TOOLS:

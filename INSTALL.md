@@ -359,8 +359,8 @@ own copy. It:
    lets it, the `tapproval` command and the login wake-up;
 2. stops the relay and the travel tunnel;
 3. deletes `~/.tapproval` and the `~/.tapproval-*` files older versions
-   kept beside it, which forgets the paired watch (pair it again after a
-   reinstall);
+   kept beside it, which forgets the paired watch (after a reinstall it
+   pairs again by itself);
 4. on a Mac, unregisters the bridge and its login item.
 
 Success ends with the line `TAPPROVAL_BASE_REMOVED`. Your audit log

@@ -11,7 +11,7 @@ Write-Host "  1. Remove Base's hooks and settings entries (a settings backup is 
 Write-Host "  2. Stop the local relay and its travel tunnel"
 Write-Host "  3. Delete ~\.tapproval (the helper, its data and its logs)"
 Write-Host "  4. Forget the paired watch (its key is in ~\.tapproval\data)"
-Write-Host "     - after a reinstall, pair it again from Settings"
+Write-Host "     - after a reinstall, the watch pairs again by itself"
 Write-Host "  Your audit log stays, so your own history remains yours."
 Write-Host ""
 
