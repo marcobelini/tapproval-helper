@@ -141,15 +141,15 @@ $HadClaude = [bool](Get-Command claude -ErrorAction SilentlyContinue) -or (Test-
 # One call: --watch wires enforce mode and the relay address, as install.sh.
 & $Python (Join-Path $Dir "ClaudeRiskClassifier.py") --install --watch
 if ($LASTEXITCODE -ne 0) { throw "the hook could not be installed (exit $LASTEXITCODE)" }
-Write-Host "Starting Tapproval. If Windows asks whether Python may use public and private"
-Write-Host "networks, click Allow: that is how your watch reaches this computer."
+Write-Host "Starting Tapproval. If Windows asks whether Python may use the network,"
+Write-Host "click Allow (with tick boxes, tick both): that is how your watch reaches this PC."
 & $Python (Join-Path $Dir "watch_relay.py") --ensure
 if ($LASTEXITCODE -ne 0) {
-    # --ensure waits a few seconds; a first start on Windows can take longer,
-    # while the firewall question is open (Windows VM check, 2026-12-19).
-    # Only /health is asked: loopback alone opens nothing else.
+    # A first start can outlast --ensure's wait while the firewall asks
+    # (Windows VM check, 2026-12-19): give it a minute on /health.
     $Started = $false
-    for ($i = 0; $i -lt 30 -and -not $Started; $i++) {
+    $Until = (Get-Date).AddSeconds(60)
+    while (-not $Started -and (Get-Date) -lt $Until) {
         Start-Sleep -Seconds 2
         try {
             $null = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 "http://127.0.0.1:8977/health"

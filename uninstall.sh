@@ -90,7 +90,10 @@ rm -f "$HOME/.tapproval-token" "$HOME/.tapproval-auth.json" \
       "$HOME/.tapproval-relay.pid" "$HOME/.tapproval-tunnel.json" \
       "$HOME/.tapproval-tunnel.log" "$HOME/.tapproval-crashes.jsonl"
 # The copies install.sh set aside when it replaced an older checkout.
-rm -rf "$HOME"/.tapproval.superseded-* "$HOME"/.tapproval.fresh-*
+# The quotes close after the name's first letters, never right after
+# "$HOME": this file is run as it downloads, and a download cut off there
+# would leave bash a last line that removes the whole home folder.
+rm -rf "$HOME/.tapproval.superseded-"* "$HOME/.tapproval.fresh-"*
 
 echo ""
 echo "TAPPROVAL_BASE_REMOVED"

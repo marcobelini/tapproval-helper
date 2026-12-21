@@ -144,7 +144,7 @@ def key_and_source(path=None, env=None):
             from_file = handle.read().strip()
         if from_file:
             return from_file, "the key file"
-    except OSError:
+    except (OSError, ValueError):       # ValueError: a key file that is not UTF-8
         pass
     from_env = (env.get(KEY_ENV) or "").strip()
     if from_env:
@@ -199,8 +199,11 @@ def record(entry, path=None):
                 os.close(handle)
         os.chmod(path, 0o600)
         if fresh:
-            import tapproval_host
-            tapproval_host.restrict_to_owner(path)
+            try:                        # stands alone: a helper half updated still records
+                import tapproval_host
+                tapproval_host.restrict_to_owner(path)
+            except Exception:           # noqa: BLE001
+                pass
         return True
     except OSError as error:
         print("crash_report: could not write %s (%s)" % (path, error),

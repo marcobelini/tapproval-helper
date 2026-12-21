@@ -30,7 +30,8 @@ def isolated(tmp_path, monkeypatch):
     yield
     dashboard._CONVERSATION_CACHE.clear()
     monkeypatch.undo()
-    time.tzset()
+    if hasattr(time, "tzset"):          # Windows has none: this line raised there
+        time.tzset()
 
 
 def write(path, rows):
@@ -75,6 +76,8 @@ def test_single_agent_and_empty_have_no_invented_peer(tmp_path):
 
 
 def test_calendar_day_is_not_a_rolling_24_hours(tmp_path, monkeypatch):
+    if not hasattr(time, "tzset"):
+        pytest.skip("this host's clock cannot be moved to another zone")
     monkeypatch.setenv("TZ", "Europe/Copenhagen")
     time.tzset()
     claude(tmp_path, "yesterday", "2026-10-26T22:30:00Z")
@@ -359,3 +362,12 @@ def test_the_history_is_read_a_line_at_a_time(tmp_path):
     assert facts["all_sessions"] == 1
     assert peak < 1024 * 1024, "peak %d bytes for a %d-byte transcript" % (
         peak, path.stat().st_size)
+
+
+def test_reading_a_file_that_is_gone_never_raises():
+    """With ``each`` set, the error path read a name the vanished file had
+    never let it assign (review 2026-12-20)."""
+    seen = []
+    assert dashboard._read_appended("/no/such/file", 0, each=lambda *a: seen.append(a)) == ([], 0, False)
+    assert dashboard._read_appended("/no/such/file", 7) == ([], 7, False)
+    assert seen == []

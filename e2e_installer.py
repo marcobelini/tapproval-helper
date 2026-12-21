@@ -133,6 +133,24 @@ def why_not_found(installed):
         subprocess.run(rule + ["delete", "rule", "name=tapproval-trial"], stdout=subprocess.DEVNULL)
 
 
+def runs_quietly(installed):
+    """Windows: the relay runs under pythonw.exe, the program the login file
+    starts, so the firewall asks once; and with no console it still writes
+    its log, or a failure there would go unseen."""
+    pid = relay._relay_pid()
+    listed = subprocess.run(["tasklist", "/FI", "PID eq %s" % pid, "/FO", "CSV", "/NH"],
+                            capture_output=True, text=True, errors="replace").stdout
+    check(pid is not None and listed.lower().startswith('"pythonw.exe"'),
+          "the relay runs under pythonw.exe (%s)" % (listed.strip() or pid))
+    try:
+        with open(os.path.join(installed, "logs", "relay.log"), encoding="utf-8",
+                  errors="replace") as handle:
+            log = handle.read()
+    except OSError:
+        log = ""
+    check("relay: listening on" in log, "and still writes its log")
+
+
 def main():
     if os.environ.get("GITHUB_ACTIONS") != "true" or sys.platform == "darwin":
         raise SystemExit("only on GitHub's Linux and Windows machines: it installs for real")
@@ -168,6 +186,7 @@ def main():
     check("tap Allow" in text, "and the next step is on the screen")
     if WINDOWS:
         check("Getting it with Windows' own installer" in text, "it said what it was about to get")
+        runs_quietly(installed)
     packet = found_on_the_network()
     check(packet is not None, "a watch on this network finds the computer by itself")
     if packet is None:

@@ -201,12 +201,15 @@ class TestWatchSeenAttribution:
         _serve(server)
         base = "http://127.0.0.1:%d" % server.server_address[1]
         key = fresh_auth.bootstrap
+        try:        # this relay was never stopped: its thread and port outlived the run
+            assert relay_call(base + "/pending?source=bridge", token=key)[0] == 200
+            assert queue.watch_seen_seconds_ago() is None
 
-        assert relay_call(base + "/pending?source=bridge", token=key)[0] == 200
-        assert queue.watch_seen_seconds_ago() is None
-
-        assert relay_call(base + "/pending", token=key)[0] == 200
-        assert queue.watch_seen_seconds_ago() is not None
+            assert relay_call(base + "/pending", token=key)[0] == 200
+            assert queue.watch_seen_seconds_ago() is not None
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_the_bridges_poll_writes_no_log_line(self, fresh_auth, capsys):
         # Every two seconds, all day: 40,000 lines that said nothing, and
@@ -524,6 +527,9 @@ class TestWaitsOnlyWhileWatched:
         """Once asked, the card stands until answered — a wrist that stops
         polling for a while must never retract it. (The owner's rule, twice.)"""
         queue = watch_relay.CardQueue()
+        # This queue's own probe clock, twenty times faster: the wait below
+        # then spans twelve probes in 0.6 s where six took 6 s.
+        queue.PROBE_SECONDS = 0.05
         queue.pending(from_watch=True)
         done = threading.Event()
 
@@ -540,7 +546,7 @@ class TestWaitsOnlyWhileWatched:
         # Not a wait: time has to pass, past several of submit()'s probes,
         # with nothing happening. CardQueue reads time.monotonic itself, so
         # there is no clock to wind forward instead.
-        time.sleep(6)
+        time.sleep(0.6)
         assert not done.is_set(), "the card must still be waiting"
         assert queue.pending(), "and still visible for the returning wrist"
 

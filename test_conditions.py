@@ -670,6 +670,10 @@ class TestTheHelperReportsItsOwnCrashes:
         found, source = crash_report.key_and_source(str(key))
         assert found == "re_from_the_environment"
         assert source == "$" + crash_report.KEY_ENV
+        # A key file that is not UTF-8 (a PowerShell redirect writes UTF-16)
+        # raised out of functions that say they never do (2026-12-20).
+        key.write_bytes(b"\xff\xfer\x00e\x00_\x00")
+        assert crash_report.key_and_source(str(key)) == (found, source)
 
     def test_the_selftest_names_the_route_and_never_the_key(self, tmp_path):
         """A result that does not say where it went is not proof."""
@@ -2059,6 +2063,14 @@ class TestReview20261121RelayAndCrashLog:
         monkeypatch.setattr(crash_report, "_rotate", watching)
         assert crash_report.record({"message": "x"}, path=str(tmp_path / "c.jsonl"))
         assert held == [True]
+
+    def test_a_helper_half_updated_still_records_the_crash(self, tmp_path, monkeypatch):
+        """The first write to a fresh log imports tapproval_host; when that
+        failed, the record was written and then reported as lost."""
+        monkeypatch.setitem(sys.modules, "tapproval_host", None)
+        path = tmp_path / "fresh.jsonl"
+        assert crash_report.record({"message": "x"}, path=str(path)) is True
+        assert path.read_text().strip()
 
 
 class TestSignedUpdateConditions:

@@ -128,8 +128,9 @@ irm https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/install.
   3.9 or later. Where one is missing it gets it with Windows' own installer
   (`winget`), and says so first.
 - Tapproval announces itself on your network, so the watch finds the PC.
-  When Windows Firewall asks whether Python may use public and private
-  networks, click **Allow**: the watch cannot reach the PC otherwise.
+  When Windows Firewall asks whether Python may use the network, click
+  **Allow** (Windows 10 shows tick boxes: tick both). Without it the watch
+  cannot reach the PC.
 - The Claude Code plugin works on Windows through Git Bash, Claude Code's
   default shell there. Without Git Bash no card is sent and the ordinary
   prompt appears, so nothing is ever approved by mistake.

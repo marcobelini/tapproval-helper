@@ -830,9 +830,20 @@ class TestTheChangelogCarriesNoHtml:
         "[x][1]\n\n[1]: data:text/html,hi",
         "[x][a]\n\n  [a]: <data:text/html,hi>",
         "[x][a]\n\n[a]: file:///etc/passwd \"title\"",
+        # 2026-12-20 review: two stray backticks, paragraphs apart, took
+        # everything between them out of the judging; Markdown renders it.
+        "one ` stray\n\n<script>alert(1)</script>\n\nanother ` stray",
+        "one ` stray\n\n[x](data:text/html,hi)\n\nanother ` stray",
+        "a `` b\n \t\n<img src=x onerror=alert(1)>\n\nc `` d",
     ])
     def test_any_html_refuses_the_render(self, changelog, body):
         assert changelog.unsafe_release([{"tag_name": "v1", "body": body}]) == "v1"
+
+    @pytest.mark.parametrize("body", [
+        "Run `a < b` and `x <tag> y`.", "A span over\ntwo `lines <of>\nprose` is still code.",
+        "```\n<b>fenced</b>\n\nwith a blank line\n```"])
+    def test_code_that_names_a_tag_is_still_only_code(self, changelog, body):
+        assert changelog.unsafe_release([{"tag_name": "v1", "body": body}]) is None
 
     def test_the_rendered_links_carry_only_web_schemes(self, changelog):
         """What the filter lets through must render to http(s), mailto or a
@@ -2085,9 +2096,19 @@ class TestSignHelperRelease:
         git("config", "receive.denyCurrentBranch", "ignore")
         pub = " ".join(keys["owner"].with_suffix(".pub").read_text().split()[:2])
 
+        # What "this checkout" publishes: a stand-in for sync-helper.sh
+        # --layout-into, copying the folder publish() keeps in step.
+        local = tmp_path / "local"
+        local.mkdir()
+        layout = tmp_path / "layout.sh"
+        layout.write_text('#!/bin/bash\nmkdir -p "${1#--layout-into=}" && '
+                          'cp -R "%s/." "${1#--layout-into=}/"\n' % local)
+        layout.chmod(0o755)
+
         def publish(version="1.2.3", signers='tapproval-release namespaces="git" %s\n' % pub):
-            (origin / "ClaudeRiskClassifier.py").write_text('__version__ = "%s"\n' % version)
-            (origin / "allowed_signers").write_text("# keys\n" + signers)
+            for folder in (origin, local):
+                (folder / "ClaudeRiskClassifier.py").write_text('__version__ = "%s"\n' % version)
+                (folder / "allowed_signers").write_text("# keys\n" + signers)
             git("add", "-A")
             git("commit", "-q", "-m", version)
 
@@ -2095,11 +2116,45 @@ class TestSignHelperRelease:
             return subprocess.run(
                 ["bash", os.path.join(_ROOT, "sign-helper-release.sh"), tag, *flags],
                 env=dict(env, TAPPROVAL_HELPER_REPO="file://%s" % origin,
-                         TAPPROVAL_SIGNING_KEY=str(keys[key])),
+                         TAPPROVAL_SIGNING_KEY=str(keys[key]),
+                         TAPPROVAL_LAYOUT_SCRIPT=str(layout)),
                 capture_output=True, text=True, timeout=60)
 
-        call.publish, call.git = publish, git
+        call.publish, call.git, call.origin = publish, git, origin
         return call
+
+    @pytest.mark.parametrize("flags", [(), ("--dry-run",)])
+    @pytest.mark.parametrize("change", ["a changed file", "an added file", "a missing file"])
+    def test_a_public_main_this_checkout_did_not_publish_is_not_signed(self, run, change, flags):
+        """The only look at the content was its version line, so the key
+        signed whatever the public main held: a commit pushed there with a
+        stolen login, or a file the sync never removes (review 2026-12-20).
+        The guard failing on purpose, three ways."""
+        run.publish()
+        if change == "a changed file":
+            (run.origin / "ClaudeRiskClassifier.py").write_text(
+                '__version__ = "1.2.3"\nimport os  # not ours\n')
+        elif change == "an added file":
+            (run.origin / "extra.py").write_text("print('not ours')\n")
+        else:                      # this checkout ships a file the public main lacks
+            (run.origin.parent / "local" / "new.py").write_text("x = 1\n")
+            (run.origin / "note").write_text("an unrelated commit\n")
+            (run.origin.parent / "local" / "note").write_text("an unrelated commit\n")
+        run.git("add", "-A")
+        run.git("commit", "-q", "-m", "not from the sync")
+        reply = run("v1.2.3", "owner", *flags)
+        assert reply.returncode != 0, reply.stdout
+        assert "not what the product's main publishes" in reply.stderr, reply.stderr
+        assert run.git("tag", "--list") == ""
+
+    def test_the_tree_check_runs_the_real_sync_layout_by_default(self):
+        """The stand-in above replaces the layout step only under test."""
+        source = open(os.path.join(_ROOT, "sign-helper-release.sh"), encoding="utf-8").read()
+        assert 'LAYOUT=${TAPPROVAL_LAYOUT_SCRIPT:-}' in source
+        assert 'git archive origin/main | tar -x -C "$EXPECTED/main"' in source
+        assert 'LAYOUT="$EXPECTED/main/sync-helper.sh"' in source
+        check = source.index('diff -rq -x .git "$EXPECTED/tree" "$CLONE"')
+        assert check < source.index("tag -s"), "compared before the key is asked for"
 
     def test_a_good_key_pushes_a_tag_an_installed_helper_takes(self, run, tmp_path):
         run.publish()
@@ -2375,3 +2430,56 @@ class TestHereDocumentsNeverHideCommands:
         headline = crc.wrist_card("Bash", {
             "command": "x=$(cat <<A <<B\na\nA\nb\nB\n) && rm -rf ~/work"}, Risk.HIGH)["headline"]
         assert "more" in headline or "rm" in headline or "Delete" in headline
+
+
+class TestAScriptCutOffMidDownload:
+    """install.sh and uninstall.sh are run as they download (curl | bash),
+    and bash runs a last line that has no newline. A line that would be a
+    different, destructive command when cut short is one dropped connection
+    from running it (review 2026-12-20)."""
+
+    DANGEROUS = {"$HOME", "$HOME/", "~", "~/", "/", "${HOME}", "${HOME}/"}
+
+    @classmethod
+    def _cuts_that_delete_a_home(cls, text):
+        import shlex
+        found = []
+        for number, line in enumerate(text.splitlines(), 1):
+            words = line.split()
+            if not words or words[0] != "rm":
+                continue
+            for end in range(len(line) + 1):
+                try:
+                    cut = shlex.split(line[:end])
+                except ValueError:
+                    continue            # an open quote: bash refuses the line
+                if any(word in cls.DANGEROUS for word in cut[1:]):
+                    found.append((number, line[:end]))
+        return found
+
+    @pytest.mark.parametrize("name", ["install.sh", "uninstall.sh"])
+    def test_no_cut_of_a_remove_line_removes_the_home_folder(self, name):
+        text = open(os.path.join(_ROOT, name), encoding="utf-8").read()
+        assert self._cuts_that_delete_a_home(text) == []
+
+    def test_the_check_itself_can_fail(self):
+        """The line as it stood until 2026-12-20."""
+        old = 'rm -rf "$HOME"/.tapproval.superseded-* "$HOME"/.tapproval.fresh-*\n'
+        cuts = self._cuts_that_delete_a_home(old)
+        assert (1, 'rm -rf "$HOME"') in cuts and (1, 'rm -rf "$HOME"/') in cuts
+
+    @pytest.mark.skipif(os.name == "nt", reason="uninstall.sh is for macOS and Linux; "
+                        "Windows has uninstall.ps1, and its bash takes no Windows HOME")
+    def test_the_leftover_folders_are_still_swept(self, tmp_path):
+        """The same folders as before, by running the line itself."""
+        text = open(os.path.join(_ROOT, "uninstall.sh"), encoding="utf-8").read()
+        line = [row for row in text.splitlines() if ".tapproval.superseded-" in row
+                and row.startswith("rm ")]
+        assert len(line) == 1
+        for name in (".tapproval.superseded-1", ".tapproval.fresh-2", ".tapproval-keep", "other"):
+            (tmp_path / name).mkdir()
+        subprocess.run(["bash", "-c", line[0]], env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]},
+                       check=True, timeout=30)
+        left = set(p.name for p in tmp_path.iterdir())
+        assert not left & {".tapproval.superseded-1", ".tapproval.fresh-2"}
+        assert {".tapproval-keep", "other"} <= left

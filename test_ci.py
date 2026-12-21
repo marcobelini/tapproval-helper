@@ -1695,6 +1695,35 @@ class TestCiCanBeMovedToThisMacAndBack:
             ".tapproval-ci-runner start", ".tapproval-ci-runner-light start"]
 
     @pytest.mark.private_layout
+    @pytest.mark.parametrize("command", ["status", "github"])
+    def test_github_not_answering_is_not_read_as_ci_on_github(self, tmp_path, command):
+        """`gh variable list` failing printed nothing, which read as "the
+        variable is unset": status said CI runs on GitHub's runners and
+        `github` said it already did, deleting nothing (review 2026-12-20)."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text(
+            '#!/bin/bash\n'
+            'case "$*" in\n'
+            '  "auth status") exit 0 ;;\n'
+            '  "variable list"*) echo "HTTP 503" >&2; exit 1 ;;\n'
+            '  "variable delete"*) echo deleted >> "$HOME/calls" ;;\n'
+            '  *actions/runners*) echo online ;;\n'
+            '  *) echo "unexpected gh $*" >&2; exit 2 ;;\n'
+            'esac\n')
+        (bin_dir / "gh").chmod(0o755)
+        home = tmp_path / "home"
+        home.mkdir()
+        shutil.copy(os.path.join(_ROOT, "ci-runner.sh"), tmp_path / "ci-runner.sh")
+        env = dict(os.environ, PATH="%s:%s" % (bin_dir, os.environ["PATH"]), HOME=str(home))
+        run = subprocess.run(["bash", str(tmp_path / "ci-runner.sh"), command], env=env,
+                             capture_output=True, text=True, timeout=30)
+        assert run.returncode != 0, run.stdout
+        assert "could not ask GitHub" in run.stderr
+        assert "GitHub's runners" not in run.stdout
+        assert not (home / "calls").exists()
+
+    @pytest.mark.private_layout
     @pytest.mark.parametrize("published", [lambda real: "0" * 64, lambda real: ""],
                              ids=["wrong hash", "no hash published"])
     def test_a_runner_whose_hash_does_not_match_is_refused(self, tmp_path, published):
@@ -3738,3 +3767,72 @@ class TestTheSimulatorKeyIsIssuedInOnePlace:
         auth = watch_relay.Auth(path=str(home / ".tapproval" / "data" / "auth.json"))
         assert auth.device_for(key) is not None, "the relay in that home does not know the key"
         assert auth.device_for(key + "x") is None
+
+
+@pytest.mark.private_layout
+def test_a_stopped_e2e_script_stops_the_test_run_it_started(tmp_path):
+    """Stopped mid-run (Ctrl-C, a stopped task), a script tidied its
+    simulators and gave the turn back while its xcodebuild went on driving
+    them, beside the next run (review 2026-12-20)."""
+    real = os.path.join(_ROOT, "WatchApp")
+    if not os.path.isfile(os.path.join(real, "e2e-lib.sh")) or not shutil.which("bash"):
+        pytest.skip("no e2e library or bash here")
+    app, bin_dir = tmp_path / "WatchApp", tmp_path / "bin"
+    app.mkdir()
+    bin_dir.mkdir()
+    for name in ("e2e-lib.sh", "stop-tree.sh"):
+        shutil.copy(os.path.join(real, name), app / name)
+    for name in ("sim-turn.sh", "sim-tidy.sh", "sim-shared.sh"):
+        (app / name).write_text("#!/bin/bash\necho \"%s $*\" >> \"%s/events\"\n" % (name, tmp_path))
+        (app / name).chmod(0o755)
+    # The stand-in run starts a child of its own, as xcodebuild starts its test host.
+    (bin_dir / "xcodebuild").write_text(
+        "#!/bin/bash\nsleep 300 &\necho \"$$ $!\" > \"%s/pids\"\nwait\n" % tmp_path)
+    (bin_dir / "xcodebuild").chmod(0o755)
+    script = tmp_path / "some-e2e.sh"
+    script.write_text("\n".join([
+        "#!/bin/bash", "set -uo pipefail", '. "%s/e2e-lib.sh" || exit 1' % app,
+        "trap 'e2e_finish 1 1 /nonexistent' EXIT",
+        'e2e_test_without_building UDID "%s/dd" "%s/bundle" "%s/log" 60 120' % ((tmp_path,) * 3), ""]))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_RISK_")}
+    env["PATH"] = "%s%s%s" % (bin_dir, os.pathsep, env["PATH"])
+    run = subprocess.Popen(["bash", str(script)], env=env, cwd=str(app),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pids = tmp_path / "pids"
+    try:
+        _wait_until(lambda: pids.exists() and len(pids.read_text().split()) == 2,
+                    what="the stand-in run to start")
+        started = [int(p) for p in pids.read_text().split()]
+        run.terminate()
+        run.wait(timeout=30)
+
+        def gone(pid):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return True
+            return False
+        _wait_until(lambda: all(gone(p) for p in started), what="the run and its child to stop")
+        assert "sim-turn.sh give" in (tmp_path / "events").read_text(), "and the turn is still given back"
+    finally:
+        if run.poll() is None:
+            run.kill()
+        if pids.exists():
+            for pid in pids.read_text().split():
+                try:
+                    os.kill(int(pid), 9)
+                except (OSError, ValueError):
+                    pass
+def test_every_hand_run_check_has_a_row_in_the_testing_guide():
+    """TESTING.md is the one home for "which check answers what"; a script
+    it never names is a check nobody knows to run (review 2026-12-20: four
+    of Codex's were missing)."""
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parent
+    if not (root / "TESTING.md").exists():
+        pytest.skip("the public tree carries the helper's checks, not this guide")
+    guide = (root / "TESTING.md").read_text(encoding="utf-8")
+    scripts = sorted(p.name for p in root.glob("e2e_*.py")) + ["which_road.py", "codex_catalog_check.py"]
+    scripts += sorted(p.name for p in (root / "WatchApp").glob("*-e2e.sh"))
+    missing = [name for name in scripts if "`%s`" % name not in guide and "/%s`" % name not in guide]
+    assert not missing, missing

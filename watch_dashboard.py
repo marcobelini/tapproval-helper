@@ -59,13 +59,16 @@ def _read_appended(path, offset, limit=None, starts=None, each=None):
     offset stands still.
     """
     shrunk = False
+    # Before the try: the error path below reads ``read``, and a file gone
+    # before its size was asked raised UnboundLocalError out of a function
+    # that says it never raises (2026-12-20 review).
+    lines, read = [], 0
     try:
         size = os.path.getsize(path)
         if size < offset:
             offset, shrunk = 0, True
         if size == offset:
             return [], offset, shrunk
-        lines, read = [], 0
         with open(path, "rb") as handle:
             handle.seek(offset)
             # Line by line: the first read after a start is the whole log,

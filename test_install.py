@@ -1082,11 +1082,23 @@ class TestSelfStartingRelay:
         sent = []
         monkeypatch.setattr(watch_relay, "_relay_pid", lambda port=None: 4242)
         monkeypatch.setattr(watch_relay.os, "kill", lambda pid, sig: sent.append((pid, sig)))
-        monkeypatch.setattr(watch_relay, "_probe_relay", lambda timeout=2: {"version": 2})
+
+        def still_up(timeout=2):
+            # `os` is one module for the whole process, so while this test
+            # waits its three seconds any other thread's signal lands in
+            # `sent` too. On 2026-12-20 a thread left by an earlier test
+            # sent one, and CI failed on a pull request that touched no
+            # Python. Stand in for that thread here.
+            watch_relay.os.kill(1143, watch_relay.signal.SIGTERM)
+            return {"version": 2}
+
+        monkeypatch.setattr(watch_relay, "_probe_relay", still_up)
         assert watch_relay._stop_relay(deadline=0.0) is False
         # Windows has no KILL: its TERM already ends the process.
         hard = getattr(watch_relay.signal, "SIGKILL", watch_relay.signal.SIGTERM)
-        assert sent == [(4242, watch_relay.signal.SIGTERM), (4242, hard)]
+        # Only what was sent to the relay counts.
+        assert [each for each in sent if each[0] == 4242] == [
+            (4242, watch_relay.signal.SIGTERM), (4242, hard)]
 
     def test_stop_is_content_with_a_relay_that_leaves_when_asked(self, monkeypatch):
         sent = []
@@ -2734,9 +2746,31 @@ class TestTheInstallerEndsWithTheNextSteps:
         failed = text.index("it did not start. Run this once more")
         waits = text.index("http://127.0.0.1:%d/health" % watch_relay.DEFAULT_PORT)
         assert ensure < waits < failed
-        assert "-lt 30" in text[ensure:failed] and "Start-Sleep -Seconds 2" in text[ensure:failed]
-        assert text.index("click Allow") < ensure
-        assert "public and private" in text[:ensure]
+        assert "AddSeconds(60)" in text[ensure:failed] and "Start-Sleep" in text[ensure:failed]
+        assert text.index("click Allow (with tick boxes, tick both)") < ensure
+
+    def test_the_login_file_and_ensure_name_the_same_program(self, monkeypatch, tmp_path):
+        """Checked together: the firewall's one question covers both only
+        when they agree, on a Python with and without pythonw.exe beside it."""
+        monkeypatch.setattr(watch_relay._host.sys, "platform", "win32")
+        python = tmp_path / "Program Files" / "100%py" / "python.exe"
+        python.parent.mkdir(parents=True)
+        python.write_text("")
+        spawned = []
+        monkeypatch.setattr(watch_relay.subprocess, "Popen",
+                            lambda cmd, **k: spawned.append(cmd) or object())
+        monkeypatch.setattr(watch_relay.sys, "executable", str(python))
+        monkeypatch.setattr(watch_relay, "DEFAULT_PORT", 1)
+        monkeypatch.setattr(watch_relay, "RELAY_START_WAIT", 0.0)
+        for quiet in (False, True):
+            if quiet:
+                (python.parent / "pythonw.exe").write_text("")
+            spawned.clear()
+            watch_relay.ensure_running()
+            login = watch_relay._host.login_file_text(str(python), r"C:\r.py")
+            program = spawned[0][0]
+            assert program.endswith("pythonw.exe" if quiet else "python.exe")
+            assert '"%s"' % program.replace("%", "%%") in login
 
     def test_every_relay_runs_under_the_login_files_python(self, monkeypatch):
         """Windows Firewall asks once per program: the installer's relay ran

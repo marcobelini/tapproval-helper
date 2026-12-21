@@ -3331,3 +3331,168 @@ class TestTheUntestedCornersOfTheClassifier:
     def test_each_tool_kind_keeps_its_tier(self, tool, given, tier, rule):
         result = crc.classify({"tool_name": tool, "tool_input": given})
         assert result["risk"] == crc.Risk[tier] and result["rules"] == [rule]
+
+
+class TestReview20261220:
+    """Whole-repo review 2026-12-20: four ways a command that runs code or
+    removes a home read lower than it is, and the user's own ask rules."""
+
+    @staticmethod
+    def _bash(command, cwd="/proj"):
+        result = crc.classify({"tool_name": "Bash", "cwd": cwd,
+                               "tool_input": {"command": command}})
+        return result["risk"], result["rules"]
+
+    @pytest.mark.parametrize("command, cwd", [
+        ("mypy .", "/tmp/p"),
+        ("cd /tmp/p && mypy x.py", "/proj"),
+        ("cd /tmp/p && flake8 .", "/proj"),
+        ("flake8 .", "/tmp/p"),
+        ("swift package describe", "/tmp/p"),
+        ("swift package describe --package-path /tmp/p", "/proj"),
+        ("swift package dump-package --disable-sandbox", "/proj"),
+    ])
+    def test_a_tool_that_runs_its_folders_config_asks_in_a_scratch_folder(self, command, cwd):
+        """mypy imports the plugins its mypy.ini names, flake8 its local
+        plugins, swift compiles the manifest. A scratch folder's files are
+        LOW to write, so write-then-run was two silent steps."""
+        risk, rules = self._bash(command, cwd)
+        assert risk >= crc.Risk.MEDIUM, (command, rules)
+        assert "tool-runs-folder-config" in rules
+
+    @pytest.mark.parametrize("command", ["mypy .", "flake8 src", "swift package describe"])
+    def test_the_same_tools_stay_quiet_in_a_project(self, command):
+        assert self._bash(command, "/proj")[0] == crc.Risk.SAFE
+
+    @pytest.mark.parametrize("command", [
+        "xcrun pip3 list --python ./payload",
+        "xcrun kubectl get pods --kubeconfig /tmp/k",
+        "xcrun security list-keychains -s /tmp/x.keychain",
+        "xcrun --find --run pip3 list --python ./payload",
+    ])
+    def test_xcrun_does_not_hide_the_wrapped_tools_escapes(self, command):
+        """The escape checks were looked up under "xcrun", so the wrapped
+        tool's never ran and its read-only verb answered SAFE."""
+        bare = command.replace("xcrun --find --run ", "").replace("xcrun ", "")
+        assert self._bash(bare)[0] >= crc.Risk.MEDIUM, "the bare form is the reference"
+        assert self._bash(command)[0] >= crc.Risk.MEDIUM
+
+    @pytest.mark.parametrize("command", ["xcrun simctl list devices", "xcrun --find clang"])
+    def test_xcrun_reads_stay_safe(self, command):
+        assert self._bash(command)[0] == crc.Risk.SAFE
+
+    def test_fish_keeps_the_wrappers_floor(self):
+        """fish substitutes with bare parentheses, which no rule here reads
+        as a substitution: the rm inside ran, and the line read as echo."""
+        assert self._bash("fish -c 'echo (rm -rf ~)'")[0] >= crc.Risk.MEDIUM
+        assert self._bash("fish -c 'echo hi'")[0] >= crc.Risk.MEDIUM
+        assert self._bash("bash -c 'echo hi'")[0] == crc.Risk.SAFE, "the plain shells are unchanged"
+
+    @pytest.mark.parametrize("joined", ["rm -rf ~", "git push --force origin main",
+                                        "rm -rf /", "git reset --hard origin/main"])
+    def test_a_line_continuation_does_not_lower_a_command(self, joined):
+        """A backslash before the line end joins two lines for the shell;
+        split as two commands, a home wipe read MEDIUM."""
+        whole = self._bash(joined)[0]
+        words = joined.split(" ")
+        for cut in range(1, len(words)):
+            continued = " ".join(words[:cut]) + " \\\n " + " ".join(words[cut:])
+            risk, rules = self._bash(continued)
+            assert risk >= whole, (continued, rules)
+
+    @pytest.mark.parametrize("command", ["ls \\\n -la", "echo a \\\n b"])
+    def test_a_harmless_continued_line_is_not_raised_by_the_joined_reading(self, command):
+        risk, rules = self._bash(command)
+        assert not [rule for rule in rules if rule.startswith("line-continuation:")]
+
+
+class TestTheUsersOwnAskRules20261220:
+    """asks_the_user missed rules Claude Code honours, so an automatic
+    allow (--quiet) passed what the user had asked to be asked about."""
+
+    @pytest.fixture
+    def rules(self, tmp_path, monkeypatch):
+        path = tmp_path / "settings.json"
+        monkeypatch.setenv("CLAUDE_SETTINGS_PATH", str(path))
+
+        def write(permissions):
+            path.write_text(json.dumps({"permissions": permissions}))
+        return write
+
+    @pytest.mark.parametrize("rule", ["mcp__github", "mcp__github__*", "mcp__github__list_issues"])
+    def test_a_rule_for_a_whole_mcp_server_covers_its_tools(self, rules, rule):
+        rules({"ask": [rule]})
+        assert crc.asks_the_user("mcp__github__list_issues", {}) is True
+        assert crc.asks_the_user("mcp__gitlab__list_issues", {}) is False
+        assert crc.asks_the_user("mcp__github_enterprise__x", {}) is False
+
+    @pytest.mark.parametrize("tool", ["Write", "Edit", "MultiEdit", "NotebookEdit"])
+    def test_an_edit_rule_covers_every_tool_that_writes(self, rules, tool):
+        rules({"ask": ["Edit(docs/**)"]})
+        assert crc.asks_the_user(tool, {"file_path": "docs/x.md"}) is True
+        assert crc.asks_the_user("Read", {"file_path": "docs/x.md"}) is False
+
+    @pytest.mark.parametrize("tool", ["Read", "Grep", "Glob"])
+    def test_a_read_rule_covers_grep_and_glob(self, rules, tool):
+        rules({"deny": ["Read(~/.ssh/**)"]})
+        assert crc.asks_the_user(tool, {}) is True
+
+    def test_a_bash_rule_with_a_star_in_the_middle_asks(self, rules):
+        rules({"ask": ["Bash(git * --all)"]})
+        assert crc.asks_the_user("Bash", {"command": "git push --all"}) is True
+        rules({"ask": ["Bash(git push *)"]})
+        assert crc.asks_the_user("Bash", {"command": "ls"}) is False, "an end star still matches as before"
+        assert crc.asks_the_user("Bash", {"command": "git push origin"}) is True
+
+    @pytest.mark.parametrize("broken", ['{"permissions": ["ask"]}', '{"permissions": "x"}',
+                                        '["not", "an", "object"]',
+                                        '{"permissions": {"ask": "Bash"}}'])
+    def test_one_file_of_the_wrong_shape_does_not_lose_the_others(self, tmp_path, monkeypatch, broken):
+        user = tmp_path / "settings.json"
+        user.write_text(json.dumps({"permissions": {"ask": ["Bash(git push *)"]}}))
+        monkeypatch.setenv("CLAUDE_SETTINGS_PATH", str(user))
+        project = tmp_path / "project" / ".claude"
+        project.mkdir(parents=True)
+        (project / "settings.json").write_text(broken)
+        assert crc.asks_the_user("Bash", {"command": "git push origin"},
+                                 cwd=str(tmp_path / "project")) is True
+
+
+class TestTheHookNeverAllowsOnAGuess20261220:
+    """A deep pass over the hook's decision path found it sound; these are
+    the three narrow places where "could not tell" still leaned to allow
+    (with --quiet) or lost an answer."""
+
+    @pytest.mark.parametrize("event", [
+        {"tool_name": "Read", "tool_input": ["~/.ssh/id_rsa"]},
+        {"tool_name": "mcp__db__get_rows", "tool_input": "DROP TABLE x"},
+        {"tool_name": "Glob", "tool_input": 7}])
+    def test_an_input_that_is_not_an_object_is_never_below_medium(self, event):
+        result = crc.classify(event)
+        assert result["risk"] >= Risk.MEDIUM and "input-not-an-object" in result["rules"]
+
+    @pytest.mark.parametrize("event", [
+        {"tool_name": "Read", "tool_input": {"file_path": "README.md"}},
+        {"tool_name": "Read", "tool_input": None}, {"tool_name": "Read"},
+        {"tool_name": "Bash", "tool_input": {"command": "ls"}}])
+    def test_an_ordinary_input_reads_as_before(self, event):
+        assert "input-not-an-object" not in crc.classify(event)["rules"]
+
+    def test_a_rule_that_cannot_be_read_asks(self, monkeypatch):
+        """asks_the_user exists only to stop an automatic allow: an error
+        inside it meant "no rule", and the allow went ahead."""
+        monkeypatch.setattr(crc, "_user_permission_rules", lambda cwd=None: {"allow": [], "deny": [], "ask": ["Bash(ls:*)"]})
+
+        def broken(_command):
+            raise RuntimeError("no")
+        monkeypatch.setattr(crc, "_segments", broken)
+        assert crc.asks_the_user("Bash", {"command": "ls -la"}) is True
+
+    def test_no_rules_still_asks_nothing(self, monkeypatch):
+        monkeypatch.setattr(crc, "_user_permission_rules", lambda cwd=None: {"allow": [], "deny": [], "ask": []})
+        assert crc.asks_the_user("Bash", {"command": "ls -la"}) is False
+
+    def test_an_audit_path_no_file_system_takes_does_not_raise(self):
+        """It raised out of a function that never raises, and the hook then
+        threw away an answer the wrist had already given."""
+        crc.write_audit({"tool": "Bash"}, {"audit_log": "a\x00b"})

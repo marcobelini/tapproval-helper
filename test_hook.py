@@ -1173,6 +1173,45 @@ class TestThePlanCard:
             card, {"relay": "http://127.0.0.1:%d" % port, "relay_wait": PATIENCE})
         assert verdict == "deny"
 
+    def test_windows_can_read_every_helper_source_its_own_way(self):
+        """Five bytes mean nothing in Windows' default text encoding, and a
+        file holding one cannot be read there without naming UTF-8. One
+        character in a comment failed every Windows machine (2026-12-21)."""
+        root = os.path.dirname(os.path.abspath(crc.__file__))
+        names = sorted(name for name in os.listdir(root)
+                       if name.endswith(".py") and not name.startswith(("test_", "tests_", "e2e_")))
+        assert "ClaudeRiskClassifier.py" in names and "watch_relay.py" in names
+        for name in names:
+            raw = open(os.path.join(root, name), "rb").read()
+            undefined = [byte for byte in (0x81, 0x8D, 0x8F, 0x90, 0x9D) if byte in raw]
+            assert not undefined, "%s holds a character Windows cannot read by default" % name
+
+    def test_an_answer_without_end_is_not_read_without_end(self, live_relay, monkeypatch):
+        """Read before its proof is checked, with no limit: whatever held
+        the relay's port could feed the hook until its timeout."""
+        port, _queue = live_relay
+        asked = []
+
+        class Endless:
+            status, headers = 200, {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self, size=None):
+                asked.append(size)
+                assert size is not None, "read with no limit"
+                return b"x" * size
+        import urllib.request
+        monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: Endless())
+        card = crc.wrist_card("Bash", {"command": "ls"}, Risk.HIGH)
+        assert crc.ask_watch(card, {"relay": "http://127.0.0.1:%d" % port,
+                                    "relay_wait": PATIENCE}) == ("none", None)
+        assert asked == [crc.RELAY_ANSWER_MOST + 1]
+
     def test_the_wrist_offers_the_terminals_rows(self):
         """#560 (owner, 2026-10-15): a card answers as the terminal does.
         Claude Code 2.1.300's plan dialog on a Mac with auto mode reads
@@ -2804,3 +2843,51 @@ class TestThePermissionToolFailsClosed:
         assert "resources/list" in replies[0]["error"]["message"]
         assert replies[1]["error"]["code"] == -32700
         assert "result" in replies[2]
+
+
+def test_a_test_never_sees_this_computers_plugins(tmp_path):
+    """The shared fixture's guard, seen holding: without it this read
+    ~/.claude/plugins, and a helper installed there as a plugin lent its
+    enforce mode and the live relay's address to any Codex hook test."""
+    assert crc._plugins_dir().startswith(str(tmp_path))
+    assert "CLAUDE_PLUGIN_ROOT" not in os.environ
+    assert crc._plugin_install() is None
+
+
+class TestReview20261220Installer:
+    @pytest.mark.parametrize("path", [
+        "/opt/py(3)/bin/python3", "/a/$(x)/b", "/a&b/c", "/a;b/c", "/a`b`/c", "/a|b", "/a*b", "/a#b",
+        "/has space/x", "/it's/x", "/a\"b/x"])
+    def test_a_path_the_shell_would_read_as_more_than_a_name_is_quoted(self, monkeypatch, path):
+        """Only spaces and quotes were looked for, so `py(3)` went into the
+        hook command bare: sh failed on it and the hook never ran."""
+        monkeypatch.setattr(crc._host, "is_windows", lambda: False)
+        quoted = crc._quote_path(path)
+        assert quoted != path, "bare, the shell reads it as more than a name"
+        assert crc._split_command(quoted + " next") == [path, "next"]
+        sh = shutil.which("sh")
+        if sh:                       # and as a real shell reads it
+            said = subprocess.run([sh, "-c", "printf '%s|' " + quoted + " next"],
+                                  capture_output=True, text=True, timeout=30)
+            assert said.stdout == path + "|next|", said.stderr
+
+    @pytest.mark.parametrize("path", [
+        "/usr/bin/python3", "/Users/me/.tapproval/ClaudeRiskClassifier.py",
+        "/Users/Jörg/.tapproval/x.py", "/opt/py-3.12_a/bin/python3", "/a/b@c/d+e=f,g:h%i"])
+    def test_a_path_that_was_bare_stays_bare(self, monkeypatch, path):
+        """A changed hook command makes Codex ask its user to trust it again."""
+        monkeypatch.setattr(crc._host, "is_windows", lambda: False)
+        assert crc._quote_path(path) == path
+
+    @pytest.mark.parametrize("path, was", [("/has space/x", "'/has space/x'"),
+                                           ("/it's/x", "'/it'\\''s/x'")])
+    def test_a_path_that_was_quoted_is_quoted_the_same_way(self, monkeypatch, path, was):
+        monkeypatch.setattr(crc._host, "is_windows", lambda: False)
+        assert crc._quote_path(path) == was
+
+    def test_settings_saved_with_a_byte_order_mark_are_read(self, tmp_path):
+        """Notepad and Windows PowerShell 5.1 write one; json refuses it, and
+        the install said "not valid JSON" of a file that was."""
+        path = tmp_path / "settings.json"
+        path.write_bytes(b"\xef\xbb\xbf" + json.dumps({"env": {"A": "1"}}).encode())
+        assert crc._read_settings(str(path)) == {"env": {"A": "1"}}

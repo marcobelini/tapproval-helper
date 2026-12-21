@@ -51,7 +51,16 @@ def _no_real_codex(tmp_path, monkeypatch):
         raise ValueError('Codex background service unavailable in isolated test')
     monkeypatch.setattr(codex_talk, '_start_shared_service', refuse)
     relay.clear_condition('codex_shared_service')
+    # This file imports none of the shared fixtures, so what its starts
+    # leave behind stayed for every test after it: wrist waits, "started
+    # on the wrist" marks, and the condition the refusal above raises.
+    import watch_dashboard
+    import wrist_turns
+    monkeypatch.setattr(watch_dashboard, '_STARTED_ON_WRIST', set())
+    wrist_turns.reset()
     yield native_start
+    wrist_turns.reset()
+    relay.clear_condition('codex_shared_service')
 
 
 class Wire:

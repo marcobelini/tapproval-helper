@@ -420,7 +420,9 @@ def signed_call(url, key, body=None, method="POST"):
         "Content-Type": "application/json",
         "X-Tapproval-Signature": "v2 %d %s %s" % (stamp, nonce, mac)})
     try:
-        with urllib.request.urlopen(request, timeout=5) as reply:
+        # PATIENCE, as relay_call: five seconds failed healthy relays on a
+        # loaded Mac (#1066), and the cure had reached only that helper.
+        with urllib.request.urlopen(request, timeout=PATIENCE) as reply:
             raw, status, headers = reply.read(), reply.status, reply.headers
     except urllib.error.HTTPError as error:
         raw, status, headers = error.read(), error.code, error.headers
@@ -576,6 +578,12 @@ def _no_ambient_policy(tmp_path, monkeypatch):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("CLAUDE_SETTINGS_PATH", str(tmp_path / "settings.json"))
     monkeypatch.setenv("CLAUDE_RISK_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
+    # Nor this computer's plugins. A Codex hook with no mode set falls back
+    # to an installed plugin's hook line, which carries enforce mode and
+    # the live relay's address: on a Mac with the helper installed as a
+    # plugin, such a test would have asked the real wrist (2026-12-20).
+    monkeypatch.setenv("CLAUDE_PLUGINS_DIR", str(tmp_path / "no-plugins"))
+    monkeypatch.delenv("CLAUDE_PLUGIN_ROOT", raising=False)
 
 
 def _dns_question(*asked, ident=0, flags=0, known=()):

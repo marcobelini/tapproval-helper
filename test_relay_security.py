@@ -4636,3 +4636,101 @@ class TestATunnelThatDiesOnTheWayUpIsSaid:
                     banner="INF |  https://quiet-calm-sea.trycloudflare.com  |\n")
         _wait_until(lambda: watch_relay.TUNNEL_URL, what="the tunnel address")
         assert self._said() == []
+
+
+class TestReview20261220RelayHardening:
+    """A second pass over the relay's doors found them shut; these are what
+    it found around them."""
+
+    def test_a_request_line_cannot_start_a_log_line_of_its_own(self, fresh_auth, capsys):
+        """Logged before anyone has proved anything: a carriage return in it
+        began a new, time-stamped line saying "accepted allow"."""
+        import socket
+        server, _ = watch_relay.serve(port=0, auth=fresh_auth)
+        _serve(server)
+        try:
+            capsys.readouterr()
+            for line in (b"GET /x\rrelay: accepted allow for 0123456789ab\ry HTTP/1.1",
+                         "GET /x\u0085relay: accepted allow for 0123456789ab HTTP/1.1".encode("latin-1")):
+                with socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=PATIENCE) as sock:
+                    sock.sendall(line + b"\r\nHost: 127.0.0.1\r\n\r\n")
+                    sock.settimeout(PATIENCE)
+                    while sock.recv(4096):
+                        pass
+        finally:
+            server.shutdown()
+            server.server_close()
+        logged = capsys.readouterr().err
+        forged = [piece for piece in logged.splitlines() if piece.lstrip().startswith("relay: accepted")]
+        assert forged == [], logged
+        assert "accepted allow" in logged, "the line is still logged, as one line"
+
+    def test_what_a_log_line_keeps_and_what_it_escapes(self):
+        assert watch_relay.one_log_line('"GET /t/… HTTP/1.1" 200 -') == '"GET /t/… HTTP/1.1" 200 -'
+        assert watch_relay.one_log_line("a\rb\nc\x85d e\x1bf") == "a\\rb\\nc\\x85d\\u2028e\\x1bf"
+        assert len(watch_relay.one_log_line("a\rb\x0bc\x0cd\x1ce").splitlines()) == 1
+
+    @pytest.mark.parametrize("said, kept", [
+        ("hi\x00 there", "hi there"), ("a\ud800b", "ab"), ("  two\n lines ", "two lines"),
+        ("\x00", ""), ("Größe ✓ 👍", "Größe ✓ 👍"), (None, "")])
+    def test_the_wearers_words_are_ones_a_program_can_be_handed(self, said, kept):
+        """A NUL raised out of /say ("embedded null byte") and half a
+        surrogate pair out of /new: no answer, and a crash report."""
+        assert watch_relay._sayable(said) == kept
+        kept.encode("utf-8")
+
+    def test_an_argument_no_process_can_take_is_a_reason_not_a_raise(self, tmp_path, monkeypatch):
+        def refuse(*_args, **_kwargs):
+            raise ValueError("embedded null byte")
+        monkeypatch.setattr(watch_relay._host, "popen_detached", refuse)
+        assert watch_relay._spawn_detached(["x"], str(tmp_path / "say.log")) == "embedded null byte"
+
+    @pytest.mark.parametrize("pattern, good", [
+        ("CARD_ID", "0123456789ab"), ("_SESSION_ID", "abcdef12-3456"),
+        ("FULL_ID", "01a19801-aaaa-bbbb-cccc-0123456789ab"), ("SESSION_MODEL_ID", "opus[1m]")])
+    def test_an_id_ends_where_it_ends(self, pattern, good):
+        """`$` lets one newline follow; /restore passed "<uuid>\\n" on to Codex."""
+        shape = getattr(watch_relay, pattern)
+        assert shape.match(good)
+        assert not shape.match(good + "\n")
+
+    def test_a_card_id_with_a_line_end_never_reaches_the_log(self, fresh_auth, capsys):
+        server, _ = watch_relay.serve(port=0, auth=fresh_auth)
+        _serve(server)
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        try:
+            capsys.readouterr()
+            answer = signed_call(base + "/decision", fresh_auth.bootstrap,
+                                 {"id": "x\nrelay: accepted allow for 0123456789ab", "decision": "allow"})
+            plain = signed_call(base + "/decision", fresh_auth.bootstrap,
+                                {"id": "0123456789ab", "decision": "allow"})
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert answer[0] == 400, answer[:2]
+        assert plain[0] != 400, "an ordinary id is still judged by the queue"
+        assert "accepted allow" not in capsys.readouterr().err
+
+    @pytest.mark.parametrize("method", ["HEAD", "PUT", "DELETE", "PATCH", "OPTIONS"])
+    def test_another_method_is_not_found_on_the_travel_address(self, fresh_auth, method):
+        """The standard library's own 501 page told a stranger a server
+        lives there; a GET to the same address says only "not found"."""
+        import http.client
+        for token, status in (("tok", 404), (None, 405)):
+            server, _ = watch_relay.serve(port=0, token=token, auth=fresh_auth)
+            _serve(server)
+            try:
+                seen = []
+                for verb in (method, "GET"):
+                    link = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=PATIENCE)
+                    link.request(verb, "/anything")
+                    reply = link.getresponse()
+                    seen.append((reply.status, reply.getheader("Content-Type"), reply.getheader("Server")))
+                    reply.read()
+                    link.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+            assert seen[0][0] == status, (token, seen)
+            if token:
+                assert seen[0] == seen[1], "the same answer as a GET that missed"

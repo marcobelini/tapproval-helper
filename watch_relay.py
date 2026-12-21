@@ -352,7 +352,17 @@ SEND_CHARS = 30000
 VALID_DECISIONS = ("allow", "deny", "answer", "always", "dont_ask")
 # What a card id looks like: twelve lowercase hex digits, the relay's own
 # or the hook's (#795).
-CARD_ID = re.compile(r"^[0-9a-f]{12}$")
+CARD_ID = re.compile(r"^[0-9a-f]{12}\Z")       # \Z, never $: $ lets a newline follow
+
+
+def one_log_line(text):
+    """``text`` with every character a log reader takes for a line end, or
+    cannot show, written as its escape. A request line is logged before
+    anyone has proved anything, and a carriage return in it began a new,
+    time-stamped line saying whatever the sender liked: "accepted allow",
+    in the log the owner's checks read (2026-12-20 review)."""
+    return "".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii")
+                   for ch in str(text))
 
 # The Bonjour service type the watch app browses for.
 BONJOUR_TYPE = "_wristtriage._tcp"
@@ -666,6 +676,17 @@ def advertise(port, txt=None):
     return process
 
 
+def _sayable(text):
+    """The wearer's words as one line a program can be handed: runs of
+    space made one, and the characters no command line or file can carry
+    (a NUL, half of a surrogate pair) dropped. Either one raised out of
+    /say and /new, which never raise: no answer for the watch, and a crash
+    report for a typing accident (2026-12-20 review)."""
+    text = str(text or "").replace("\x00", "")
+    text = text.encode("utf-8", "ignore").decode("utf-8")
+    return " ".join(text.split())
+
+
 def _spawn_detached(command, log_path, cwd=None):
     """Start a child that outlives this process, appending output to a log.
 
@@ -683,7 +704,7 @@ def _spawn_detached(command, log_path, cwd=None):
         _private_log(log_path)
         with open(log_path, "a") as log:
             _host.popen_detached(command, cwd=cwd, stdout=log, stderr=log)
-    except OSError as error:
+    except (OSError, ValueError) as error:      # ValueError: an argument no process can take
         return str(error)
     return ""
 
@@ -3716,7 +3737,7 @@ def _peer_pid(sock):
 # Both from tapproval_wire.wrist_dirs, the hook's one answer too.
 WRIST_BRIEFED_DIR, WRIST_SENT_DIR = wire.wrist_dirs()
 WRIST_BRIEFED_KEEP = 30 * 86400         # a session older than this starts again
-_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{7,63}$")
+_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{7,63}\Z")
 # The Claude app shows the message itself; a terminal hides it, so only
 # there is Claude asked to say the wearer's words back.
 _APP_ENTRYPOINT = "claude-desktop"
@@ -4077,7 +4098,7 @@ def say_to_session(prefix, text, projects_dir=None, brief=True, force=False, age
     string ("sent beside" when it ran beside a session open here); never
     raises and never blocks the caller.
     """
-    text = " ".join(str(text or "").split())
+    text = _sayable(text)
     if not text:
         return "empty"
     if len(text) > SEND_CHARS:
@@ -4162,7 +4183,7 @@ ARCHIVE_ASK = "Archive this session with your session tool."
 # are. Anything else it says may carry the chat's id, and is not.
 CODEX_ARCHIVE_WORDS = ("Codex is open on two servers", "Can't reach Codex on this Mac",
                        "Can't verify which Codex server owns this chat")
-FULL_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+FULL_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 
 
 def _card_waits(session_id, waiting):
@@ -4826,7 +4847,7 @@ SESSION_MODELS_PROBE_SECONDS = 10
 SESSION_MODELS_WAIT = 3.0
 # What a model id may look like before it is checked against the list:
 # the list is the authority, this only keeps junk out of a lookup.
-SESSION_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\[\]/-]{0,79}$")
+SESSION_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\[\]/-]{0,79}\Z")
 _SESSION_MODELS = {}
 _SESSION_MODELS_LOCK = threading.Lock()
 
@@ -5147,7 +5168,7 @@ def start_session(path, text, projects_dir=None, platform=None, agent=None,
     """
     if agent not in (None, "claude", "codex"):
         return "unknown agent"
-    text = " ".join(str(text or "").split())
+    text = _sayable(text)
     if not text:
         return "empty"
     if len(text) > SEND_CHARS:
@@ -6190,7 +6211,7 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):  # quiet: diagnostics only on stderr
         line = self._TUNNEL_SECRET_IN_LOG.sub("/t/…", fmt % args)
-        print("relay: %s" % line, file=sys.stderr)
+        print("relay: %s" % one_log_line(line), file=sys.stderr)
 
     def _raw_body(self):
         """The request body, read once. A signature covers it, so it is read
@@ -6723,6 +6744,19 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self._dispatch("POST")
+
+    def _other_method(self):
+        """HEAD, PUT, OPTIONS and the rest. The standard library answered
+        them 501 with a page of its own, which on the travel address told
+        a stranger a server lives there: the one thing the uniform "not
+        found" exists not to say (2026-12-20 review)."""
+        self.close_connection = True        # a body nobody read may follow
+        if self.required_token is not None:
+            self._send_json({"error": "not found"}, 404)
+        else:
+            self._send_json({"error": "method not allowed"}, 405)
+
+    do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _other_method
 
     # ---- GET ---------------------------------------------------------------
 
@@ -7363,7 +7397,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         decision = (body or {}).get("decision")
         # Card ids are short; one longer than any the relay issues is a bad
         # request, refused before it reaches a log line (2026-10-25 review).
-        if (not isinstance(card_id, str) or len(card_id) > 64
+        if (not isinstance(card_id, str) or len(card_id) > 64 or not card_id.isprintable()
                 or decision not in VALID_DECISIONS):
             self._send_json({"error": "expected {\"id\", \"decision\"}"}, 400)
             return

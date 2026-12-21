@@ -113,7 +113,7 @@ class Risk(IntEnum):
 # One number the whole install can be identified by. Surfaced by --status
 # and by the relay's /health, so a support question ("what are you
 # running?") has an answer that does not depend on the user knowing.
-__version__ = "1.1.167"
+__version__ = "1.1.168"
 
 # The project's own public page. Not a deployment hostname — those belong
 # in site-rules.json — but a constant of the project itself, the same way
@@ -1653,6 +1653,14 @@ def _subcommand_risk(segment, token):
             words = words[runs[0] + 1:]
             if not words:
                 return None
+        # The wrapped tool's own escapes, which the caller looked up under
+        # "xcrun" and so never ran: `xcrun pip3 list --python ./payload`
+        # read SAFE where `pip3 list --python ./payload` is MEDIUM
+        # (2026-12-20 review).
+        wrapped = os.path.basename(words[0]).lower()
+        escape = READ_TOOL_ESCAPES.get(wrapped)
+        if escape is not None and escape(" ".join(words)):
+            return None
         return _subcommand_risk(" ".join(words), words[0])
 
     flags_known = FLAG_TOOLS_READ_ONLY.get(token)
@@ -2138,6 +2146,30 @@ def _abbreviates(words, names):
             given = word[2:].split("=", 1)[0]
             if given and any(name.startswith(given) for name in names):
                 return True
+    return False
+
+
+# Tools that load code named by the configuration of the folder they run
+# in, with no flag saying so. Judged like git in a scratch repository.
+_RUNS_FOLDER_CONFIG = frozenset(("mypy", "flake8", "swift"))
+_RUNS_FOLDER_CONFIG_WORD = re.compile(
+    r"(?:^|[\s;&|(/])(?:%s)(?:\s|$)" % "|".join(sorted(_RUNS_FOLDER_CONFIG)))
+
+
+def _swift_leaves_its_folder(segment):
+    """`swift … --package-path <scratch>` builds that folder's manifest,
+    and `--disable-sandbox` lets any manifest do what it likes."""
+    words = _tokens(segment)[1:]
+    for index, word in enumerate(words):
+        if word == "--disable-sandbox":
+            return True
+        named = None
+        if word == "--package-path" and index + 1 < len(words):
+            named = words[index + 1]
+        elif word.startswith("--package-path="):
+            named = word.split("=", 1)[1]
+        if named and _is_scratch_folder(named):
+            return True
     return False
 
 
@@ -2694,6 +2726,11 @@ def _plain_shell_script(command):
     if len(words) != 3 or words[1] not in _PLAIN_SHELL_FLAGS:
         return None
     if os.path.basename(words[0]).lower() not in _SHELLS:
+        return None
+    # fish substitutes with bare parentheses: `fish -c 'echo (rm -rf ~)'`
+    # runs the rm, and read as an echo (2026-12-20 review). Its scripts
+    # are not this file's grammar, so it keeps the wrapper's floor.
+    if os.path.basename(words[0]).lower() == "fish":
         return None
     script = words[2].strip()
     if not script or _PLAIN_SHELL_UNSAFE.search(script):
@@ -3905,6 +3942,15 @@ def _classify_bash(command, _depth, fragment=False, reread=False):
             # (2026-11-21 review: the -C form alone was seen).
             if folder and _is_scratch_folder(folder):
                 bump("git-runs-a-program", Risk.MEDIUM)
+        # The same for a tool that loads code its folder's configuration
+        # names: mypy's `plugins =`, flake8's local plugins, a Swift
+        # package's manifest. A scratch folder's files are LOW to write,
+        # so write-then-run was two silent steps (2026-12-20 review).
+        if token in _RUNS_FOLDER_CONFIG:
+            if folder and _is_scratch_folder(folder):
+                bump("tool-runs-folder-config", Risk.MEDIUM)
+            if token == "swift" and _swift_leaves_its_folder(segment):
+                bump("tool-runs-folder-config", Risk.MEDIUM)
         # A positively recognised read-only invocation is judged by its
         # subcommand, not by the blunt tool-name rules below — "docker ps"
         # is not "docker run".
@@ -3987,6 +4033,18 @@ def _classify_bash(command, _depth, fragment=False, reread=False):
             top = max(sub_levels.values(), default=Risk.SAFE)
             cause = next((r for r in sub_rules if sub_levels[r] == top), "?")
             bump("ansi-c-quoted:" + cause.split("ansi-c-quoted:")[-1], sub_risk)
+
+    # A backslash before a line end joins the two lines for the shell, and
+    # the split above reads them as two commands: `rm \<newline> -rf ~` was an rm
+    # of nothing and an unknown word, MEDIUM for a home wipe. Read joined,
+    # beside the line as written, so it can only raise (2026-12-20 review).
+    if "\\\n" in command and _depth < _WRAPPER_DEPTH:
+        sub_risk, sub_rules, sub_levels = _classify_bash(
+            command.replace("\\\n", ""), _depth + 1, fragment)
+        if sub_risk > risk:
+            top = max(sub_levels.values(), default=Risk.SAFE)
+            cause = next((r for r in sub_rules if sub_levels[r] == top), "?")
+            bump("line-continuation:" + cause.split("line-continuation:")[-1], sub_risk)
 
     return risk, rules, levels
 
@@ -4502,7 +4560,12 @@ def classify(event):
     tool = (event or {}).get("tool_name") or ""
     tool_input = (event or {}).get("tool_input") or {}
     cwd = (event or {}).get("cwd")
-    if not isinstance(tool_input, dict):
+    # An input that is not an object was judged as an empty one: a list
+    # naming a key file read SAFE for Read, and a string of SQL LOW for a
+    # connector, with nothing looked at (2026-12-20 review). Unreadable is
+    # at least MEDIUM, as the permission tool already has it.
+    unread = not isinstance(tool_input, dict)
+    if unread:
         tool_input = {}
     odd = not isinstance(tool_input.get("command", ""), (str, list, tuple))
     tool_input = _command_as_text(tool_input)
@@ -4514,6 +4577,9 @@ def classify(event):
         if (risk < Risk.MEDIUM and isinstance(cwd, str) and cwd and _is_scratch_folder(cwd)
                 and re.search(r"(?:^|[\s;&|(])git(?:\s|$)", str(tool_input.get("command", "")))):
             risk, rules = Risk.MEDIUM, rules + ["git-runs-a-program"]
+        if (risk < Risk.MEDIUM and isinstance(cwd, str) and cwd and _is_scratch_folder(cwd)
+                and _RUNS_FOLDER_CONFIG_WORD.search(str(tool_input.get("command", "")))):
+            risk, rules = Risk.MEDIUM, rules + ["tool-runs-folder-config"]
         if odd:
             risk, rules = max(risk, Risk.MEDIUM), rules + ["command-not-text"]
     elif tool == "apply_patch":
@@ -4566,6 +4632,8 @@ def classify(event):
     else:
         risk, rules = Risk.MEDIUM, ["unknown-tool"]
 
+    if unread:
+        risk, rules = max(risk, Risk.MEDIUM), rules + ["input-not-an-object"]
     return {"risk": risk, "rules": rules, "tool": tool, "tool_input": tool_input}
 
 
@@ -5723,8 +5791,14 @@ def _roll_audit(path, limit=AUDIT_MAX_BYTES):
 
 def write_audit(entry, policy):
     """Append one decision to the audit trail. Never raises."""
-    path = _audit_path(policy)
-    _roll_audit(path)
+    try:
+        # Inside the guard: a path no file system takes (a NUL in the
+        # configured name) raised from here, and the hook then threw away
+        # an answer the wrist had already given (2026-12-20 review).
+        path = _audit_path(policy)
+        _roll_audit(path)
+    except Exception:   # noqa: BLE001
+        return
     try:
         directory = os.path.dirname(path)
         if directory:
@@ -6034,6 +6108,9 @@ def _signed_post(key, url, body):
         "X-Tapproval-Signature": signature}), nonce
 
 
+RELAY_ANSWER_MOST = 262144      # bytes; the relay's own body limit, and its answers are far smaller
+
+
 def ask_watch(card, policy, project=None):
     """Offer an escalated card to the watch relay. Returns the verdict.
 
@@ -6078,7 +6155,12 @@ def ask_watch(card, policy, project=None):
         try:
             with urllib.request.urlopen(
                     request, timeout=remaining + RELAY_REPLY_GRACE) as reply:
-                raw = reply.read()
+                # No more than an answer can be: whatever holds the
+                # relay's port while it is down could otherwise feed the
+                # hook without end, before any proof is looked at.
+                raw = reply.read(RELAY_ANSWER_MOST + 1)
+                if len(raw) > RELAY_ANSWER_MOST:
+                    raise ValueError("the relay's answer is larger than any it sends")
                 status = reply.status
                 proof = reply.headers.get("X-Tapproval-Proof2") or ""
             answer = json.loads(raw.decode("utf-8"))
@@ -6412,12 +6494,36 @@ def _user_permission_rules(cwd=None):
     for path in paths:
         try:
             permissions = _read_settings(path).get("permissions") or {}
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError):
+            continue
+        # One file of the wrong shape names no rule; it must not lose the
+        # rules of the files that are fine (2026-12-20 review).
+        if not isinstance(permissions, dict):
             continue
         for kind in rules:
-            rules[kind] += [p for p in (permissions.get(kind) or [])
+            listed = permissions.get(kind)
+            rules[kind] += [p for p in (listed if isinstance(listed, list) else [])
                             if isinstance(p, str)]
     return rules
+
+
+def _rule_names_tool(pattern, tool):
+    """Does a permissions rule speak of this tool at all? As Claude Code
+    reads them: an ``Edit`` rule covers every tool that writes a file, a
+    ``Read`` rule covers Grep and Glob, and ``mcp__server`` (or
+    ``mcp__server__*``) covers each of that server's tools."""
+    tool = str(tool)
+    names = {tool}
+    if tool in WRITE_TOOLS:
+        names.add("Edit")
+    if tool in ("Grep", "Glob"):
+        names.add("Read")
+    if any(pattern == name or pattern.startswith(name + "(") for name in names):
+        return True
+    if tool.startswith("mcp__"):
+        server = pattern[:-3] if pattern.endswith("__*") else pattern
+        return server.startswith("mcp__") and tool.startswith(server + "__")
+    return False
 
 
 def _pattern_matches(pattern, tool, command):
@@ -6456,17 +6562,25 @@ def asks_the_user(tool, tool_input, cwd=None):
     raises: unreadable settings name no rule."""
     try:
         rules = _user_permission_rules(cwd)
-        named = [p for p in rules["deny"] + rules["ask"]
-                 if p == tool or p.startswith(str(tool) + "(")]
+        named = [p for p in rules["deny"] + rules["ask"] if _rule_names_tool(p, tool)]
         if not named:
             return False
         if tool not in ("Bash", "BashOutput"):
             return True
+        # A star anywhere but the end is a pattern this file does not
+        # match the way Claude Code does, so it asks, as other tools' do.
+        if any("*" in p[len(str(tool)) + 1:-2] for p in named
+               if p.startswith(str(tool) + "(") and p.endswith(")")):
+            return True
         command = " ".join(str((tool_input or {}).get("command", "")).split())
         pieces = _segments(command) if command else [""]
         return any(_pattern_matches(p, tool, piece) for p in named for piece in pieces)
-    except Exception:   # noqa: BLE001 — a rule we cannot read asks nothing
-        return False
+    except Exception:   # noqa: BLE001
+        # This is asked only to stop an automatic allow, so "could not
+        # tell" is "ask": it used to be "no rule", and the allow went
+        # ahead (2026-12-20 review). Settings that are missing or
+        # unreadable are still no rule, inside _user_permission_rules.
+        return True
 
 
 def matches_user_allowlist(tool, tool_input, cwd=None):
@@ -6902,7 +7016,14 @@ def _quote_path(path):
     backslashes as escapes, so Windows hooks name PowerShell (_hook_shell)."""
     if _host.is_windows():
         return "'%s'" % path.replace("'", "''")
-    if not re.search(r"[\s\"\']", path):
+    # Bare only when every character is one the shell reads as itself:
+    # shlex.quote's set, with letters of any alphabet (a home folder named
+    # Jörg was bare before and must stay so, or Codex asks that user to
+    # trust the hook again). Until 2026-12-20 only spaces and quotes were
+    # looked for, so a folder named `py(3)` or `a&b` went into the hook
+    # command bare: sh failed on it, the hook never ran, and install had
+    # said "Installed". Paths that were bare or quoted before read the same.
+    if not re.search(r"[^\w@%+=:,./-]", path):
         return path
     return "'%s'" % path.replace("'", "'\\''")
 
@@ -7316,7 +7437,10 @@ def _read_settings(path):
     """Return the parsed settings. Raises ValueError on malformed JSON."""
     if not os.path.exists(path):
         return {}
-    with open(path, "r", encoding="utf-8") as handle:
+    # utf-8-sig: Notepad and Windows PowerShell 5.1 save with a byte-order
+    # mark, which json refuses, and the install said "not valid JSON" of a
+    # file that was. Written back without it.
+    with open(path, "r", encoding="utf-8-sig") as handle:
         raw = handle.read()
     if not raw.strip():
         return {}

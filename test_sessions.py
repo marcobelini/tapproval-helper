@@ -6928,6 +6928,11 @@ class TestEveryHostHasItsOwnWindows:
         assert tapproval_host.quiet_python(python) == python
         (tmp_path / "pythonw.exe").write_text("")
         assert tapproval_host.quiet_python(python) == str(tmp_path / "pythonw.exe")
+        odd = tmp_path / "Program Files" / "100% py"
+        odd.mkdir(parents=True)
+        assert tapproval_host.quiet_python(str(odd / "python.exe")) == str(odd / "python.exe")
+        (odd / "pythonw.exe").write_text("")
+        assert tapproval_host.quiet_python(str(odd / "python.exe")) == str(odd / "pythonw.exe")
         monkeypatch.setattr(tapproval_host.sys, "platform", "linux")
         assert tapproval_host.quiet_python(python) == python
 
