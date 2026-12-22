@@ -626,6 +626,70 @@ class TestAnICloudCardIsTheWholeCard:
         assert ("relayInfoDue(ticks: ticks, mirroredOnce: !lastMirroredInfo.isEmpty,"
                 " iCloud: lastSeenICloud)") in loop
 
+    def _run_bridge_piece(self, tmp_path, opening, body):
+        """What ``body`` prints, with the bridge's own type compiled in."""
+        import shutil
+        import subprocess
+        if not shutil.which("swiftc"):
+            pytest.skip("no Swift compiler on this machine")
+        source = self._read("Bridge", "main.swift")
+        start = source.index(opening)
+        end = source.index("\n}\n", start) + 3
+        (tmp_path / "Piece.swift").write_text("import Foundation\n" + source[start:end])
+        (tmp_path / "main.swift").write_text("import Foundation\n" + body)
+        binary = tmp_path / "piece"
+        built = subprocess.run(["swiftc", "-o", str(binary), str(tmp_path / "Piece.swift"),
+                                str(tmp_path / "main.swift")],
+                               capture_output=True, text=True, timeout=300)
+        assert built.returncode == 0, built.stderr[-2000:]
+        ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+        assert ran.returncode == 0, ran.stderr[-2000:]
+        return ran.stdout.split()
+
+    def test_a_waiting_card_outlives_a_relay_restart(self, tmp_path):
+        """A relay that has just restarted lists nothing until each hook has
+        posted its card again. One such look took the card out of iCloud and
+        the next put it back, with a second buzz (#1930)."""
+        said = self._run_bridge_piece(tmp_path, "struct AbsentCards {", """
+var absent = AbsentCards()
+let a: Set<String> = ["a"]
+func look(_ pending: Set<String>) { print(absent.look(mirrored: a, pending: pending).count) }
+look([]); look([]); look(a)              // back in time: kept
+look([]); look([]); absent.relaySilent() // a silence starts the count again
+look([]); look([]); look([])             // gone for good, on the third
+""")
+        assert said == ["0", "0", "0", "0", "0", "0", "0", "1"]
+        source = self._read("Bridge", "main.swift")
+        tick = source.split("func tick() async", 1)[1].split("\n}\n", 1)[0]
+        assert "absentCards.look(mirrored: mirrored, pending: pendingIDs)" in tick
+        assert "absentCards.relaySilent()" in tick
+        # The once-a-minute sweep had the same fault: it may only remember.
+        sweep = source.split("func reconcileCards(", 1)[1].split("\n}\n", 1)[0]
+        assert "deleteRecord" not in sweep
+
+    def test_a_refused_finished_is_tried_once_more_then_left(self, tmp_path):
+        """A refusal was kept as an old save, so the sweep deleted a record
+        that was never there and the bridge tried it again (#1930)."""
+        said = self._run_bridge_piece(tmp_path, "struct FinishedRefusals {", """
+var refusals = FinishedRefusals()
+let start = Date(timeIntervalSince1970: 1_000_000)
+func due(_ after: TimeInterval) { print(refusals.due("f", now: start + after)) }
+due(0)
+refusals.refused("f", now: start)
+due(59); due(60)
+refusals.refused("f", now: start + 60)
+due(120); due(100_000)
+refusals.keep(only: ["f"]); due(100_000)
+refusals.keep(only: []); due(100_000)
+""")
+        assert said == ["true", "false", "true", "false", "false", "false", "true"]
+        source = self._read("Bridge", "main.swift")
+        saving = source.split("func mirrorFinished(", 1)[1].split("\n}\n", 1)[0]
+        assert "finishedRefusals.due(event.id" in saving
+        refused = saving.split("} catch {", 1)[1]
+        assert "finishedRefusals.refused(event.id" in refused
+        assert "finishedSaved[" not in refused
+
     def test_the_pairing_key_travels_sealed(self):
         bridge = self._read("Bridge", "main.swift")
         info = bridge.split("func mirrorRelayInfo(", 1)[1].split("\n}\n", 1)[0]

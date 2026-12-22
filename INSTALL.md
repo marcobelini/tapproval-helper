@@ -136,8 +136,14 @@ irm https://raw.githubusercontent.com/marcobelini/tapproval-helper/main/install.
   prompt appears, so nothing is ever approved by mistake.
 - Starting a session from the wrist needs Claude Code's own installer
   (`claude.exe`), not the npm one.
-- A wrist message into a session open on the computer, and the live link
-  to the Codex app, take the closed-session road on Windows.
+- Codex's questions reach the watch through Codex's own background
+  service (Codex 0.179 or later), which Tapproval starts when it starts.
+  Two things to know: a Codex chat opened before that does not ask on the
+  watch, so close it and open Codex again; and Codex will not start the
+  service from an administrator terminal. Tested with Codex's command-line
+  version, not yet with its desktop app.
+- A wrist message into a session open on the computer takes the
+  closed-session road on Windows.
 - There is no Mac bridge, so no buzz while the watch app is closed.
 
 ## Pairing the watch

@@ -2064,3 +2064,73 @@ def test_a_codex_card_names_the_chats_folder_as_claudes_does(tmp_path):
     handoff["params"]["cwd"] = str(folder)
     assert handoff_card(handoff)["project"] == "shop"
     assert handoff_card(consent_request("openai/userVerification"))["project"] == "Codex"
+
+
+def test_windows_reaches_codex_through_windows_own_calls(monkeypatch):
+    """Python on Windows cannot name a Unix socket, so every Codex question
+    stopped there with no card (helper issue #3, 2026-12-20)."""
+    fake = HandshakeSocket(b"", False)
+    opened = []
+    monkeypatch.delattr("codex_approvals.socket.AF_UNIX", raising=False)
+    monkeypatch.setattr("codex_approvals._host.native_windows", lambda: True)
+    monkeypatch.setattr("codex_approvals._host.windows_unix_stream",
+                        lambda path: opened.append(path) or fake)
+    monkeypatch.setattr(fake, "connect", lambda path: pytest.fail("connected twice"),
+                        raising=False)
+    conn = LocalWebSocket("C:/home/codex.sock")
+    assert opened == ["C:/home/codex.sock"]
+    conn.send({"hello": "world"})
+    assert fake.writes[-1][0] == 129
+    conn.close()
+
+
+def test_a_host_with_no_unix_sockets_at_all_still_says_so(monkeypatch):
+    monkeypatch.delattr("codex_approvals.socket.AF_UNIX", raising=False)
+    monkeypatch.setattr("codex_approvals._host.native_windows", lambda: False)
+    with pytest.raises(OSError, match="no Unix sockets"):
+        LocalWebSocket("/test/socket")
+
+
+@pytest.mark.parametrize("windows, trusted, expected", [
+    (True, True, True), (True, False, True),        # wired, trusted or not yet
+    (True, None, False),                            # no Codex, or no hook of ours
+    (False, True, False),                           # a Mac or Linux: not ours to start
+])
+def test_the_relay_starts_codex_service_only_on_a_wired_windows(monkeypatch, windows, trusted, expected):
+    import watch_relay
+    monkeypatch.setattr(watch_relay._host, "native_windows", lambda: windows)
+    monkeypatch.setattr("ClaudeRiskClassifier.codex_hook_trusted", lambda: trusted)
+    assert watch_relay.relay_starts_codex_service() is expected
+
+
+def test_a_codex_service_that_will_not_start_is_said_and_taken_back(monkeypatch):
+    import watch_relay
+
+    def refuses():
+        raise ValueError("Codex is not installed on your computer")
+    said = lambda: [c for c in watch_relay.conditions() if c["key"] == "codex_shared_service"]  # noqa: E731
+    try:
+        monkeypatch.setattr("codex_talk.ensure_shared_service", refuses)
+        assert watch_relay.start_codex_service() is False
+        assert "cannot ask" in said()[0]["detail"]
+        monkeypatch.setattr("codex_talk.ensure_shared_service", lambda: None)
+        assert watch_relay.start_codex_service() is True
+        assert not said()
+    finally:
+        watch_relay.clear_condition("codex_shared_service")
+
+
+def test_a_codex_card_from_windows_is_marked_and_named_by_its_command():
+    """The wrist card itself, as Codex sends the question there."""
+    command = r'"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "Remove-Item -Recurse -Force \$HOME"'
+    card = approval_card(request(command=command))
+    assert card["tier"] == "CRITICAL"
+    assert "pwsh" not in card["headline"] and "PowerShell" not in card["headline"]
+
+
+def test_no_console_window_is_asked_for_only_on_windows(monkeypatch):
+    import tapproval_host as host
+    monkeypatch.setattr(host, "native_windows", lambda: True)
+    assert host.no_console() == {"creationflags": 0x08000000}
+    monkeypatch.setattr(host, "native_windows", lambda: False)
+    assert host.no_console() == {}

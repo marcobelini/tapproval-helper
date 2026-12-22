@@ -149,7 +149,8 @@ def test_shared_service_start_is_native_idempotent_and_has_no_permission_overrid
     [(args, kwargs)] = called
     assert args == ['/path with spaces/codex', 'app-server', 'daemon', 'start']
     assert kwargs == {'stdin': subprocess.DEVNULL, 'capture_output': True,
-                      'text': True, 'timeout': codex_talk.START_TIMEOUT}
+                      'text': True, 'timeout': codex_talk.START_TIMEOUT,
+                      **codex_talk._host.no_console()}      # Windows only
 
 
 def test_a_running_shared_service_is_not_started_again(monkeypatch):

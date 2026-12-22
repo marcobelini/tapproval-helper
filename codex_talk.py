@@ -387,7 +387,7 @@ def _start_shared_service(binary, env=None):
         extra = {} if env is None else {"env": env}
         result = subprocess.run([binary, "app-server", "daemon", "start"],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=START_TIMEOUT,
-            **extra)
+            **_host.no_console(), **extra)
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError("Codex's background service start could not be confirmed; "
                          "check Codex on your computer before trying again") from error

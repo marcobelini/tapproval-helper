@@ -20,6 +20,8 @@ import threading
 import time
 from collections import OrderedDict
 
+import tapproval_host as _host
+
 
 MAX_MESSAGE = 2 * 1024 * 1024
 # A message the approval watcher throws away rather than keep: large is a
@@ -61,16 +63,22 @@ class LocalWebSocket:
         # met the same message again.
         self.skip_oversized = skip_oversized
         self.skipped = 0
-        if not hasattr(socket, "AF_UNIX"):
+        connected = False
+        if hasattr(socket, "AF_UNIX"):
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        elif _host.native_windows():
+            self.sock = _host.windows_unix_stream(path)
+            connected = True
+        else:
             raise OSError("this computer's Python has no Unix sockets")
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(timeout)
         self._buffer = b""
         self._ready = False
         self._receive_deadline = None
         self._write_lock = threading.Lock()
         try:
-            self.sock.connect(path)
+            if not connected:
+                self.sock.connect(path)
             key = base64.b64encode(os.urandom(16)).decode("ascii")
             self.sock.sendall((
                 "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"

@@ -794,10 +794,44 @@ class Announcer:
 
 def unix_sockets():
     """True where this Python can open a Unix socket. Windows' cannot, so
-    a session's inbox and Codex's app socket are out of reach there and
-    the helper takes the road it takes for a closed session."""
+    a session's inbox is out of reach there and the helper takes the road
+    it takes for a closed session. Codex's own socket is reached another
+    way there: `windows_unix_stream()`."""
     import socket
     return hasattr(socket, "AF_UNIX")
+
+
+def windows_unix_stream(path):
+    """A connected socket to the Unix socket at *path*, on Windows.
+
+    Windows has Unix sockets (since 10, 1803) and Codex listens on one
+    there, but Python cannot name the family. So Windows' own calls open
+    and connect it, and Python then takes the ready socket: reading,
+    writing, timeouts and closing are its usual ones. Raises OSError, as
+    connect() does (helper issue #3, 2026-12-22)."""
+    import ctypes
+    import socket
+    name = os.fsencode(path)        # UTF-8 on Windows, as Codex writes it
+    if len(name) > 107:             # sun_path is 108 with its closing zero
+        raise OSError("the path to Codex's socket is too long for Windows")
+    winsock = ctypes.WinDLL("ws2_32", use_last_error=True)
+    winsock.socket.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int)
+    winsock.socket.restype = ctypes.c_size_t        # a SOCKET is pointer-sized
+    winsock.connect.argtypes = (ctypes.c_size_t, ctypes.c_char_p, ctypes.c_int)
+    winsock.closesocket.argtypes = (ctypes.c_size_t,)
+    unix, stream = 1, 1             # AF_UNIX, SOCK_STREAM
+    handle = winsock.socket(unix, stream, 0)
+    if handle == ctypes.c_size_t(-1).value:         # INVALID_SOCKET
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        os.set_handle_inheritable(handle, False)
+        address = unix.to_bytes(2, "little") + name.ljust(108, b"\0")
+        if winsock.connect(handle, address, len(address)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return socket.socket(unix, stream, 0, fileno=handle)
+    except BaseException:
+        winsock.closesocket(handle)
+        raise
 
 
 # ---- files only their owner may read -----------------------------------------
@@ -988,6 +1022,13 @@ def _which(name):
 #: The pairing Popup's style: Yes/No, a warning, No the default, in front.
 POPUP_STYLE = 4 + 48 + 256 + 4096
 _CREATE_NO_WINDOW = 0x08000000
+
+
+def no_console():
+    """What subprocess needs so a command shows no console window. The
+    relay on Windows has none of its own, so every command it ran would
+    flash one. Nothing elsewhere."""
+    return {"creationflags": _CREATE_NO_WINDOW} if native_windows() else {}
 
 
 def ask_person(title, text, allow, deny, seconds):

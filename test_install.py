@@ -5668,3 +5668,22 @@ class TestEachFlagRunsItsOwnCommand:
             crc.main(["--frobnicate"])
         assert stopped.value.code == 2
         assert list(ran) == []
+
+
+class TestCodexTrustIsReadOnWindows:
+    """Codex keeps a hook's trust under its hooks.json path. On Windows that
+    path is escaped in config.toml, and a hook the person had trusted kept
+    reading as untrusted (2026-12-22, a real Codex 0.179 terminal)."""
+
+    @pytest.mark.parametrize("windows", [True, False])
+    @pytest.mark.parametrize("written", [
+        r'"C:\\Users\\me\\.codex\\hooks.json:permission_request:0:0"',
+        r"'C:\Users\me\.codex\hooks.json:permission_request:0:0'"])
+    def test_the_escaped_path_is_the_same_path(self, monkeypatch, windows, written):
+        monkeypatch.setattr(crc._host, "native_windows", lambda: windows)
+        ours = crc._same_path_text(r"C:\Users\me/.codex\hooks.json:permission_request:0:0")
+        assert (crc._hook_state_key("[hooks.state.%s]" % written) == ours) is windows
+
+    def test_another_table_is_no_trust(self):
+        assert crc._hook_state_key("[hooks.state]") is None
+        assert crc._hook_state_key('[projects."/x"]') is None

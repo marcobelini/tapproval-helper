@@ -69,6 +69,50 @@ jobs:
         run: python e2e_installer.py
       # hosts only: end
 
+  # hosts only: begin
+  # A real Codex on Windows, its background service and a scripted model:
+  # a question reaches the watch's side and its answer reaches Codex (helper
+  # issue #3). No account and no credits. The version is pinned, so a new
+  # Codex cannot turn an unrelated change red.
+  codex-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: npm install --global @openai/codex@0.179.0
+      - name: Questions and answers through Windows' own socket
+        run: python e2e_codex_approvals.py (Get-Command codex.cmd).Source
+        shell: pwsh
+      # The runner is an administrator, and Codex starts its service for
+      # nobody who is; so an ordinary user of this throwaway machine does it.
+      - name: The same through Codex's background service, as an ordinary user
+        if: always()
+        shell: pwsh
+        run: |
+          $word = [guid]::NewGuid().ToString() + "aA1!"
+          $secret = ConvertTo-SecureString $word -AsPlainText -Force
+          New-LocalUser -Name visitor -Password $secret | Out-Null
+          Add-LocalGroupMember -Group Users -Member visitor
+          $who = [pscredential]::new("$env:COMPUTERNAME\visitor", $secret)
+          $log = "C:\Users\Public\codex-service"
+          # Their own folder: the runner's environment names the runner's.
+          $env:USERPROFILE = "C:\Users\Public\visitor-home"
+          New-Item -ItemType Directory $env:USERPROFILE | Out-Null
+          icacls $env:USERPROFILE /setowner visitor /T | Out-Null
+          icacls $env:USERPROFILE /grant "visitor:(OI)(CI)F" | Out-Null
+          $python = (Get-Command python).Source
+          $codex = (Get-Command codex.cmd).Source
+          $run = Start-Process $python -Credential $who -LoadUserProfile -PassThru -Wait `
+            -WorkingDirectory $PWD -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err" `
+            -ArgumentList "e2e_codex_approvals.py", "`"$codex`"", "command", "patch", "mcp", "--service"
+          Get-Content "$log.err" -Tail 60
+          Get-Content "$log.out"
+          exit $run.ExitCode
+  # hosts only: end
+
   shellcheck:
     runs-on: ubuntu-latest
     steps:

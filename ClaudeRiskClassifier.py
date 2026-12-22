@@ -113,7 +113,7 @@ class Risk(IntEnum):
 # One number the whole install can be identified by. Surfaced by --status
 # and by the relay's /health, so a support question ("what are you
 # running?") has an answer that does not depend on the user knowing.
-__version__ = "1.1.169"
+__version__ = "1.1.170"
 
 # The project's own public page. Not a deployment hostname — those belong
 # in site-rules.json — but a constant of the project itself, the same way
@@ -2889,6 +2889,36 @@ def _shell_c_script(command):
     return None
 
 
+_POWERSHELL_PROGRAM = re.compile(r"(?:powershell|pwsh)(?:\.exe)?$", re.I)
+_PS_COMMAND_FLAG = re.compile(r"[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?$", re.I)
+_PS_BARE_FLAG = re.compile(r"[-/](?:nop\w*|nol\w*|noni\w*|noe\w*|sta|mta|l(?:ogin)?)$", re.I)
+_PS_SETTING_FLAG = re.compile(r"[-/](?:ex\w*|ep|w\w*|v\w*|inp\w*|if|o\w*|of|psc\w*)$", re.I)
+
+
+def _powershell_script(command):
+    """The script of a whole command that is `powershell [flags] -Command
+    <script>`, or None. Codex on Windows runs every command so (helper
+    issue #3): read as the wrapper, deleting the whole home folder was
+    MEDIUM (2026-12-22). PowerShell joins every word after -Command."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    if len(words) < 3 or not _POWERSHELL_PROGRAM.search(words[0]):
+        return None
+    i = 1
+    while i < len(words) - 1:
+        if _PS_COMMAND_FLAG.match(words[i]):
+            return " ".join(words[i + 1:]).strip() or None
+        if _PS_BARE_FLAG.match(words[i]):
+            i += 1
+        elif _PS_SETTING_FLAG.match(words[i]):
+            i += 2
+        else:
+            return None
+    return None
+
+
 def _unwrapped(segment):
     """The command a wrapper runs, or None when the segment is not a wrapper.
 
@@ -3933,6 +3963,15 @@ def _classify_bash(command, _depth, fragment=False, reread=False):
     if script is not None and script.strip():
         sub_risk, sub_rules, _ = _classify_bash(script, _depth + 1)
         bump("shell-script:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
+    # PowerShell's script by PowerShell's rules, under the same floor: the
+    # shell rules do not know Remove-Item or iex.
+    script = _powershell_script(command) if _depth < _WRAPPER_DEPTH else None
+    if script is not None:
+        # Codex writes `$HOME` as `\$HOME` between its double quotes, which
+        # shlex leaves in: both readings, and the stricter one counts.
+        for text in {script, re.sub(r"\\([$`])", r"\1", script)}:
+            sub_risk, sub_rules = classify_powershell(text, _depth + 1)
+            bump("powershell-script:" + sub_rules[-1], sub_risk)
     # A wildcard naming a hidden file, read once over the whole command,
     # where its quotes are whole: the segment splitter cuts `grep "a\|.*b"`
     # at the `\|`, and the half it leaves showed a bare `.*` (2026-10-28).
@@ -4299,7 +4338,7 @@ def _ps_arguments(text):
     return recursive, [t for t in targets if t]
 
 
-def classify_powershell(command):
+def classify_powershell(command, _depth=0):
     """Classify a PowerShell command. Returns ``(Risk, [rule_id, ...])``."""
     risk, rules = Risk.MEDIUM, ["powershell"]
 
@@ -4334,7 +4373,7 @@ def classify_powershell(command):
     # the SQL, by the rules that already know them. Parameters that only
     # carry the word are not a credential being read.
     plain = re.sub(r"-(?:UseDefault)?Credentials?\b", "-Login", text, flags=re.I)
-    sub_risk, sub_rules, levels = _classify_bash(plain, 0, fragment=True)
+    sub_risk, sub_rules, levels = _classify_bash(plain, _depth, fragment=True)
     if sub_risk > Risk.MEDIUM:
         for rule_id in sub_rules:
             if levels.get(rule_id, Risk.SAFE) > Risk.MEDIUM:
@@ -5000,6 +5039,10 @@ def _peeled(command):
     A wrapper with anything after its script is left as it is."""
     text = str(command or "").strip()
     for _ in range(3):
+        script = _powershell_script(text)
+        if script is not None:
+            text = script
+            continue
         try:
             words = shlex.split(text)
         except ValueError:
@@ -8027,6 +8070,28 @@ def codex_hook_trusted():
     return True if _codex_plugin_trusted() else False
 
 
+def _hook_state_key(section):
+    """The key of a `[hooks.state."<hooks.json>:<event>:<i>:<j>"]` line of
+    Codex's config.toml, or None. On Windows the path in it is written with
+    doubled backslashes or between single quotes, and our own reading of it
+    mixes in forward slashes: compared as text, a trusted hook never read as
+    trusted there (2026-12-22)."""
+    found = re.match(r"""\[\s*hooks\.state\.(?:"(.*)"|'(.*)')\s*\]""", section)
+    if not found:
+        return None
+    if found.group(1) is None:
+        return _same_path_text(found.group(2))
+    try:
+        return _same_path_text(json.loads('"%s"' % found.group(1)))
+    except ValueError:
+        return _same_path_text(found.group(1))
+
+
+def _same_path_text(text):
+    """One spelling for a Windows path; any other host's is left alone."""
+    return text.replace("/", "\\").lower() if _host.native_windows() else text
+
+
 def _codex_hooks_json_trusted():
     """Whether Codex will run our hook in its hooks.json: True, False, or
     None when there is nothing to trust (no Codex here, or our hook is not
@@ -8047,7 +8112,7 @@ def _codex_hooks_json_trusted():
     entries = (hooks.get("PermissionRequest") if isinstance(hooks, dict) else None) or []
     if not isinstance(entries, list):
         entries = []
-    ours = [('[hooks.state."%s:permission_request:%d:%d"]' % (path, i, j),
+    ours = [(_same_path_text("%s:permission_request:%d:%d" % (path, i, j)),
              _codex_hook_hash("permission_request", entry.get("matcher"), handler))
             for i, entry in enumerate(entries) if isinstance(entry, dict)
             for j, handler in enumerate(entry.get("hooks") or [])
@@ -8063,7 +8128,7 @@ def _codex_hooks_json_trusted():
     section = None
     for line in lines:
         if line.startswith("["):
-            section = line
+            section = _hook_state_key(line)
         elif section and line.split("=", 1)[0].strip() == "trusted_hash" and "=" in line:
             stored[section] = line.split("=", 1)[1].strip().strip('"')
     return any(stored.get(section) == current for section, current in ours)

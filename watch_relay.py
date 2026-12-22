@@ -9073,6 +9073,40 @@ def keep_codex_desktop_shared():
     return said
 
 
+def relay_starts_codex_service():
+    """Whether starting Codex's shared service falls to the relay: on
+    Windows, where Codex carries a hook of ours. On a Mac the ChatGPT app
+    and the terminal adapter start it; Windows has neither."""
+    if not _host.native_windows():
+        return False
+    try:
+        from ClaudeRiskClassifier import codex_hook_trusted
+    except ImportError:                 # no helper beside us: `helper` says so
+        return False
+    return codex_hook_trusted() is not None
+
+
+def start_codex_service():
+    """Have Codex's shared service up, so chats opened from now on join it
+    and can ask on the watch. A chat opened before it runs keeps an engine
+    of its own that nobody else can reach. Never restarts or stops one that
+    runs. True when it answers. Never raises."""
+    try:
+        from codex_talk import ensure_shared_service
+        ensure_shared_service()
+    except Exception as error:          # noqa: BLE001 — the relay must run regardless
+        print("relay: Codex's background service did not start (%s)" % error, file=sys.stderr)
+        note_condition("codex_shared_service",
+            "Codex's background service is not running, so Codex cannot ask "
+            "on your watch. Try again here, or update Codex on your computer.",
+            repair="Codex's background service is not running, so Codex "
+                   "cannot ask on your watch.")
+        return False
+    clear_condition("codex_shared_service")
+    print("relay: Codex's background service answers", file=sys.stderr)
+    return True
+
+
 def watch_bridge(queue, sleep=time.sleep, checks=None):
     """Look at the bridge once a minute for as long as the relay runs."""
     started = time.monotonic()
@@ -9805,6 +9839,9 @@ def main(argv=None):
     _inject_startup_cards(args, queue)
     if not args.allow_simulator:
         codex_approval_sync(queue).start()
+        if relay_starts_codex_service():
+            threading.Thread(target=start_codex_service, name="codex-service",
+                             daemon=True).start()
 
     # SIGTERM (pkill, launchd, a relay restart from --ensure) must run the
     # same cleanup as Ctrl-C — otherwise the Bonjour advertiser and the

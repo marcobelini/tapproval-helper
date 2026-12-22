@@ -292,6 +292,33 @@ func log(_ message: String) {
     if (200..<300).contains(status) { relayTookSavesFailing = failing }
 }
 
+/// Which mirrored cards to take out of iCloud, look by look.
+///
+/// A relay that has just restarted answers with an empty list until each
+/// hook has posted its card again, under the same id and within a second or
+/// so. One such look used to take a waiting card out of iCloud, and the
+/// next put it back: a second buzz for the same question (#1930). So a card
+/// goes only after `most` looks in a row without it, four seconds or more.
+/// A card answered on the wrist does not wait for this (`drainDecisions`).
+struct AbsentCards {
+    static let most = 3
+    private var looks: [String: Int] = [:]
+
+    /// One answer from the relay: the cards now gone for good.
+    mutating func look(mirrored: Set<String>, pending: Set<String>) -> Set<String> {
+        var next: [String: Int] = [:]
+        for id in mirrored.subtracting(pending) { next[id] = (looks[id] ?? 0) + 1 }
+        looks = next.filter { $0.value < Self.most }
+        return Set(next.filter { $0.value >= Self.most }.keys)
+    }
+
+    /// The relay did not answer: the looks before a restart do not count
+    /// towards the ones after it.
+    mutating func relaySilent() { looks = [:] }
+}
+
+var absentCards = AbsentCards()
+
 @MainActor func unmirror(_ id: String) async {
     _ = try? await cloud { try await $0.deleteRecord(withID: CKRecord.ID(recordName: id)) }
     mirrored.remove(id)
@@ -608,27 +635,21 @@ var saidStatusRouteMissing = false
     }
 }
 
-/// Make iCloud hold exactly the cards the relay is waiting on.
+/// Remember every card iCloud holds, so the tick retracts the ones the
+/// relay is not waiting on.
 ///
 /// `mirrored` lives in memory, so a bridge that restarted — a crash, a
 /// reboot, a login — forgot every Card record it had written, and none was
 /// ever removed: an away watch showed cards that no longer existed, took
 /// them as proof a computer was there, and past twenty of them the
-/// unsorted query could leave out the live one (2026-09-25 review). Every
-/// Card record not pending is deleted; every one that is, is remembered.
-@MainActor func reconcileCards(pendingIDs: Set<String>) async {
+/// unsorted query could leave out the live one (2026-09-25 review). It
+/// deletes nothing itself: one look at a relay that has just restarted is
+/// no proof a card is gone (`AbsentCards`).
+@MainActor func reconcileCards() async {
     let query = CKQuery(recordType: "Card", predicate: NSPredicate(format: "marker == 1"))
     var page = try? await cloud { try await $0.records(matching: query, resultsLimit: 100) }
     while let (results, cursor) = page {
-        for (recordID, _) in results {
-            if pendingIDs.contains(recordID.recordName) {
-                mirrored.insert(recordID.recordName)
-            } else {
-                _ = try? await cloud { try await $0.deleteRecord(withID: recordID) }
-                mirrored.remove(recordID.recordName)
-                log("removed a card the relay no longer holds: \(recordID.recordName)")
-            }
-        }
+        for (recordID, _) in results { mirrored.insert(recordID.recordName) }
         guard let cursor else { break }
         page = try? await cloud {
             try await $0.records(continuingMatchFrom: cursor, resultsLimit: 100) }
@@ -700,8 +721,35 @@ func probeProduction(_ card: CKRecord) async -> Bool {
 var finishedSaved: [String: Date] = [:]
 let finishedKept: TimeInterval = 3600
 
+/// "Finished" saves iCloud refused: each is tried once more, a minute on,
+/// then left for as long as the relay lists it. The refusal used to be kept
+/// as a save made long ago, which the sweep then deleted from iCloud, where
+/// it never was, and forgot, so it was tried again (#1930).
+struct FinishedRefusals {
+    static let again: TimeInterval = 60
+    private var tries: [String: (count: Int, last: Date)] = [:]
+
+    func due(_ id: String, now: Date) -> Bool {
+        guard let past = tries[id] else { return true }
+        return past.count < 2 && now.timeIntervalSince(past.last) >= Self.again
+    }
+
+    mutating func refused(_ id: String, now: Date) {
+        tries[id] = ((tries[id]?.count ?? 0) + 1, now)
+    }
+
+    /// Forget what the relay no longer lists: it will not be asked again.
+    mutating func keep(only listed: Set<String>) {
+        tries = tries.filter { listed.contains($0.key) }
+    }
+}
+
+var finishedRefusals = FinishedRefusals()
+
 @MainActor func mirrorFinished(_ events: [Finished]) async {
-    for event in events where finishedSaved[event.id] == nil {
+    finishedRefusals.keep(only: Set(events.map(\.id)))
+    for event in events where finishedSaved[event.id] == nil
+        && finishedRefusals.due(event.id, now: Date()) {
         if Date() < savesHeldUntil { return }
         let record = CKRecord(recordType: "Finished",
                               recordID: CKRecord.ID(recordName: event.id))
@@ -718,9 +766,8 @@ let finishedKept: TimeInterval = 3600
             finishedSaved[event.id] = Date()
         } catch {
             // Never held like a card: a refusal here (a schema without the
-            // type, most likely) must not keep cards off iCloud. Tried once
-            // more a minute on, then left.
-            finishedSaved[event.id] = Date().addingTimeInterval(60 - finishedKept)
+            // type, most likely) must not keep cards off iCloud.
+            finishedRefusals.refused(event.id, now: Date())
             log("finished \(event.id) refused: \(error.localizedDescription)")
         }
     }
@@ -752,7 +799,7 @@ var ticks = 0
         let pendingIDs = Set(pending.map(\.id))
         answered.formIntersection(pendingIDs)
         // At start, then once a minute: what an earlier bridge left behind.
-        if ticks % 30 == 0 { await reconcileCards(pendingIDs: pendingIDs) }
+        if ticks % 30 == 0 { await reconcileCards() }
         // Read afresh for each card: an answer can land at any await here.
         cardHeldUntil = cardHeldUntil.filter { pendingIDs.contains($0.key) }
         for card in pending where !mirrored.contains(card.id) && !answered.contains(card.id) {
@@ -760,10 +807,13 @@ var ticks = 0
             if let until = cardHeldUntil[card.id], Date() < until { continue }   // this one alone
             await mirror(card)
         }
-        for stale in mirrored.subtracting(pendingIDs) {
+        for stale in absentCards.look(mirrored: mirrored, pending: pendingIDs) {
             await unmirror(stale)   // hook gave up; retract the card
+            log("removed a card the relay no longer holds: \(stale)")
         }
         await reportSaves()
+    } else {
+        absentCards.relaySilent()
     }
     // The watch rewrites its presence record at most every 30s; fetching
     // it every 2s tick would be ~43k CloudKit reads a day for nothing.
