@@ -1973,6 +1973,24 @@ class TestIssue402:
         assert crc.classify({"tool_name": "apply_patch", "cwd": project,
                              "tool_input": {"command": self.PATCH}})["risk"] == Risk.MEDIUM
 
+    @pytest.mark.parametrize("path, tier", [
+        ("src/a.py", Risk.MEDIUM), ("docs/notes.md", Risk.LOW),
+        ("../other/a.py", Risk.HIGH)])
+    def test_a_patch_is_judged_from_its_project_not_from_where_the_hook_runs(
+            self, tmp_path, monkeypatch, path, tier):
+        """#549: a relative path was measured from the folder the hook
+        happened to run in, so the same patch read HIGH or MEDIUM."""
+        project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+        project.mkdir()
+        elsewhere.mkdir()
+        # The system's temp folder is scratch, which is another rule.
+        monkeypatch.setattr(crc, "TEMP_ROOT", re.compile(r"(?!)"))
+        event = {"tool_name": "apply_patch", "cwd": str(project), "tool_input": {
+            "command": self.PATCH.replace("src/a.py", path)}}
+        for folder in (project, elsewhere):
+            monkeypatch.chdir(folder)
+            assert crc.classify(event)["risk"] == tier, folder
+
 
 class TestOneOddLineBreaksNothing:
     """Functions documented "never raises" raised on a transcript line of a

@@ -5687,3 +5687,64 @@ class TestCodexTrustIsReadOnWindows:
     def test_another_table_is_no_trust(self):
         assert crc._hook_state_key("[hooks.state]") is None
         assert crc._hook_state_key('[projects."/x"]') is None
+
+
+class TestCodexTrustReadsWhatCodexWrites:
+    """The whole answer, on a hooks.json and a config.toml as Codex itself
+    leaves them (its own hooks/list agreed, Codex 0.179, 2026-12-22)."""
+
+    def _wired(self, tmp_path, monkeypatch, home=None):
+        real = tmp_path / "codex"
+        real.mkdir()
+        monkeypatch.setenv("CODEX_HOME", str(home or real))
+        handler = {"type": "command", "timeout": 600,
+                   "command": "python3 /x/ClaudeRiskClassifier.py --agent codex"}
+        (real / "hooks.json").write_text(json.dumps(
+            {"hooks": {"PermissionRequest": [{"matcher": "*", "hooks": [handler]}]}}))
+        key = os.path.join(os.path.realpath(str(real)), "hooks.json") + ":permission_request:0:0"
+        return real / "config.toml", key, crc._codex_hook_hash("permission_request", "*", handler)
+
+    @staticmethod
+    def _table(key, *lines):
+        return "[hooks.state.%s]\n%s\n" % (json.dumps(key), "\n".join(lines))
+
+    def test_a_trusted_hook_is_trusted(self, tmp_path, monkeypatch):
+        config, key, current = self._wired(tmp_path, monkeypatch)
+        config.write_text(self._table(key, 'trusted_hash = "%s"' % current))
+        assert crc.codex_hook_trusted() is True
+
+    def test_a_trusted_hook_is_trusted_on_windows(self, tmp_path, monkeypatch):
+        """Ours is spelled with a forward slash, Codex's with backslashes."""
+        config, key, current = self._wired(tmp_path, monkeypatch)
+        monkeypatch.setattr(crc._host, "native_windows", lambda: True)
+        config.write_text(self._table(key.replace("/", "\\"), 'trusted_hash = "%s"' % current))
+        assert crc.codex_hook_trusted() is True
+
+    def test_a_hook_switched_off_in_codex_is_not_trusted(self, tmp_path, monkeypatch):
+        """Codex keeps the hash and adds enabled = false, and runs nothing."""
+        config, key, current = self._wired(tmp_path, monkeypatch)
+        config.write_text(self._table(key, 'trusted_hash = "%s"' % current, "enabled = false"))
+        assert crc.codex_hook_trusted() is False
+        config.write_text(self._table(key, 'trusted_hash = "%s"' % current, "enabled = true"))
+        assert crc.codex_hook_trusted() is True
+
+    def test_the_plugins_hook_switched_off_is_not_trusted(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+        plugin = '[plugins."%s"]\nenabled = true\n' % crc.CODEX_PLUGIN
+        lines = ['trusted_hash = "a"', 'trusted_content_hash = "b"']
+        config = tmp_path / "config.toml"
+        config.write_text(plugin + self._table(crc.CODEX_PLUGIN_HOOK_KEY, *lines))
+        assert crc.codex_hook_trusted() is True
+        config.write_text(plugin + self._table(crc.CODEX_PLUGIN_HOOK_KEY, *(lines + ["enabled = false"])))
+        assert crc.codex_hook_trusted() is False
+
+    def test_a_folder_reached_through_a_link_is_the_real_one(self, tmp_path, monkeypatch):
+        """Codex follows a link in CODEX_HOME before it writes the key."""
+        link = tmp_path / "link"
+        try:
+            link.symlink_to(tmp_path / "codex", target_is_directory=True)
+        except OSError:
+            pytest.skip("this computer allows no links")
+        config, key, current = self._wired(tmp_path, monkeypatch, home=link)
+        config.write_text(self._table(key, 'trusted_hash = "%s"' % current))
+        assert crc.codex_hook_trusted() is True

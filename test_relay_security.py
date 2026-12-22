@@ -1172,6 +1172,31 @@ class TestTheTravelAddressSurvivesARestart:
         assert saved == {"pid": 5151, "url": fresh, "port": 8978}
         assert _owner_only(self.state)
 
+    def test_cloudflares_own_service_is_never_the_travel_address(self, monkeypatch):
+        """#522: a quick tunnel that fails names the service it asked,
+        https://api.trycloudflare.com, and the relay took that for its own
+        address: a road that leads nowhere, handed to the watch."""
+        import types
+        monkeypatch.setattr(watch_relay, "_cloudflared", lambda: "/usr/bin/true")
+        monkeypatch.setattr(watch_relay, "_adoptable_tunnel", lambda port: None)
+        monkeypatch.setattr(watch_relay, "_reap_stale_tunnels", lambda port, keep=None: None)
+        _fake_cloudflared(monkeypatch, 'failed: Post "https://api.trycloudflare.com/tunnel": EOF')
+        started = watch_relay.subprocess.Popen
+
+        def exits(*args, **kwargs):
+            started(*args, **kwargs)
+            return types.SimpleNamespace(pid=5151, poll=lambda: 1)
+        monkeypatch.setattr(watch_relay.subprocess, "Popen", exits)
+        said = threading.Event()
+        monkeypatch.setattr(watch_relay, "note_condition", lambda *a, **k: said.set())
+        monkeypatch.setattr(watch_relay, "clear_condition", lambda key: said.set())
+        monkeypatch.setattr(watch_relay, "TUNNEL_URL", None)
+        watch_relay.start_tunnel(8978, "tok")
+        assert said.wait(10)
+        time.sleep(0.2)                                # the address is set just after
+        assert watch_relay.TUNNEL_URL is None
+        assert not self.state.exists()
+
     def test_a_rotation_while_the_tunnel_opens_is_in_the_address_it_announces(self, monkeypatch):
         """The announce thread wrote the address with the secret it was
         started with. A rotation during its wait found no address yet to

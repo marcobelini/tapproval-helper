@@ -2534,6 +2534,60 @@ class TestCardsAnsweredAtTheDeskLeave:
         self._answer(path, "toolu_later")
         assert resolver() is False
 
+    @staticmethod
+    def _late_call(path, use_id, seconds):
+        """A plan's line, written now and stamped `seconds` from now."""
+        at = time.time() + seconds
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(at)) + ".%03dZ" % (at % 1 * 1000)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "timestamp": stamp,
+                "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": use_id, "name": "ExitPlanMode",
+                     "input": {"plan": "# As written"}}]}}) + "\n")
+
+    def test_a_call_written_just_after_the_first_look_is_the_cards(self, tmp_path):
+        """#553: the plan's own line reached the transcript a moment after
+        the relay's first look, and the card stayed until the hook died."""
+        path = self._transcript(tmp_path, [])
+        resolver = self._resolver(tmp_path, {"plan": "# as the hook got it"})
+        assert resolver() is False                     # not written yet
+        self._late_call(path, "toolu_plan", -0.2)
+        assert resolver() is False                     # found, still open
+        self._answer(path, "toolu_plan")
+        assert resolver() is True
+
+    def test_a_late_line_stamped_after_the_card_is_another_call(self, tmp_path):
+        path = self._transcript(tmp_path, [])
+        resolver = self._resolver(tmp_path, {"plan": "# as the hook got it"})
+        assert resolver() is False
+        self._late_call(path, "toolu_next", 5)
+        assert resolver() is False
+        self._answer(path, "toolu_next")
+        assert resolver() is False
+
+    def test_two_late_calls_adopt_neither(self, tmp_path):
+        path = self._transcript(tmp_path, [])
+        resolver = self._resolver(tmp_path, {"plan": "# as the hook got it"})
+        assert resolver() is False
+        self._late_call(path, "toolu_a", -0.3)
+        self._late_call(path, "toolu_b", -0.2)
+        assert resolver() is False
+        self._answer(path, "toolu_a")
+        assert resolver() is False                     # one left, and it may not be ours
+        self._answer(path, "toolu_b")
+        assert resolver() is False
+
+    def test_the_search_for_a_late_call_ends(self, tmp_path):
+        path = self._transcript(tmp_path, [])
+        resolver = self._resolver(tmp_path, {"plan": "# as the hook got it"})
+        assert resolver() is False
+        resolver.adopt_until = time.monotonic() - 1
+        self._late_call(path, "toolu_plan", -0.2)
+        assert resolver() is False
+        self._answer(path, "toolu_plan")
+        assert resolver() is False
+
     def test_compaction_keeps_the_call_it_matched(self, tmp_path):
         path = self._transcript(tmp_path, [("toolu_plan", "# Plan")])
         resolver = self._resolver(tmp_path, {"plan": "# hook copy"})

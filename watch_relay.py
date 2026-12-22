@@ -2366,7 +2366,7 @@ try:
         activity_summary, archive_ask_refused, archive_asked, card_session_title, claude_app_archived,
         forget_archive_ask, note_archive_asked, note_started_on_wrist, recap_summary,
         _find_transcript, image_bytes, inbox_ready,
-        _message_of, _parse_thread, _read_appended,
+        _message_of, _parse_stamp, _parse_thread, _read_appended,
         project_root, prompts_at_the_mac, recent_sessions, active_sessions, registry_turn, resolve_session,
         session_registry, session_state, shape, tasks_shown, thread_after, thread_tool_id,
         thread_turn_over, thread_wake_at, transcript_origin, transcripts_newest_first,
@@ -2380,7 +2380,7 @@ except Exception as _error:  # noqa: BLE001 — any import-time failure, not onl
     # A chain, not a tuple with a count typed beside it: a name added to
     # the import has one more place to go, not two.
     activity_summary = recap_summary = _find_transcript = image_bytes = \
-        _message_of = _parse_thread = _read_appended = project_root = \
+        _message_of = _parse_stamp = _parse_thread = _read_appended = project_root = \
         prompts_at_the_mac = recent_sessions = active_sessions = resolve_session = session_state = \
         shape = tasks_shown = thread_after = thread_tool_id = thread_turn_over = \
         thread_wake_at = transcript_origin = \
@@ -5391,6 +5391,7 @@ class _PromptResolver:
     """
     TAIL_BYTES = 262144
     RETRY_SECONDS = 30.0
+    ADOPT_SECONDS = 10.0        # how long a late line may still be the card's
 
     def __init__(self, session_id, tool, fingerprint, fingerprint_of,
                  projects_dir=None, digests=None, digests_of=None):
@@ -5404,10 +5405,13 @@ class _PromptResolver:
         self.path = None            # the session transcript, once found
         self.files = {}             # transcript path -> bytes already read
         self.use_ids = set()        # tool_use ids that match the card
-        # Calls of this card's tool that have no result yet, in the order
-        # they were written: the fallback when nothing matches by content.
+        # Calls of this card's tool that have no result yet, each with when
+        # it was made: the fallback when nothing matches by content.
         self.open_calls = {}
-        self.first_read = True      # the fallback is decided once, here
+        self.first_read = True
+        self.made_at = time.time()  # the card's own time
+        # The fallback is looked for until then, or until it is decided.
+        self.adopt_until = time.monotonic() + self.ADOPT_SECONDS
         self.read_once = set()      # transcripts whose first tail is read
         # Matching calls whose result was already in a first tail: an
         # earlier run of the same command, or this card's own call answered
@@ -5427,7 +5431,7 @@ class _PromptResolver:
                     path, self.files[path])
                 fresh = path not in self.read_once
                 self.read_once.add(path)
-                if self._scan(lines, shrunk, path, fresh=fresh):
+                if self._scan(lines, shrunk, fresh=fresh):
                     resolved = True
             if self.closed_early:
                 # A matching call still waiting is this card's: the closed
@@ -5440,9 +5444,9 @@ class _PromptResolver:
                     resolved = True
                 self.use_ids -= self.closed_early
                 self.closed_early.clear()
-            if self.first_read:
-                self.first_read = False
+            if self.first_read or time.monotonic() < self.adopt_until:
                 self._adopt_the_one_open_call()
+                self.first_read = False
             return resolved
         except (OSError, ValueError, TypeError):
             # TypeError: a line whose id is a list or an object, which no
@@ -5496,7 +5500,7 @@ class _PromptResolver:
                 except OSError:
                     pass
 
-    def _scan(self, lines, shrunk, path, fresh=False):
+    def _scan(self, lines, shrunk, fresh=False):
         # Through the dashboard's table of upstream shapes, so a rename in
         # Claude Code's transcript is one entry to update, and dated.
         call, answer = shape("type.tool_use"), shape("type.tool_result")
@@ -5516,10 +5520,10 @@ class _PromptResolver:
                     part.get("type") == answer
                     and part.get("tool_use_id") in self.use_ids
                     for part in self._parts(lines))
-            for part in self._parts(lines):
+            for part, at in self._parts_and_times(lines):
                 if (part.get("type") == call
                         and part.get("name") == self.tool):
-                    self.open_calls[part.get("id")] = path
+                    self.open_calls[part.get("id")] = _parse_stamp(at)
                     if self._same_call(part.get("input") or {}):
                         self.use_ids.add(part.get("id"))
                 elif part.get("type") == answer:
@@ -5535,9 +5539,14 @@ class _PromptResolver:
             return False
         return False
 
-    @staticmethod
-    def _parts(lines):
+    @classmethod
+    def _parts(cls, lines):
         """Every content part of every transcript line, as dicts."""
+        return (part for part, _at in cls._parts_and_times(lines))
+
+    @staticmethod
+    def _parts_and_times(lines):
+        """The same, each with its line's own timestamp."""
         for line in lines:
             entry = _json_object(line)
             if entry is None:
@@ -5547,7 +5556,7 @@ class _PromptResolver:
                 continue
             for part in content:
                 if isinstance(part, dict):
-                    yield part
+                    yield part, entry.get("timestamp")
 
     def _adopt_the_one_open_call(self):
         """When nothing in the transcript matches the card by content,
@@ -5559,13 +5568,23 @@ class _PromptResolver:
         match, and every plan answered at the desk stayed on the wrist
         (seven at once on 2026-10-11). A session waits on one prompt at a
         time, so a single unanswered call of the card's tool is the call
-        being asked about. Two or more, or none, and nothing is adopted:
-        the card stays, as it always did.
-        """
-        if self.use_ids or len(self.open_calls) != 1:
-            return
-        self.use_ids.update(self.open_calls)
+        being asked about. Two or more, and nothing is ever adopted: the
+        card stays, as it always did.
 
+        None yet, and the search goes on for ADOPT_SECONDS: the call's
+        line can reach the file a moment after the card does, and a plan
+        approved in the app then stayed on the wrist (#553). A call made
+        after the card is another question, so a late line counts only
+        when its own time says it came first.
+        """
+        if self.use_ids:
+            return
+        ours = [use_id for use_id, at in self.open_calls.items()
+                if (self.first_read if at is None else at <= self.made_at)]
+        if len(ours) == 1:
+            self.use_ids.add(ours[0])
+        elif ours:
+            self.adopt_until = 0.0      # cannot tell which: settled
 
     def _same_call(self, recorded):
         """Is this transcript tool_use the call the card asks about?
@@ -8937,7 +8956,9 @@ def start_tunnel(port, token):
                     text = handle.read()
             except OSError:
                 text = ""
-            match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", text)
+            # Never `api.`: a tunnel that fails names the service it asked
+            # (#522), and that is nobody's address.
+            match = re.search(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", text)
             if match:
                 # Remembered before announced: whoever reads the address
                 # next (the next relay, a test) finds it already written.

@@ -113,7 +113,7 @@ class Risk(IntEnum):
 # One number the whole install can be identified by. Surfaced by --status
 # and by the relay's /health, so a support question ("what are you
 # running?") has an answer that does not depend on the user knowing.
-__version__ = "1.1.170"
+__version__ = "1.1.171"
 
 # The project's own public page. Not a deployment hostname — those belong
 # in site-rules.json — but a constant of the project itself, the same way
@@ -4412,9 +4412,10 @@ TEMP_ROOT = re.compile(r"(/private)?/tmp/", re.I)
 
 
 def _within(path, cwd):
-    """Is ``path`` inside ``cwd``? None when either cannot be resolved."""
+    """Is ``path`` inside ``cwd``? None when either cannot be resolved.
+    A relative path starts at ``cwd``, not where this process runs (#549)."""
     try:
-        absolute = os.path.normcase(os.path.abspath(str(path)))
+        absolute = os.path.normcase(os.path.abspath(os.path.join(str(cwd), str(path))))
         root = os.path.normcase(os.path.abspath(str(cwd)))
     except (ValueError, OSError):
         return None
@@ -8054,7 +8055,8 @@ def _codex_plugin_trusted():
     if sections is None:
         return False
     entry = sections.get('[hooks.state."%s"]' % CODEX_PLUGIN_HOOK_KEY, {})
-    return bool(entry.get("trusted_hash") and entry.get("trusted_content_hash"))
+    return bool(entry.get("trusted_hash") and entry.get("trusted_content_hash")
+                and entry.get("enabled") != "false")
 
 
 def codex_hook_trusted():
@@ -8103,7 +8105,11 @@ def _codex_hooks_json_trusted():
     trusted_hash (seen 2026-10-14, Codex 0.162). The stored hash must equal
     the hook's current one: a handler changed in place (a new command
     path, a new timeout) is "modified" to Codex and skipped until trusted
-    again. Python 3.9 has no tomllib, hence a line scan. Anything
+    again. A hook switched off in Codex keeps its hash beside
+    "enabled = false" and is not run, so it is not trusted here either;
+    and Codex follows a link in CODEX_HOME before it writes the path (both
+    seen 2026-12-22, Codex 0.179). Python 3.9 has no tomllib, hence a
+    line scan. Anything
     unreadable is False: never a confident "trusted" nobody has seen."""
     path = _codex_hooks_path()
     if not os.path.isdir(_codex_home()):
@@ -8112,7 +8118,8 @@ def _codex_hooks_json_trusted():
     entries = (hooks.get("PermissionRequest") if isinstance(hooks, dict) else None) or []
     if not isinstance(entries, list):
         entries = []
-    ours = [(_same_path_text("%s:permission_request:%d:%d" % (path, i, j)),
+    paths = {path, os.path.join(os.path.realpath(_codex_home()), os.path.basename(path))}
+    ours = [({_same_path_text("%s:permission_request:%d:%d" % (one, i, j)) for one in paths},
              _codex_hook_hash("permission_request", entry.get("matcher"), handler))
             for i, entry in enumerate(entries) if isinstance(entry, dict)
             for j, handler in enumerate(entry.get("hooks") or [])
@@ -8124,14 +8131,17 @@ def _codex_hooks_json_trusted():
             lines = [line.strip() for line in handle]
     except (OSError, UnicodeDecodeError):
         return False
-    stored = {}
-    section = None
+    tables, table = [], None
     for line in lines:
         if line.startswith("["):
-            section = _hook_state_key(line)
-        elif section and line.split("=", 1)[0].strip() == "trusted_hash" and "=" in line:
-            stored[section] = line.split("=", 1)[1].strip().strip('"')
-    return any(stored.get(section) == current for section, current in ours)
+            table = {"key": _hook_state_key(line)}
+            tables.append(table)
+        elif table and "=" in line and not line.startswith("#"):
+            name, value = line.split("=", 1)
+            table[name.strip()] = value.strip().strip('"')
+    return any(table["key"] in keys and table.get("trusted_hash") == current
+               and table.get("enabled") != "false"
+               for table in tables for keys, current in ours)
 
 
 def run_codex_plugin_hook(stdin=None, stdout=None):
