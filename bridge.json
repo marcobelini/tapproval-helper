@@ -1,8 +1,8 @@
 {
-  "version": "1.1.4",
-  "file": "bridge/TapprovalBridge-1.1.4.zip",
-  "sha256": "ffa2d671a14f82b36ab87a9ee1659eb22fcd4da248c74e04495d0afe6c94e23c",
-  "size": 339851,
+  "version": "1.1.5",
+  "file": "bridge/TapprovalBridge-1.1.5.zip",
+  "sha256": "4d3ce4026c6e28056d6ca25c3b795f32d93f7c3e08521b84f79cfba073817d05",
+  "size": 350759,
   "team": "K2RX2Y5896",
   "identifier": "app.tapproval.bridge"
 }

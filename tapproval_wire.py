@@ -592,15 +592,21 @@ def wrist_sent_note(folder, session_id, body, now=None):
     if place is None:
         return False
     name = wrist_sent_name(body)
-    try:
-        os.makedirs(os.path.join(place, "checked"), mode=0o700, exist_ok=True)
-        os.makedirs(os.path.join(place, "known"), mode=0o700, exist_ok=True)
-        os.chmod(folder, 0o700)
-        _write_new(os.path.join(place, "known", name), "%d\n" % int(now), exclusive=False)
-        ticket = "%s.%d-%s" % (name, time.time_ns(), os.urandom(4).hex())
-        _write_new(os.path.join(place, ticket), "%d\n%s\n" % (int(now), name))
-    except (OSError, ValueError):
-        return False
+    for last in (False, True):
+        try:
+            os.makedirs(os.path.join(place, "checked"), mode=0o700, exist_ok=True)
+            os.makedirs(os.path.join(place, "known"), mode=0o700, exist_ok=True)
+            os.chmod(folder, 0o700)
+            _write_new(os.path.join(place, "known", name), "%d\n" % int(now), exclusive=False)
+            ticket = "%s.%d-%s" % (name, time.time_ns(), os.urandom(4).hex())
+            _write_new(os.path.join(place, ticket), "%d\n%s\n" % (int(now), name))
+            break
+        except FileNotFoundError:
+            # Another message's clean-up took the empty folder in between.
+            if last:
+                return False
+        except (OSError, ValueError):
+            return False
     _forget_old_sent(folder, time.time())     # the files' own clock, not ``now``
     return True
 
@@ -640,6 +646,26 @@ def _forget_old_sent(folder, now):
                         os.remove(path)
                     except OSError:
                         pass
+        _remove_empty_sent(base, now)
+
+
+def _remove_empty_sent(base, now):
+    """Remove one session's folder once nothing is left in it: they were
+    never removed, one for every session the wrist ever wrote to (#1930).
+    A folder touched in the last day stays. rmdir refuses one with
+    anything in it."""
+    places = [os.path.join(base, "checked"), os.path.join(base, "known"), base]
+    try:
+        if (set(os.listdir(base)) - {"checked", "known"}
+                or any(os.path.isdir(p) and (now - os.path.getmtime(p) <= _WRIST_SENT_KEEP
+                                             or (p != base and os.listdir(p)))
+                       for p in places)):
+            return
+        for place in places:
+            if os.path.isdir(place):
+                os.rmdir(place)
+    except OSError:
+        pass
 
 
 def _tickets(place, name):
@@ -682,6 +708,7 @@ def wrist_sent_take(folder, session_id, body, now=None, life=WRIST_SENT_LIFE):
             found = "stale"
             continue
         try:
+            os.makedirs(os.path.join(place, "checked"), mode=0o700, exist_ok=True)
             os.replace(os.path.join(place, entry), os.path.join(place, "checked", entry))
         except OSError:
             continue    # another check took it first

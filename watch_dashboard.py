@@ -3039,57 +3039,13 @@ def _thread_line(state, line, limit):
     message = _message_of(entry)
     role = message.get("role")
     _fold_turn(state, entry, message)
-    # Task launches and receipts arrive as user-role tool results and
-    # notifications — never in Claude's own prose. An assistant message
-    # QUOTING an id (writing tests, discussing a task) must not count.
     if role != "assistant":
-        if (shape("task.launched") in line or shape("task.agent_id") in line
-                or shape("task.monitor_started") in line
-                or shape("task.workflow_launched") in line):
-            asked = [part.get("tool_use_id") for part in
-                     (message.get("content") if isinstance(message.get("content"), list) else [])
-                     if isinstance(part, dict) and part.get("type") == shape("type.tool_result")]
-            description = next((state.get("descriptions", {}).get(i) for i in asked
-                                if state.get("descriptions", {}).get(i)), None)
-            for groups in _TASK_LAUNCH.findall(line):
-                tid = next(g for g in groups if g)
-                state["launched"].add(tid)
-                if description:
-                    state.setdefault("task_labels", {})[tid] = description
-        if shape("tag.task_id") in line:
-            state["finished"].update(_tasks_ended(line))
-        # A wake-up the session set for itself: when it comes back.
-        if shape("wakeup.scheduled") in line:
-            found = _WAKEUP_IN.search(line)
-            if found:
-                said = _parse_stamp(entry.get("timestamp")) or time.time()
-                state["wake_at"] = said + int(found.group(1))
-        elif shape("wakeup.stopped") in line:
-            state["wake_at"] = None
+        _note_tasks(state, entry, message, line)
     if shape("part.tool_result") in line:
         state["running_tool"] = None
         state["running_tool_id"] = None
     if entry.get("type") == "system":
-        # A slash command the CLI answered itself — /recap, /cost, an
-        # unknown command — writes its output here, not as an assistant
-        # turn. The watch shows it as a notice; it used to drop the line,
-        # and a send that bounced showed nothing, which read as the watch
-        # being broken. Each notice carries a tone (see _notice): a
-        # /recap is ordinary "output", a line the CLI marks as failed is an
-        # "error", and Claude Code's own sign-in failure is "signin" — on
-        # 2026-10-11 that arrived here, as a local_command, and reached the
-        # wrist raw, because the rewrite below only looked at prose.
-        subtype = entry.get("subtype")
-        if subtype not in (shape("system.subtype.local_command"), None):
-            note_unknown_subtype(subtype)
-        if (subtype == shape("system.subtype.local_command")
-                or entry.get("level") == shape("system.level.error")):
-            text = _system_text(entry)
-            if text.startswith(shape("text.auth_failed")):
-                state["turns"].append(_notice(SIGNED_OUT_NOTICE, "signin", entry))
-            elif text:
-                failed = entry.get("level") == shape("system.level.error")
-                state["turns"].append(_notice(text, "error" if failed else "output", entry))
+        _system_line(state, entry)
         return
     if role not in ("user", "assistant"):
         return
@@ -3107,52 +3063,143 @@ def _thread_line(state, line, limit):
             return
     inbox = False
     if role == "user" and entry.get(shape("key.is_meta")):
-        # A wrist message delivered into the session's inbox is filed as a
-        # hidden line from "another session"; its words are the wearer's.
-        content = message.get("content")
-        if isinstance(content, list):
-            content = "\n".join(str(block.get("text", "")) for block in content
-                                 if isinstance(block, dict))
-        words = wire.wrist_words(content, trailer=shape("text.peer_trailer"),
-                                 code=state.get("wrist_code"),
-                                 sealed=state.get("seal_check"))
+        words = _inbox_words(state, message)
         if words is None:
             return
         message, inbox = {"content": words}, True
     text, part, pictures = _message_parts(message.get("content"))
-    tool, tool_description = "", ""
-    if part is not None:
-        tool = part.get("name", "")
-        inp = part.get("input") or {}
-        tool_description = inp.get("description")
-        phrase = _tool_phrase(tool)
-        # Which call: a prompt for it at the terminal is "needs you".
-        call_id = _a_word(part.get("id"))
-        state["running_tool_id"] = call_id
-        if call_id and tool_description:
-            kept = state.setdefault("descriptions", OrderedDict())
-            kept[call_id] = " ".join(str(tool_description).split())[:80]
-            while len(kept) > _DESCRIPTIONS_KEPT:
-                kept.popitem(last=False)
-        if phrase:
-            state["running_tool"] = (
-                " ".join(str(tool_description or "").split())
-                or phrase[:1].upper() + phrase[1:])
+    tool, tool_description = _tool_called(state, part)
     kind = "text"
     lead = str(text).lstrip()
     description = ""
     if not lead and tool:
         lead, kind = tool, "tool"
         description = " ".join(str(tool_description or "").split())[:60]
+    if not lead and pictures:
+        # A turn that is only a picture: give it words, so a watch that
+        # cannot show the picture still says one arrived.
+        lead, text, kind = "[image]", "[image]", "text"
+    if _not_a_turn(state, entry, role, kind, lead):
+        return
+    turn = _turn_shown(state, entry, role, kind, lead, text, description)
+    if turn is None:
+        return
+    if pictures:
+        turn["images"] = pictures
+    # A turn the wrist sent — appended by a headless run, which the live
+    # process has not seen, or posted into the session's inbox (#246) —
+    # is named, so the thread shows where it came from.
+    if role == "user" and kind == "text" and (
+            inbox or entry.get("entrypoint") == shape("entrypoint.sdk_cli")):
+        turn["origin"] = "headless"
+    state["turns"].append(turn)
+    if role == "user" and kind == "text":
+        state["last_said"] = turn
+
+
+def _note_tasks(state, entry, message, line):
+    """Background tasks started and ended, and the wake-up a session set."""
+    # Task launches and receipts arrive as user-role tool results and
+    # notifications — never in Claude's own prose. An assistant message
+    # QUOTING an id (writing tests, discussing a task) must not count.
+    if (shape("task.launched") in line or shape("task.agent_id") in line
+            or shape("task.monitor_started") in line
+            or shape("task.workflow_launched") in line):
+        asked = [part.get("tool_use_id") for part in
+                 (message.get("content") if isinstance(message.get("content"), list) else [])
+                 if isinstance(part, dict) and part.get("type") == shape("type.tool_result")]
+        description = next((state.get("descriptions", {}).get(i) for i in asked
+                            if state.get("descriptions", {}).get(i)), None)
+        for groups in _TASK_LAUNCH.findall(line):
+            tid = next(g for g in groups if g)
+            state["launched"].add(tid)
+            if description:
+                state.setdefault("task_labels", {})[tid] = description
+    if shape("tag.task_id") in line:
+        state["finished"].update(_tasks_ended(line))
+    # A wake-up the session set for itself: when it comes back.
+    if shape("wakeup.scheduled") in line:
+        found = _WAKEUP_IN.search(line)
+        if found:
+            said = _parse_stamp(entry.get("timestamp")) or time.time()
+            state["wake_at"] = said + int(found.group(1))
+    elif shape("wakeup.stopped") in line:
+        state["wake_at"] = None
+
+
+def _system_line(state, entry):
+    """A line the CLI wrote itself: shown as a notice, never as a reply."""
+    # A slash command the CLI answered itself — /recap, /cost, an
+    # unknown command — writes its output here, not as an assistant
+    # turn. The watch shows it as a notice; it used to drop the line,
+    # and a send that bounced showed nothing, which read as the watch
+    # being broken. Each notice carries a tone (see _notice): a
+    # /recap is ordinary "output", a line the CLI marks as failed is an
+    # "error", and Claude Code's own sign-in failure is "signin" — on
+    # 2026-10-11 that arrived here, as a local_command, and reached the
+    # wrist raw, because the rewrite below only looked at prose.
+    subtype = entry.get("subtype")
+    if subtype not in (shape("system.subtype.local_command"), None):
+        note_unknown_subtype(subtype)
+    if (subtype == shape("system.subtype.local_command")
+            or entry.get("level") == shape("system.level.error")):
+        text = _system_text(entry)
+        if text.startswith(shape("text.auth_failed")):
+            state["turns"].append(_notice(SIGNED_OUT_NOTICE, "signin", entry))
+        elif text:
+            failed = entry.get("level") == shape("system.level.error")
+            state["turns"].append(_notice(text, "error" if failed else "output", entry))
+
+
+def _inbox_words(state, message):
+    """The wearer's words in a hidden line, or None when it is not theirs."""
+    # A wrist message delivered into the session's inbox is filed as a
+    # hidden line from "another session"; its words are the wearer's.
+    content = message.get("content")
+    if isinstance(content, list):
+        content = "\n".join(str(block.get("text", "")) for block in content
+                             if isinstance(block, dict))
+    return wire.wrist_words(content, trailer=shape("text.peer_trailer"),
+                             code=state.get("wrist_code"),
+                             sealed=state.get("seal_check"))
+
+
+def _tool_called(state, part):
+    """(name, description) of the tool a line calls, kept as the one running;
+    two empty strings when it calls none."""
+    if part is None:
+        return "", ""
+    tool = part.get("name", "")
+    inp = part.get("input") or {}
+    tool_description = inp.get("description")
+    phrase = _tool_phrase(tool)
+    # Which call: a prompt for it at the terminal is "needs you".
+    call_id = _a_word(part.get("id"))
+    state["running_tool_id"] = call_id
+    if call_id and tool_description:
+        kept = state.setdefault("descriptions", OrderedDict())
+        kept[call_id] = " ".join(str(tool_description).split())[:80]
+        while len(kept) > _DESCRIPTIONS_KEPT:
+            kept.popitem(last=False)
+    if phrase:
+        state["running_tool"] = (
+            " ".join(str(tool_description or "").split())
+            or phrase[:1].upper() + phrase[1:])
+    return tool, tool_description
+
+
+def _not_a_turn(state, entry, role, kind, lead):
+    """True when the line is not a turn of its own: a command's echo or a
+    notice, added here in its own form, or nothing worth showing."""
     # The echo of a slash command the user sent — "/recap" — arrives
     # wrapped in <command-name> tags, which used to be dropped with every
     # other "<"-prefixed line. It is the user's own bubble, like any send;
-    # the command's OUTPUT follows as a system line, handled above.
+    # the command's OUTPUT follows as a system line (_system_line).
     command = _command_sent(lead)
     if command:
         state["turns"].append({"role": "user", "kind": "text", "text": command,
                                "desc": "", "at": entry.get("timestamp", "")})
-        return
+        return True
     # A command that failed inside the CLI says so as a user line in a
     # tag, which the "<" rule below would drop: the wrist then showed the
     # command and nothing after it. It is the CLI's fault line — a notice.
@@ -3160,36 +3207,38 @@ def _thread_line(state, line, limit):
         said = _system_text({"content": lead})
         if said:
             state["turns"].append(_notice(said, "error", entry))
-        return
-    if not lead and pictures:
-        # A turn that is only a picture: give it words, so a watch that
-        # cannot show the picture still says one arrived.
-        lead, text, kind = "[image]", "[image]", "text"
+        return True
     # The person stopped Claude: the terminal says so, and so does the
     # wrist, or the answer above reads as cut off for no reason.
     if role == "user" and lead.startswith(shape("text.interrupted")):
         state["turns"].append(_notice(INTERRUPTED_NOTICE, "output", entry))
-        return
+        return True
     # Only a USER line can be the harness's own note. Claude's reply may
     # open with "<" — HTML, XML, a generic — and was dropped whole.
     if not lead or (role == "user" and lead.startswith(_SYSTEM_OPENERS)):
-        return
+        return True
     # After the CLI has answered a slash command itself, the headless run
     # still gives Claude a turn, and Claude — having nothing to add —
     # says exactly this. It is not a reply; on the wrist it read as one,
     # right under a Recap that had already been answered in red.
     if (role == "assistant" and kind == "text"
             and lead.strip() == shape("text.nothing_to_add")):
-        return
+        return True
     # Its twin on the other side: the CLI's own nudge, not the person's.
     if role == "user" and kind == "text" and lead.strip() == shape("text.continue_nudge"):
-        return
+        return True
     # Claude Code's own authentication failure. It arrives as prose, so it
     # reads as a reply; it is the CLI's fault, not Claude speaking, and the
     # fix is on the Mac — a "signin" notice, never a reply bubble.
     if kind == "text" and lead.startswith(shape("text.auth_failed")):
         state["turns"].append(_notice(SIGNED_OUT_NOTICE, "signin", entry))
-        return
+        return True
+    return False
+
+
+def _turn_shown(state, entry, role, kind, lead, text, description):
+    """The bubble for one message, or None when only the echo of the wrist's
+    own words was in it."""
     # The watch shows the FULL text of a message, like the phone — a 2KB
     # cap here once cut a real reply mid-sentence on the wrist. Bound the
     # WORK, not the sentence: flatten up to 32KB of raw input and keep up
@@ -3202,7 +3251,7 @@ def _thread_line(state, line, limit):
     if role == "assistant" and kind == "text":
         text = wire.strip_wrist_echo(str(text))
         if not text.strip():
-            return
+            return None
     raw_text = text
     text = (plain_text(str(text)[:32768]) if kind == "text" else lead)
     if len(text) > TURN_CHARS:
@@ -3228,17 +3277,7 @@ def _thread_line(state, line, limit):
         parts = blocks(str(raw_text)[:32768], always=True)
         if parts and ("[code]" in text or parts != [{"kind": "text", "text": text}]):
             turn["blocks"] = parts
-    if pictures:
-        turn["images"] = pictures
-    # A turn the wrist sent — appended by a headless run, which the live
-    # process has not seen, or posted into the session's inbox (#246) —
-    # is named, so the thread shows where it came from.
-    if role == "user" and kind == "text" and (
-            inbox or entry.get("entrypoint") == shape("entrypoint.sdk_cli")):
-        turn["origin"] = "headless"
-    state["turns"].append(turn)
-    if role == "user" and kind == "text":
-        state["last_said"] = turn
+    return turn
 
 
 # A GitHub fact is a LAST-MENTIONED claim parsed from what Claude wrote —

@@ -2578,6 +2578,24 @@ class TestCardsAnsweredAtTheDeskLeave:
         self._answer(path, "toolu_b")
         assert resolver() is False
 
+    def test_a_call_larger_than_the_tail_is_still_found(self, tmp_path):
+        """#1930: the first look began inside the call's own line."""
+        big = "x" * (watch_relay._PromptResolver.TAIL_BYTES + 5000)
+        path = self._transcript(tmp_path, [("toolu_old", "# Old"), ("toolu_big", big)])
+        self._answer(path, "toolu_old")
+        resolver = self._resolver(tmp_path, {"plan": big})
+        assert resolver() is False
+        self._answer(path, "toolu_big")
+        assert resolver() is True
+
+    def test_where_a_line_begins(self, tmp_path):
+        path = str(tmp_path / "t")
+        with open(path, "wb") as handle:
+            handle.write(b"ab\n" + b"c" * 200000 + b"\nd\n")
+        for offset, start in ((0, 0), (1, 0), (3, 3), (4, 3), (200000, 3), (200004, 200004)):
+            assert watch_relay._line_start(path, offset) == start, offset
+        assert watch_relay._line_start(path, 200000, most=65536) == 200000
+
     def test_the_search_for_a_late_call_ends(self, tmp_path):
         path = self._transcript(tmp_path, [])
         resolver = self._resolver(tmp_path, {"plan": "# as the hook got it"})

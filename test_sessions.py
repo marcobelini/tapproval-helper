@@ -7610,6 +7610,29 @@ class TestWristMessagesCarryNoMark:
         assert not os.path.exists(old)
         assert tapproval_wire.wrist_sent_known(sent, self.SID, "⌚ new")
 
+    def test_a_folder_with_nothing_left_in_it_goes(self, sent):
+        """#1930: one stayed for every session the wrist ever wrote to."""
+        self._note(sent, "⌚ long ago", session=self.OTHER)
+        gone, long_ago = os.path.join(sent, self.OTHER), time.time() - 40 * 86400
+        for folder, _, names in os.walk(gone):
+            for name in names:
+                os.utime(os.path.join(folder, name), (long_ago, long_ago))
+        self._note(sent, "⌚ new")
+        assert os.path.isdir(gone), "emptied just now: it stays another day"
+        for folder in ("checked", "known", "."):
+            os.utime(os.path.join(gone, folder), (long_ago, long_ago))
+        self._note(sent, "⌚ newer")
+        assert not os.path.exists(gone)
+        assert tapproval_wire.wrist_sent_known(sent, self.SID, "⌚ new")
+
+    def test_a_folder_that_still_holds_something_stays(self, sent):
+        self._note(sent, "⌚ kept", session=self.OTHER)
+        long_ago = time.time() - 40 * 86400
+        for folder in ("checked", "known", "."):
+            os.utime(os.path.join(sent, self.OTHER, folder), (long_ago, long_ago))
+        self._note(sent, "⌚ new")
+        assert tapproval_wire.wrist_sent_known(sent, self.OTHER, "⌚ kept")
+
     def test_the_sealed_note_holds_no_code(self):
         for echo in (True, False):
             note = tapproval_wire.wrist_session_note(echo=echo, sealed=True)

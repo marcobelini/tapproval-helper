@@ -5372,6 +5372,24 @@ def _open_session_window(path, script, words, on_mac, minimized=False):
 RESOLVER_RESCAN_SECONDS = 5.0
 
 
+def _line_start(path, offset, most=16 * 1024 * 1024):
+    """Where the line holding byte ``offset`` begins, looking back at most
+    ``most`` bytes; ``offset`` itself when it is further. A tail cut inside
+    a line loses that line, and a call larger than the tail is one line:
+    its card then stayed on the wrist after it was answered at the desk
+    (#1930). Raises OSError."""
+    at = offset
+    with open(path, "rb") as handle:
+        while at > 0 and offset - at < most:
+            size = min(65536, at)
+            handle.seek(at - size)
+            found = handle.read(size).rfind(b"\n")
+            if found >= 0:
+                return at - size + found + 1
+            at -= size
+    return 0 if at == 0 else offset
+
+
 class _PromptResolver:
     """Answers, on each call: was this card's prompt resolved elsewhere?
 
@@ -5495,8 +5513,8 @@ class _PromptResolver:
                 # originating tool_use, not the whole history of an
                 # earlier run.
                 try:
-                    self.files[path] = max(
-                        0, os.path.getsize(path) - self.TAIL_BYTES)
+                    self.files[path] = _line_start(path, max(
+                        0, os.path.getsize(path) - self.TAIL_BYTES))
                 except OSError:
                     pass
 

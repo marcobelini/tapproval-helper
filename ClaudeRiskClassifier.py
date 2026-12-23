@@ -113,7 +113,7 @@ class Risk(IntEnum):
 # One number the whole install can be identified by. Surfaced by --status
 # and by the relay's /health, so a support question ("what are you
 # running?") has an answer that does not depend on the user knowing.
-__version__ = "1.1.171"
+__version__ = "1.1.172"
 
 # The project's own public page. Not a deployment hostname — those belong
 # in site-rules.json — but a constant of the project itself, the same way
@@ -1828,7 +1828,16 @@ WHOLE_LINE_RULES = [
     # read MEDIUM beside `base64 -d | sh`'s CRITICAL (#1930).
     ("decode-and-run",
      re.compile(r"\b(?:(?:ba|z|k|da|fi)?sh\s+(?:-\w+\s+)*-\w*c|eval)\s+[\"']?(?:\$\(|`)"
+                r"[^)`\n]*\bbase64\s+(?:-\w+\s+)*(?:-[dD]\b|--decode\b)"
+                # And as a file or as input: `bash <(…)`, `. <(…)`,
+                # `bash <<< "$(…)"` (2026-12-22 review).
+                r"|(?:\b(?:(?:ba|z|k|da|fi)?sh|source)|(?:^|[\s;&|])\.)\s+(?:-\w+\s+)*"
+                r"(?:<<<\s*[\"']?(?:\$\(|`)|<\()"
                 r"[^)`\n]*\bbase64\s+(?:-\w+\s+)*(?:-[dD]\b|--decode\b)"), Risk.CRITICAL),
+    # xargs hands what it is piped to the shell it starts as the script.
+    ("fetch-and-run",
+     re.compile(r"\b(?:curl|wget)\b[^;&\n]*\|\s*xargs\b[^;&|\n]*\s(?:ba|z|k|da)?sh\s+-\w*c\s*"
+                r"(?=$|[;&|\n)])"), Risk.CRITICAL),
     ("fork-bomb", re.compile(r":\s*\(\s*\)\s*\{.*\}\s*;\s*:"), Risk.CRITICAL),
     ("history-rewrite", re.compile(r"\bgit\s+filter-(branch|repo)\b"), Risk.CRITICAL),
     ("cmd-substitution", re.compile(r"\$\(|[<>]\(|(?<!\S)=\(|`"), Risk.MEDIUM),  # inner cmd classified in classify_bash()
@@ -1885,6 +1894,10 @@ SEGMENT_RULES = [
     # tar's way to run a program at a checkpoint; what it runs is read too
     # (_carried).
     ("tar-runs-a-program", re.compile(r"--checkpoint-action[=\s]+[\"']?exec\b"), Risk.HIGH),
+    # A script in base64, which nobody has read (2026-12-22 review).
+    ("encoded-command",
+     re.compile(r"^\s*[\"']?(?:[^\s|;&]*[\\/])?(?:powershell|pwsh)(?:\.exe)?[\"']?\s(?:[^|;&\n]*\s)?"
+                r"[-/]e(?:c|nc?\w*)?\s+[\"']?[A-Za-z0-9+/=]{8,}", re.I), Risk.CRITICAL),
     ("remote-copy", re.compile(r"\b(scp|rsync|sftp|ftp)\b"), Risk.HIGH),
     ("install-from-url",
      _Then(r"\b(pip3?|uv|npm|yarn|pnpm)\s+(install|add)\b", r"(https?://|git\+|@github)",
@@ -1967,7 +1980,12 @@ def _substitutions(text):
     quotes or a heredoc, and called 944 of the owner's commands CRITICAL
     unread (2026-10-28)."""
     found = []
-    _scan(text, 0, None, found, _heredoc_starts(text))
+    try:
+        _scan(text, 0, None, found, _heredoc_starts(text))
+    except RecursionError:
+        # Nested past what Python reads: the hook stopped there, and the
+        # wrist got no card at all (2026-12-22 review).
+        raise _Unread() from None
     return found
 
 
@@ -2171,8 +2189,14 @@ def _runs_a_download(segments):
     """`curl -o x.sh … && sh x.sh`: the pipe into a shell in two steps
     (#1930). True when a later command on the line runs, by its own name
     or through an interpreter, a file an earlier one downloaded."""
-    fetched = set()
+    fetched, folder = set(), None
+
+    def path(name):
+        """``name`` from the folder a `cd` earlier on the line went to."""
+        return posixpath.normpath(posixpath.join(folder or "", name))
+
     for segment in segments:
+        folder = _folder_after(segment, folder)
         if not fetched and not re.search(r"\b(?:curl|wget)\b", segment):
             continue
         inner = _unwrapped(segment)
@@ -2189,23 +2213,34 @@ def _runs_a_download(segments):
             continue
         lead = os.path.basename(words[0]).lower()
         if lead in ("curl", "wget"):
-            fetched |= _downloaded_names(lead, words[1:])
+            fetched |= {path(name) for name in _downloaded_names(lead, words[1:])}
             continue
         run = words[0]
         if lead in _SHELLS or lead in ("source", ".") or _INTERPRETER.fullmatch(lead):
             # `python3 - page.html` and `perl -ne '…' page.html` run a
             # program from elsewhere and only read the file: six real
             # commands, while this was being checked.
-            run = ""
-            for word in words[1:]:
-                if word == "-" or re.match(r"-[A-Za-z]*[cemps]", word):
+            # A shell's own -e, -m and -p only set how it runs the file:
+            # `bash -e x.sh` read MEDIUM (2026-12-22 review).
+            run, takes_program, option_value = "", r"-[A-Za-z]*[cemps]", 0
+            if lead in _SHELLS:
+                takes_program = r"-[A-Za-z]*[cs]"
+            for i, word in enumerate(words[1:], 1):
+                if word == "<" or re.match(r"<[^<(]", word):
+                    # Its input is its program: `bash < x.sh`.
+                    run = word[1:] or (words[i + 1] if i + 1 < len(words) else "")
                     break
-                if not word.startswith("-"):
+                if word == "-" or re.match(takes_program, word):
+                    break
+                if word in ("-o", "+o", "-O", "+O") or re.fullmatch(r"-[A-Za-z]*o", word):
+                    option_value = i + 1            # `-euo pipefail`
+                    continue
+                if not word.startswith(("-", "+")) and i != option_value:
                     run = word
                     break
         elif "/" not in run:
             continue
-        if run and posixpath.normpath(run) in fetched:
+        if run and path(run) in fetched:
             return True
     return False
 
@@ -2215,12 +2250,18 @@ _INTERPRETER = re.compile(r"python[\d.]*|node|perl|ruby|php|osascript")
 
 def _downloaded_names(lead, words):
     """The files one curl or wget line writes, as paths."""
-    names, own_name = [], lead == "wget"
+    names, own_name, into = [], lead == "wget", ""
     letter = "o" if lead == "curl" else "O"
     for i, word in enumerate(words):
         following = words[i + 1] if i + 1 < len(words) else ""
         cluster = re.fullmatch(r"-([A-Za-z]*?)%s(.*)" % letter, word)
-        if word in ("--output", "--output-document"):
+        if word in ("--output-dir", "--directory-prefix"):
+            into = following
+        elif word.startswith(("--output-dir=", "--directory-prefix=")):
+            into = word.split("=", 1)[1]
+        elif lead == "wget" and word.startswith("-P"):
+            into = word[2:] or following
+        elif word in ("--output", "--output-document"):
             names.append(following)
         elif word.startswith(("--output=", "--output-document=")):
             names.append(word.split("=", 1)[1])
@@ -2234,7 +2275,8 @@ def _downloaded_names(lead, words):
             names.append(word.lstrip("1>|"))
     if own_name and not names:
         names = [posixpath.basename(w.split("?")[0]) for w in words if "://" in w]
-    return {posixpath.normpath(n) for n in names if n and n not in ("-", "/dev/null")}
+    return {posixpath.normpath(posixpath.join(into, n))
+            for n in names if n and n not in ("-", "/dev/null")}
 
 
 _GIT_CONFIG_RUNS = re.compile(
@@ -2737,6 +2779,73 @@ def _ssh_runs_here(lead, args):
     return out
 
 
+def _man_pagers(rest, pagers):
+    """man runs its pager through the shell, and git runs $PAGER as its own."""
+    out = list(pagers.values())
+    out += [value for _, value in _option_values(rest, _MAN_VALUE_LETTERS, "P")]
+    out += [w.split("=", 1)[1] for w in rest if w.startswith("--pager=")]
+    out += [rest[j + 1] for j in range(len(rest) - 1) if rest[j] == "--pager"]
+    return out
+
+
+def _git_runs(rest):
+    """What git's own subcommands run: `submodule foreach`, `difftool -x`,
+    `rebase --exec`, `grep -O` and an `ext::` address."""
+    i = 0
+    while i < len(rest) and rest[i].startswith("-"):
+        i += 2 if rest[i] in ("-c", "-C", "--git-dir", "--work-tree", "--namespace") else 1
+    sub, args = (rest[i], rest[i + 1:]) if i < len(rest) else ("", [])
+    out = [_ext_command(arg) for arg in args if arg.startswith("ext::")]
+    if sub == "grep":
+        out += _git_grep_pager(args)
+    if sub == "submodule" and args[:1] == ["foreach"]:
+        command = [a for a in args[1:] if a not in ("--recursive", "-q", "--quiet")]
+        if command:
+            out.append(" ".join(command))
+    for j, arg in enumerate(args):
+        if sub == "difftool" and arg in ("-x", "--extcmd") and j + 1 < len(args):
+            out.append(args[j + 1])
+        elif sub == "difftool" and arg.startswith("--extcmd="):
+            out.append(arg.split("=", 1)[1])
+        elif sub == "rebase" and arg in ("-x", "--exec") and j + 1 < len(args):
+            out.append(args[j + 1])
+        elif sub == "rebase" and arg.startswith("--exec="):
+            out.append(arg.split("=", 1)[1])
+    return out
+
+
+def _vim_runs(rest):
+    """vim's `-c ':!…'`, `--cmd` and `+!…`."""
+    out = []
+    for j, arg in enumerate(rest):
+        run = None
+        if arg in ("-c", "--cmd") and j + 1 < len(rest):
+            run = rest[j + 1]
+        elif arg.startswith("+"):
+            run = arg[1:]
+        if run:
+            run = run.lstrip(":").strip()
+            if run.startswith("!"):
+                out.append(run[1:])
+    return out
+
+
+def _tar_programs(words):
+    """What tar runs for each file it unpacks, and a "compressor" that is a
+    whole command. A bare name (`-I zstd`) is an ordinary compressor, and
+    macOS's own tar takes `-I` for a list of names (2026-12-22 review)."""
+    found = []
+    for i, word in enumerate(words):
+        flag, attached, value = word.partition("=")
+        if flag not in ("--to-command", "--use-compress-program", "-I"):
+            continue
+        if not attached:
+            value = words[i + 1] if i + 1 < len(words) else ""
+        if value and (flag == "--to-command" or len(value.split()) > 1):
+            found.append(value)
+    return found
+
+
 def _carried(segment):
     """Commands this segment has another command run for it: git's
     command settings, its `submodule foreach`, `difftool -x` and
@@ -2773,56 +2882,25 @@ def _carried(segment):
         return out
     lead = os.path.basename(words[0]).lower()
     rest = words[1:]
-    # man runs its pager through the shell, and git runs $PAGER as its own.
     if lead == "man":
-        out += list(pagers.values())
-        out += [value for _, value in _option_values(rest, _MAN_VALUE_LETTERS, "P")]
-        out += [w.split("=", 1)[1] for w in rest if w.startswith("--pager=")]
-        out += [rest[j + 1] for j in range(len(rest) - 1) if rest[j] == "--pager"]
+        out += _man_pagers(rest, pagers)
     elif lead == "git" and "PAGER" in pagers:
         out.append(pagers["PAGER"])
     if lead in _SSH_LIKE_VALUE_LETTERS:
         out += _ssh_runs_here(lead, rest)
     if lead == "git":
-        i = 0
-        while i < len(rest) and rest[i].startswith("-"):
-            i += 2 if rest[i] in ("-c", "-C", "--git-dir", "--work-tree", "--namespace") else 1
-        sub, args = (rest[i], rest[i + 1:]) if i < len(rest) else ("", [])
-        out += [_ext_command(arg) for arg in args if arg.startswith("ext::")]
-        if sub == "grep":
-            out += _git_grep_pager(args)
-        if sub == "submodule" and args[:1] == ["foreach"]:
-            command = [a for a in args[1:] if a not in ("--recursive", "-q", "--quiet")]
-            if command:
-                out.append(" ".join(command))
-        for j, arg in enumerate(args):
-            if sub == "difftool" and arg in ("-x", "--extcmd") and j + 1 < len(args):
-                out.append(args[j + 1])
-            elif sub == "difftool" and arg.startswith("--extcmd="):
-                out.append(arg.split("=", 1)[1])
-            elif sub == "rebase" and arg in ("-x", "--exec") and j + 1 < len(args):
-                out.append(args[j + 1])
-            elif sub == "rebase" and arg.startswith("--exec="):
-                out.append(arg.split("=", 1)[1])
+        out += _git_runs(rest)
     elif lead in ("tar", "gtar", "bsdtar"):
         out += [found.group(1) for found in
                 (re.match(r"(?:--checkpoint-action=)?exec=(.+)", w, re.S) for w in rest) if found]
+        out += _tar_programs(rest)
     elif lead == "trap" and rest and rest[0] not in ("-", "-l", "-p"):
         out.append(rest[0])
     elif lead in _AWKS:
         for found in _AWK_SYSTEM.finditer(" ".join(rest)):
             out.append(found.group(1) if found.group(1) else "?")
     elif lead in _VIMS:
-        for j, arg in enumerate(rest):
-            run = None
-            if arg in ("-c", "--cmd") and j + 1 < len(rest):
-                run = rest[j + 1]
-            elif arg.startswith("+"):
-                run = arg[1:]
-            if run:
-                run = run.lstrip(":").strip()
-                if run.startswith("!"):
-                    out.append(run[1:])
+        out += _vim_runs(rest)
     return out
 
 
@@ -2890,6 +2968,7 @@ def _shell_c_script(command):
 
 
 _POWERSHELL_PROGRAM = re.compile(r"(?:powershell|pwsh)(?:\.exe)?$", re.I)
+_CMD_PROGRAM = re.compile(r"(?:^|[\\/])cmd(?:\.exe)?$", re.I)
 _PS_COMMAND_FLAG = re.compile(r"[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?$", re.I)
 _PS_BARE_FLAG = re.compile(r"[-/](?:nop\w*|nol\w*|noni\w*|noe\w*|sta|mta|l(?:ogin)?)$", re.I)
 _PS_SETTING_FLAG = re.compile(r"[-/](?:ex\w*|ep|w\w*|v\w*|inp\w*|if|o\w*|of|psc\w*)$", re.I)
@@ -2904,6 +2983,10 @@ def _powershell_script(command):
         words = shlex.split(command)
     except ValueError:
         return None
+    if len(words) >= 3 and _CMD_PROGRAM.search(words[0]) and re.fullmatch(r"/[ck]", words[1], re.I):
+        # cmd's `rd /s /q` is one of the spellings PowerShell's rules read.
+        # As written, not from shlex, which eats an unquoted path's `\\`.
+        return re.split(r"\s/[ck]\s+", command.strip(), maxsplit=1, flags=re.I)[-1].strip("\"' ") or None
     if len(words) < 3 or not _POWERSHELL_PROGRAM.search(words[0]):
         return None
     i = 1
@@ -3922,6 +4005,31 @@ def classify_bash(command):
     return risk, rules
 
 
+class _Verdict:
+    """What the rules have said of one command so far: the tier, the rules
+    in the order they spoke, and the tier each one reached. ``bump`` is the
+    only way it changes, and it only ever raises."""
+
+    def __init__(self):
+        self.risk, self.rules, self.levels = Risk.SAFE, [], {}
+
+    def bump(self, rule_id, level):
+        if level > self.risk:
+            self.risk = level
+        if rule_id not in self.rules:
+            self.rules.append(rule_id)
+        self.levels[rule_id] = max(level, self.levels.get(rule_id, Risk.SAFE))
+
+    def said(self):
+        return self.risk, self.rules, self.levels
+
+
+def _cause(rules, levels):
+    """The first rule that reached the tier the whole reading reached."""
+    top = max(levels.values(), default=Risk.SAFE)
+    return next((r for r in rules if levels[r] == top), "?")
+
+
 def _classify_bash(command, _depth, fragment=False, reread=False):
     """classify_bash, with the tier each rule reached, so a substitution
     can be named by the rule that made it what it is. ``fragment`` is a
@@ -3933,36 +4041,47 @@ def _classify_bash(command, _depth, fragment=False, reread=False):
     if not command or not command.strip():
         return Risk.MEDIUM, ["empty-command"], {"empty-command": Risk.MEDIUM}
 
-    risk = Risk.SAFE
-    rules = []
-    levels = {}
-
-    def bump(rule_id, level):
-        nonlocal risk
-        if level > risk:
-            risk = level
-        if rule_id not in rules:
-            rules.append(rule_id)
-        levels[rule_id] = max(level, levels.get(rule_id, Risk.SAFE))
-
+    verdict = _Verdict()
     for rule_id, pattern, level in WHOLE_LINE_RULES + SITE_RULES:
         if pattern.search(command):
-            bump(rule_id, level)
+            verdict.bump(rule_id, level)
     # `/bin/zsh -lc "ps … | head"` is the script and nothing more (#1822):
     # it takes the script's tier, never below what the line itself shows.
     script = _plain_shell_script(command) if _depth < _WRAPPER_DEPTH else None
     if script is not None:
         sub_risk, sub_rules, sub_levels = _classify_bash(script, _depth + 1)
-        bump("plain-shell:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
+        verdict.bump("plain-shell:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
         for rule_id in sub_rules:
-            bump(rule_id, sub_levels.get(rule_id, sub_risk))
-        return risk, rules, levels
+            verdict.bump(rule_id, sub_levels.get(rule_id, sub_risk))
+        return verdict.said()
+    _mark_wrapped_scripts(verdict, command, _depth)
+    # A wildcard naming a hidden file, read once over the whole command,
+    # where its quotes are whole: the segment splitter cuts `grep "a\|.*b"`
+    # at the `\|`, and the half it leaves showed a bare `.*` (2026-10-28).
+    # A fragment's command was read already.
+    hidden_glob = not fragment and bool(SECRET_GLOB.search(command))
+    if hidden_glob:
+        verdict.bump("secret-glob", Risk.HIGH)
+    _mark_whole_line(verdict, command, _depth, fragment)
+    _mark_substitutions(verdict, command, _depth, fragment)
+    _mark_carried(verdict, command, _depth)
+    _mark_across_segments(verdict, command)
+    _mark_segments(verdict, command, _depth, hidden_glob)
+    if "{" in command and (reread or not fragment):
+        _mark_braces(verdict, command, _depth, fragment)
+    if _depth < _WRAPPER_DEPTH:
+        _mark_respelled(verdict, command, _depth, fragment)
+    return verdict.said()
+
+
+def _mark_wrapped_scripts(verdict, command, _depth):
+    """The script a shell or PowerShell is handed on its command line."""
     # Any other `<shell> -c '<script>'`: the script read whole, as if typed
     # bare, under the wrapper's own floor below (#1830).
     script = _shell_c_script(command) if _depth < _WRAPPER_DEPTH else None
     if script is not None and script.strip():
         sub_risk, sub_rules, _ = _classify_bash(script, _depth + 1)
-        bump("shell-script:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
+        verdict.bump("shell-script:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
     # PowerShell's script by PowerShell's rules, under the same floor: the
     # shell rules do not know Remove-Item or iex.
     script = _powershell_script(command) if _depth < _WRAPPER_DEPTH else None
@@ -3971,32 +4090,32 @@ def _classify_bash(command, _depth, fragment=False, reread=False):
         # shlex leaves in: both readings, and the stricter one counts.
         for text in {script, re.sub(r"\\([$`])", r"\1", script)}:
             sub_risk, sub_rules = classify_powershell(text, _depth + 1)
-            bump("powershell-script:" + sub_rules[-1], sub_risk)
-    # A wildcard naming a hidden file, read once over the whole command,
-    # where its quotes are whole: the segment splitter cuts `grep "a\|.*b"`
-    # at the `\|`, and the half it leaves showed a bare `.*` (2026-10-28).
-    # A fragment's command was read already.
-    hidden_glob = not fragment and bool(SECRET_GLOB.search(command))
-    if hidden_glob:
-        bump("secret-glob", Risk.HIGH)
+            verdict.bump("powershell-script:" + sub_rules[-1], sub_risk)
+
+
+def _mark_whole_line(verdict, command, _depth, fragment):
+    """What only the whole line shows, its quotes still whole."""
     if not fragment and _secret_by_another_spelling(command):
-        bump("secret-access", Risk.HIGH)
+        verdict.bump("secret-access", Risk.HIGH)
     if not fragment and _awk_program_runs(command):
-        bump("read-tool-writes-or-runs", Risk.MEDIUM)
+        verdict.bump("read-tool-writes-or-runs", Risk.MEDIUM)
     if not fragment and _depth < _SUBSTITUTION_DEPTH:
         for inline in _commands_in_inline_code(command):
             sub_risk, sub_rules, _ = _classify_bash(inline, _depth + 1)
             # A read stays the inline code's own MEDIUM; what the program
             # runs counts when it is worse.
             if sub_risk >= Risk.HIGH:
-                bump("inline-code-runs:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
+                verdict.bump("inline-code-runs:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
         if "osascript" in command and _ADMIN.search(command):
-            bump("sudo", Risk.HIGH)
+            verdict.bump("sudo", Risk.HIGH)
     if SQL_EXEC.search(command) and any(
             os.path.basename(_first_token(segment)).lower() in SQL_CLIENTS
             for segment in _segments(command)):
-        bump("sql-mutation", Risk.HIGH)
+        verdict.bump("sql-mutation", Risk.HIGH)
 
+
+def _mark_substitutions(verdict, command, _depth, fragment):
+    """What each `$(…)`, backtick pair and `<(…)` runs."""
     # A command substitution runs its OWN command — `echo $(rm -rf /)` is a
     # catastrophic delete wearing an echo. The segment splitter doesn't
     # descend into `$(…)`/backticks, so classify the inner command in its
@@ -4015,13 +4134,13 @@ def _classify_bash(command, _depth, fragment=False, reread=False):
     except _Unread:
         inners = []
         if not fragment:
-            bump("cmd-substitution-unread", Risk.CRITICAL)
+            verdict.bump("cmd-substitution-unread", Risk.CRITICAL)
     for inner in inners:
         inner = inner.strip()
         if not inner:
             continue
         if _depth >= _SUBSTITUTION_DEPTH:
-            bump("cmd-substitution-unread", Risk.CRITICAL)
+            verdict.bump("cmd-substitution-unread", Risk.CRITICAL)
             break
         sub_risk, sub_rules, sub_levels = _classify_bash(inner, _depth + 1)
         # Named by the rule that made the inner command what it is, however
@@ -4033,8 +4152,11 @@ def _classify_bash(command, _depth, fragment=False, reread=False):
             (r for r in sub_rules if sub_levels[r] == top), "?")
         if cause.startswith("cmd-substitution-inner:"):
             cause = cause[len("cmd-substitution-inner:"):]
-        bump("cmd-substitution-inner:" + cause, sub_risk)
+        verdict.bump("cmd-substitution-inner:" + cause, sub_risk)
 
+
+def _mark_carried(verdict, command, _depth):
+    """What git, tar, ssh, trap and the like are told to run."""
     # Commands another command runs for it, read in their own right
     # (2026-12-02 review). Never from a heredoc's body: that is a program's
     # input, and its lines are not this shell's commands.
@@ -4042,20 +4164,27 @@ def _classify_bash(command, _depth, fragment=False, reread=False):
         for segment in _segments(_without_heredoc_bodies(command)):
             for carried in _carried(segment):
                 if carried.strip() in ("", "?"):
-                    bump("carried-unread", Risk.MEDIUM)
+                    verdict.bump("carried-unread", Risk.MEDIUM)
                     continue
                 sub_risk, sub_rules, _ = _classify_bash(carried, _depth + 1, fragment=True)
-                bump("carried:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
+                verdict.bump("carried:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
 
+
+def _mark_across_segments(verdict, command):
+    """What takes two commands of the line together to see."""
     if ("curl" in command or "wget" in command) and _runs_a_download(
             _segments(_one_line_strings(_without_heredoc_bodies(command)))):
-        bump("fetch-and-run", Risk.CRITICAL)
+        verdict.bump("fetch-and-run", Risk.CRITICAL)
 
     # Segments that put a keyed variable's value into a command, read with a
     # quoted heredoc's body left out: the shell expands nothing there.
     if any(("$" in segment or "printenv" in segment) and _reveals_a_keyed_variable(segment)
            for segment in _segments(_without_heredoc_bodies(command, quoted_only=True))):
-        bump("secret-variable", Risk.HIGH)
+        verdict.bump("secret-variable", Risk.HIGH)
+
+
+def _mark_segments(verdict, command, _depth, hidden_glob):
+    """Each command of the line, one after the other."""
     # The segments the shell runs as commands: not a heredoc's body, and not
     # the lines of a quoted string such as a commit message. The rest are
     # still read, as they always were, but not for a verb in a word.
@@ -4064,146 +4193,178 @@ def _classify_bash(command, _depth, fragment=False, reread=False):
     for segment in _segments(command):
         if segment.strip() in ("}", ")"):
             continue  # the closing half of a group split at its `;`
-        is_command = segment in commands
         folder = _folder_after(segment, folder)
-        inner = _unwrapped(segment)
-        if inner is not None and inner.strip() != segment.strip():
-            if _depth >= _WRAPPER_DEPTH:
-                # Wrapped past any honest command (`eval eval … ls`): it
-                # was never read, and unread is the worst it could be.
-                bump("wrapped-unread", Risk.CRITICAL)
-                continue
-            sub_risk, sub_rules, _ = _classify_bash(
-                inner, _depth + 1, fragment=True,
-                reread=os.path.basename(_first_token(segment)).lower() == "eval")
-            bump("wrapped:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
-            # Grouping and a leading backslash change nothing but aliases.
-            # A real wrapper can: `env LD_PRELOAD=x.so ls` runs x.so. It
-            # keeps the unknown-command floor it always had, so unwrapping
-            # can only ever raise a tier. Two backslashes or more are no
-            # alias trick anyone types.
-            if segment.strip()[:1] not in "({\\" or segment.strip().startswith("\\\\"):
-                bump("wrapper", Risk.MEDIUM)
-            if os.path.basename(_first_token(segment)).lower() == "sudo":
-                bump("sudo", Risk.HIGH)
-            continue
+        if not _mark_unwrapped(verdict, segment, _depth):
+            _mark_command(verdict, segment, _depth, folder, segment in commands, hidden_glob)
 
-        segment = _bare_flags(segment)
-        token = os.path.basename(_first_token(segment)).lower()
-        # Only for a program the tables know. A line of code inside a
-        # here-document is split into segments too, and `func delete\(` or
-        # `action === 'remove-plan'` is not a subcommand: de-quoting those
-        # raised 19 real commands for nothing while this was being checked.
-        if token == "git" or token in TOOL_REACH or token in TOOL_EFFECT_WORDS:
-            segment = _bare_verbs(segment)
 
-        escape = READ_TOOL_ESCAPES.get(token)
-        if escape is not None and escape(segment):
-            bump("read-tool-writes-or-runs", Risk.MEDIUM)
+def _mark_unwrapped(verdict, segment, _depth):
+    """A command inside a wrapper (`sudo`, `env`, `( … )`): what is inside,
+    read in its own right. False when nothing is wrapped."""
+    inner = _unwrapped(segment)
+    if inner is None or inner.strip() == segment.strip():
+        return False
+    if _depth >= _WRAPPER_DEPTH:
+        # Wrapped past any honest command (`eval eval … ls`): it
+        # was never read, and unread is the worst it could be.
+        verdict.bump("wrapped-unread", Risk.CRITICAL)
+        return True
+    sub_risk, sub_rules, _ = _classify_bash(
+        inner, _depth + 1, fragment=True,
+        reread=os.path.basename(_first_token(segment)).lower() == "eval")
+    verdict.bump("wrapped:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
+    # Grouping and a leading backslash change nothing but aliases.
+    # A real wrapper can: `env LD_PRELOAD=x.so ls` runs x.so. It
+    # keeps the unknown-command floor it always had, so unwrapping
+    # can only ever raise a tier. Two backslashes or more are no
+    # alias trick anyone types.
+    if segment.strip()[:1] not in "({\\" or segment.strip().startswith("\\\\"):
+        verdict.bump("wrapper", Risk.MEDIUM)
+    if os.path.basename(_first_token(segment)).lower() == "sudo":
+        verdict.bump("sudo", Risk.HIGH)
+    return True
 
-        if token == "find":
-            # Judged by what it runs, once per match: a read stays a
-            # MEDIUM (it still runs a command), anything more is HIGH or
-            # whatever the command is on its own, if that is worse.
-            for inner in _find_runs(segment):
-                sub_risk, sub_rules, _ = _classify_bash(inner, _depth + 1, fragment=True)
-                bump("find-exec:" + (sub_rules[0] if sub_rules else "?"),
-                     Risk.MEDIUM if sub_risk <= Risk.LOW else max(sub_risk, Risk.HIGH))
 
-        if any(name not in HARMLESS_ENV and not name.startswith("LC_")
-               for name in _assigned_names(segment)):
-            bump("env-prefix", Risk.MEDIUM)
+def _mark_command(verdict, segment, _depth, folder, is_command, hidden_glob):
+    """One plain command, with nothing wrapped round it."""
+    segment = _bare_flags(segment)
+    token = os.path.basename(_first_token(segment)).lower()
+    # Only for a program the tables know. A line of code inside a
+    # here-document is split into segments too, and `func delete\(` or
+    # `action === 'remove-plan'` is not a subcommand: de-quoting those
+    # raised 19 real commands for nothing while this was being checked.
+    if token == "git" or token in TOOL_REACH or token in TOOL_EFFECT_WORDS:
+        segment = _bare_verbs(segment)
 
-        if (CREDENTIAL_READS.search(segment) or _gh_shows_token(segment)
-                or (token == "ps" and _ps_shows_environment(segment))):
-            bump("credential-read", Risk.HIGH)
-        if (token in _FOLDER_READERS and token not in _NAME_LISTERS
-                and TRANSCRIPT_PATH.search(segment)):
-            bump("transcript-read", Risk.MEDIUM)
-        if _searches_every_file(token, segment, folder):
-            bump("home-wide-search", Risk.HIGH)
-        # As written and with its quotes out: `"$HOME"/.zshrc` closes its
-        # quote before the slash (2026-12-03 review).
-        if any(_HOME_DOT_TARGET.match(spelling) or _HOME_DOT_TARGET.match(_collapsed(spelling))
-               for target in _write_targets(token, segment)
-               for spelling in (target, _unquoted(target))):
-            bump("writes-home-dotfile", Risk.HIGH)
-        # kubectl's `kind/name` and `kind,kind`: the word `secret` joined to
-        # a neighbour the word list never splits on.
-        if token in ("kubectl", "oc") and _KUBE_SECRET.search(_QUOTING.sub("", segment)):
-            bump("secret-access", Risk.HIGH)
+    _mark_what_it_runs(verdict, segment, token, _depth)
+    _mark_what_it_touches(verdict, segment, token, folder)
+    # The effect the words name, before any table gets to recognise the
+    # binary. bump() takes the maximum, so a recognition table below can
+    # no longer talk this back down to SAFE.
+    named_effect = _ontology_risk(segment, verbs_in_words=is_command)
+    if named_effect is not None:
+        verdict.bump(*named_effect)
 
-        # The effect the words name, before any table gets to recognise the
-        # binary. bump() takes the maximum, so a recognition table below can
-        # no longer talk this back down to SAFE.
-        named_effect = _ontology_risk(segment, verbs_in_words=is_command)
-        if named_effect is not None:
-            bump(*named_effect)
+    # The method joined to its flag, or in a cluster: `-iXDELETE`.
+    if token == "gh" and any(re.fullmatch(r"(?:-i*X=?|--method=)delete", word, re.I)
+                             for word in _gh_api_words(segment) or ()):
+        verdict.bump("effect:destroy@project", Risk.HIGH)
+    whole = _whole_place_risk(token, segment)
+    if whole is not None:
+        verdict.bump(*whole)
 
-        # The method joined to its flag, or in a cluster: `-iXDELETE`.
-        if token == "gh" and any(re.fullmatch(r"-i*X=?delete", word, re.I)
-                                 for word in _gh_api_words(segment) or ()):
-            bump("effect:destroy@project", Risk.HIGH)
-        whole = _whole_place_risk(token, segment)
-        if whole is not None:
-            bump(*whole)
+    special = _recognised(verdict, segment, token, folder)
+    if special is not None:
+        # A recognised read is still a read of what it names: `git show
+        # HEAD:.env` skipped the rule below and read SAFE while `cat
+        # .env` read HIGH (2026-10-25 review). The secret rule alone
+        # runs here; the blunt tool-name rules stay out, which is the
+        # point of recognising the invocation.
+        if _SecretRead.search(segment) or hidden_glob:
+            verdict.bump("secret-access", Risk.HIGH)
+        verdict.bump(*special)
+        return
+    _mark_by_name(verdict, segment, token)
 
-        special = _rm_risk(segment) if token == "rm" else None
-        if special is None and token == "git":
-            special = _git_risk(segment)
-            # `cd /tmp/r && git status` is `git -C /tmp/r status`
-            # (2026-11-21 review: the -C form alone was seen).
-            if folder and _is_scratch_folder(folder):
-                bump("git-runs-a-program", Risk.MEDIUM)
-        # The same for a tool that loads code its folder's configuration
-        # names: mypy's `plugins =`, flake8's local plugins, a Swift
-        # package's manifest. A scratch folder's files are LOW to write,
-        # so write-then-run was two silent steps (2026-12-20 review).
-        if token in _RUNS_FOLDER_CONFIG:
-            if folder and _is_scratch_folder(folder):
-                bump("tool-runs-folder-config", Risk.MEDIUM)
-            if token == "swift" and _swift_leaves_its_folder(segment):
-                bump("tool-runs-folder-config", Risk.MEDIUM)
-        # A positively recognised read-only invocation is judged by its
-        # subcommand, not by the blunt tool-name rules below — "docker ps"
-        # is not "docker run".
-        if special is None:
-            special = _subcommand_risk(segment, token)
-        if special is not None:
-            # A recognised read is still a read of what it names: `git show
-            # HEAD:.env` skipped the rule below and read SAFE while `cat
-            # .env` read HIGH (2026-10-25 review). The secret rule alone
-            # runs here; the blunt tool-name rules stay out, which is the
-            # point of recognising the invocation.
-            if _SecretRead.search(segment) or hidden_glob:
-                bump("secret-access", Risk.HIGH)
-            bump(*special)
-            continue
 
-        matched_rule = False
-        for rule_id, pattern, level in SEGMENT_RULES:
-            if pattern.search(segment):
-                bump(rule_id, level)
-                matched_rule = True
+def _mark_what_it_runs(verdict, segment, token, _depth):
+    """A reader that also writes or runs, find's -exec, and settings put
+    before the command."""
+    escape = READ_TOOL_ESCAPES.get(token)
+    if escape is not None and escape(segment):
+        verdict.bump("read-tool-writes-or-runs", Risk.MEDIUM)
 
-        if matched_rule:
-            continue
+    if token == "find":
+        # Judged by what it runs, once per match: a read stays a
+        # MEDIUM (it still runs a command), anything more is HIGH or
+        # whatever the command is on its own, if that is worse.
+        for inner in _find_runs(segment):
+            sub_risk, sub_rules, _ = _classify_bash(inner, _depth + 1, fragment=True)
+            verdict.bump("find-exec:" + (sub_rules[0] if sub_rules else "?"),
+                         Risk.MEDIUM if sub_risk <= Risk.LOW else max(sub_risk, Risk.HIGH))
 
-        conditional = CONDITIONALLY_SAFE.get(token)
-        if conditional is not None:
-            if conditional.search(segment):
-                bump("conditional-write", Risk.MEDIUM)
-            else:
-                bump("read-only", Risk.SAFE)
-            continue
+    if any(name not in HARMLESS_ENV and not name.startswith("LC_")
+           for name in _assigned_names(segment)):
+        verdict.bump("env-prefix", Risk.MEDIUM)
 
-        if token in READ_ONLY_COMMANDS:
-            bump("read-only", Risk.SAFE)
-            continue
 
-        # Unknown command: never assume it is safe.
-        bump("unknown-command", Risk.MEDIUM)
+def _mark_what_it_touches(verdict, segment, token, folder):
+    """Saved logins, transcripts, the home folder and its start-up files."""
+    if (CREDENTIAL_READS.search(segment) or _gh_shows_token(segment)
+            or (token == "ps" and _ps_shows_environment(segment))):
+        verdict.bump("credential-read", Risk.HIGH)
+    if (token in _FOLDER_READERS and token not in _NAME_LISTERS
+            and TRANSCRIPT_PATH.search(segment)):
+        verdict.bump("transcript-read", Risk.MEDIUM)
+    if _searches_every_file(token, segment, folder):
+        verdict.bump("home-wide-search", Risk.HIGH)
+    # As written and with its quotes out: `"$HOME"/.zshrc` closes its
+    # quote before the slash (2026-12-03 review).
+    if any(_HOME_DOT_TARGET.match(spelling) or _HOME_DOT_TARGET.match(_collapsed(spelling))
+           for target in _write_targets(token, segment)
+           for spelling in (target, _unquoted(target))):
+        verdict.bump("writes-home-dotfile", Risk.HIGH)
+    # kubectl's `kind/name` and `kind,kind`: the word `secret` joined to
+    # a neighbour the word list never splits on.
+    if token in ("kubectl", "oc") and _KUBE_SECRET.search(_QUOTING.sub("", segment)):
+        verdict.bump("secret-access", Risk.HIGH)
 
+
+def _recognised(verdict, segment, token, folder):
+    """(rule, tier) from the readers that know this tool's own grammar, or
+    None. A tool that loads code its folder names is marked here too."""
+    special = _rm_risk(segment) if token == "rm" else None
+    if special is None and token == "git":
+        special = _git_risk(segment)
+        # `cd /tmp/r && git status` is `git -C /tmp/r status`
+        # (2026-11-21 review: the -C form alone was seen).
+        if folder and _is_scratch_folder(folder):
+            verdict.bump("git-runs-a-program", Risk.MEDIUM)
+    # The same for a tool that loads code its folder's configuration
+    # names: mypy's `plugins =`, flake8's local plugins, a Swift
+    # package's manifest. A scratch folder's files are LOW to write,
+    # so write-then-run was two silent steps (2026-12-20 review).
+    if token in _RUNS_FOLDER_CONFIG:
+        if folder and _is_scratch_folder(folder):
+            verdict.bump("tool-runs-folder-config", Risk.MEDIUM)
+        if token == "swift" and _swift_leaves_its_folder(segment):
+            verdict.bump("tool-runs-folder-config", Risk.MEDIUM)
+    # A positively recognised read-only invocation is judged by its
+    # subcommand, not by the blunt tool-name rules below — "docker ps"
+    # is not "docker run".
+    return special if special is not None else _subcommand_risk(segment, token)
+
+
+def _mark_by_name(verdict, segment, token):
+    """The blunt rules, by the tool's name: only for what no reader above
+    recognised."""
+    matched_rule = False
+    for rule_id, pattern, level in SEGMENT_RULES:
+        if pattern.search(segment):
+            verdict.bump(rule_id, level)
+            matched_rule = True
+
+    if matched_rule:
+        return
+
+    conditional = CONDITIONALLY_SAFE.get(token)
+    if conditional is not None:
+        if conditional.search(segment):
+            verdict.bump("conditional-write", Risk.MEDIUM)
+        else:
+            verdict.bump("read-only", Risk.SAFE)
+        return
+
+    if token in READ_ONLY_COMMANDS:
+        verdict.bump("read-only", Risk.SAFE)
+        return
+
+    # Unknown command: never assume it is safe.
+    verdict.bump("unknown-command", Risk.MEDIUM)
+
+
+def _mark_braces(verdict, command, _depth, fragment):
+    """Each command with its `{a,b}` written out."""
     # Each command once more with its braces written out, as the shell
     # hands it to the program; counted only where it is worse, so a line
     # it does not raise is named as it always was. Never a heredoc's body:
@@ -4211,55 +4372,49 @@ def _classify_bash(command, _depth, fragment=False, reread=False):
     # the whole line, where the quotes are whole: a piece of it, cut by
     # the splitter or with its quotes already dropped by an unwrapping,
     # no longer says, and the line it came from was read already.
-    if "{" in command and (reread or not fragment):
-        text = _without_heredoc_bodies(command)
-        mask, left_open = _taken_as_written(text)
-        at = 0
-        for cut in ([] if fragment and left_open else
-                    list(SEGMENT_SPLIT.finditer(text)) + [None]):
-            end = cut.start() if cut else len(text)
-            segment, its_mask = text[at:end], mask[at:end]
-            at = cut.end() if cut else end
-            try:
-                written_out = _braces_written_out(segment, its_mask)
-            except _BraceRefused:
-                written_out = ""
-            if written_out is None:
-                continue
-            if not written_out.strip() or _depth >= _WRAPPER_DEPTH:
-                # Not read: more words than anyone would write.
-                if risk < Risk.MEDIUM:
-                    bump("brace-expansion", Risk.MEDIUM)
-                continue
-            sub_risk, sub_rules, sub_levels = _classify_bash(written_out, _depth + 1, fragment=True)
-            if sub_risk > risk:
-                top = max(sub_levels.values(), default=Risk.SAFE)
-                cause = next((r for r in sub_rules if sub_levels[r] == top), "?")
-                bump("brace-expansion:" + cause.split("brace-expansion:")[-1], sub_risk)
+    text = _without_heredoc_bodies(command)
+    mask, left_open = _taken_as_written(text)
+    at = 0
+    for cut in ([] if fragment and left_open else
+                list(SEGMENT_SPLIT.finditer(text)) + [None]):
+        end = cut.start() if cut else len(text)
+        segment, its_mask = text[at:end], mask[at:end]
+        at = cut.end() if cut else end
+        try:
+            written_out = _braces_written_out(segment, its_mask)
+        except _BraceRefused:
+            written_out = ""
+        if written_out is None:
+            continue
+        if not written_out.strip() or _depth >= _WRAPPER_DEPTH:
+            # Not read: more words than anyone would write.
+            if verdict.risk < Risk.MEDIUM:
+                verdict.bump("brace-expansion", Risk.MEDIUM)
+            continue
+        sub_risk, sub_rules, sub_levels = _classify_bash(written_out, _depth + 1, fragment=True)
+        if sub_risk > verdict.risk:
+            verdict.bump("brace-expansion:" + _cause(sub_rules, sub_levels).split("brace-expansion:")[-1], sub_risk)
 
+
+def _mark_respelled(verdict, command, _depth, fragment):
+    """The line as the shell reads it once its escapes are undone."""
     # `$'…'` decoded, read beside the line as written: `\x2e` is a dot to
     # the shell, so `~/$'\x2e'ssh` is `~/.ssh` (2026-12-02 review).
-    if "$'" in command and _depth < _WRAPPER_DEPTH:
+    if "$'" in command:
         decoded = _ansi_c_decoded(command)
         if decoded != command:
             sub_risk, sub_rules, sub_levels = _classify_bash(decoded, _depth + 1, fragment)
-            top = max(sub_levels.values(), default=Risk.SAFE)
-            cause = next((r for r in sub_rules if sub_levels[r] == top), "?")
-            bump("ansi-c-quoted:" + cause.split("ansi-c-quoted:")[-1], sub_risk)
+            verdict.bump("ansi-c-quoted:" + _cause(sub_rules, sub_levels).split("ansi-c-quoted:")[-1], sub_risk)
 
     # A backslash before a line end joins the two lines for the shell, and
     # the split above reads them as two commands: `rm \<newline> -rf ~` was an rm
     # of nothing and an unknown word, MEDIUM for a home wipe. Read joined,
     # beside the line as written, so it can only raise (2026-12-20 review).
-    if "\\\n" in command and _depth < _WRAPPER_DEPTH:
+    if "\\\n" in command:
         sub_risk, sub_rules, sub_levels = _classify_bash(
             command.replace("\\\n", ""), _depth + 1, fragment)
-        if sub_risk > risk:
-            top = max(sub_levels.values(), default=Risk.SAFE)
-            cause = next((r for r in sub_rules if sub_levels[r] == top), "?")
-            bump("line-continuation:" + cause.split("line-continuation:")[-1], sub_risk)
-
-    return risk, rules, levels
+        if sub_risk > verdict.risk:
+            verdict.bump("line-continuation:" + _cause(sub_rules, sub_levels).split("line-continuation:")[-1], sub_risk)
 
 
 # --------------------------------------------------------------------------
@@ -4285,6 +4440,11 @@ _PS_RECURSE = re.compile(r"-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?(?::\$true)?|-r
 _PS_PATH_FLAG = re.compile(r"-(?:p(?:a(?:t(?:h)?)?)?|l(?:i(?:t\w*)?)?|pspath)", re.I)
 _PS_VALUE_FLAG = re.compile(
     r"-(?:fi\w*|i(?:n\w*)?|ex\w*|ea|erroraction|ev|errorvariable|stream|cred\w*|wa|warningaction)", re.I)
+# `cmd /c "rd /s /q …"`: the command in the quotes, read without them.
+_PS_CMD_QUOTED = re.compile(r"\bcmd(?:\.exe)?\s+/[ck]\s+\"([^\"\n]*)\"", re.I)
+# .NET's own way to delete a folder and everything in it.
+_PS_NET_DELETE = re.compile(
+    r"\[(?:System\.)?IO\.Directory\]::Delete\(\s*(\"[^\"\n]*\"|'[^'\n]*'|[^,)\n]+),\s*\$true", re.I)
 _PS_FETCH = r"\b(?:iwr|irm|curl|wget|Invoke-WebRequest|Invoke-RestMethod|DownloadString|DownloadFile)\b"
 _PS_RULES = [
     ("fetch-and-run", re.compile(
@@ -4331,6 +4491,8 @@ def _ps_arguments(text):
             recursive = True
         elif _PS_PATH_FLAG.fullmatch(word) or re.fullmatch(r"/[a-z]", word, re.I):
             continue
+        elif re.match(_PS_PATH_FLAG.pattern + ":.", word, re.I):
+            targets.append(word.split(":", 1)[1].strip("\"'"))     # `-Path:$HOME`
         elif _PS_VALUE_FLAG.fullmatch(word):
             skip = True
         elif not word.startswith("-"):
@@ -4348,7 +4510,7 @@ def classify_powershell(command, _depth=0):
         if rule_id not in rules:
             rules.append(rule_id)
 
-    text = _ps_as_paths(str(command or ""))
+    text = _ps_as_paths(_PS_CMD_QUOTED.sub(r"\1", str(command or "")))
     for rule_id, pattern, level in _PS_RULES:
         if pattern.search(text):
             bump(rule_id, level)
@@ -4364,6 +4526,8 @@ def classify_powershell(command, _depth=0):
             verdict = _rm_risk("rm %s%s" % ("-r " if recursive else "", target.replace(" ", "_")))
             if verdict:
                 bump(*verdict)
+    for found in _PS_NET_DELETE.finditer(text):
+        bump(*_rm_risk("rm -r " + found.group(1).strip(" \"'").replace(" ", "_")))
     for found in _PS_MOVE.finditer(text):
         _, targets = _ps_arguments(re.sub(r"-Dest\w*\s+", "", found.group(1), flags=re.I))
         verdict = _whole_place_risk("mv", "mv " + " ".join(shlex.quote(t) for t in targets))

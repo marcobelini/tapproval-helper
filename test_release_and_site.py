@@ -2120,8 +2120,95 @@ class TestSignHelperRelease:
                          TAPPROVAL_LAYOUT_SCRIPT=str(layout)),
                 capture_output=True, text=True, timeout=60)
 
-        call.publish, call.git, call.origin = publish, git, origin
+        # A test's own phone, never the owner's key or connection.
+        env.update(TAPPROVAL_PHONE_KEY=str(tmp_path / "no-phone.pub"),
+                   TAPPROVAL_HELPER_REPO="file://%s" % origin)
+        env.pop("SSH_CONNECTION", None)
+        call.publish, call.git, call.origin, call.env = publish, git, origin, env
         return call
+
+    @pytest.fixture
+    def phone(self, tmp_path):
+        """A phone's key as the Mac sees it over SSH: an agent that signs,
+        and no private file anywhere the script could read."""
+        home = tempfile.mkdtemp(prefix="tp")       # a short path: a socket's limit
+        sock = os.path.join(home, "a")
+        agent = subprocess.Popen(["ssh-agent", "-D", "-a", sock],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            _wait_until(lambda: os.path.exists(sock), what="the agent")
+            secret = tmp_path / "phone"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ecdsa", "-b", "256", "-N", "",
+                            "-f", str(secret)], check=True)
+            env = {"SSH_AUTH_SOCK": sock, "SSH_CONNECTION": "192.0.2.1 1 192.0.2.2 22",
+                   "TAPPROVAL_PHONE_KEY": str(tmp_path / "saved" / "phone.pub")}
+            subprocess.run(["ssh-add", "-q", str(secret)], check=True,
+                           env=dict(os.environ, **env), capture_output=True)
+            secret.unlink()
+            yield env, secret.with_suffix(".pub")
+        finally:
+            agent.kill()
+            agent.wait()
+            shutil.rmtree(home, ignore_errors=True)
+
+    def _trial(self, run, env, answers="\n\ny\n"):
+        return subprocess.run(["bash", os.path.join(_ROOT, "try-phone-signing.sh")],
+                              env=dict(run.env, **env), input=answers,
+                              capture_output=True, text=True, timeout=60)
+
+    def test_the_trial_then_a_release_signed_by_the_phone(self, run, phone, tmp_path, monkeypatch):
+        env, public = phone
+        line = 'tapproval-release namespaces="git" %s\n' % " ".join(public.read_text().split()[:2])
+        run.publish(signers=self._line(tmp_path, "owner") + line)
+        reply = self._trial(run, env)
+        assert reply.returncode == 0, reply.stderr
+        assert "YES" in reply.stdout
+        saved = open(env["TAPPROVAL_PHONE_KEY"]).read()
+        assert saved.split()[:2] == public.read_text().split()[:2]
+        assert run.git("tag", "--list") == "", "a trial publishes nothing"
+        for name, value in env.items():
+            run.env[name] = value
+        # A Mac key that cannot sign: only the phone's can have done it.
+        reply = run("v1.2.3", "stranger")
+        assert reply.returncode == 0, reply.stderr
+        signers = tmp_path / "signers"
+        signers.write_text(line)
+        assert watch_relay._tag_verdict(str(run.origin), "v1.2.3", str(signers))[0] == "good"
+
+    def test_a_phone_no_release_trusts_yet_is_refused(self, run, phone):
+        env, public = phone
+        run.publish()
+        os.makedirs(os.path.dirname(env["TAPPROVAL_PHONE_KEY"]))
+        shutil.copy(str(public), env["TAPPROVAL_PHONE_KEY"])
+        run.env.update(env)
+        reply = run()
+        assert reply.returncode != 0
+        assert run.git("tag", "--list") == ""
+
+    def test_at_the_mac_the_macs_key_signs(self, run, phone):
+        """The phone's key counts only over the phone's own connection."""
+        env, public = phone
+        run.publish()
+        os.makedirs(os.path.dirname(env["TAPPROVAL_PHONE_KEY"]))
+        shutil.copy(str(public), env["TAPPROVAL_PHONE_KEY"])
+        run.env.update({k: v for k, v in env.items() if k != "SSH_CONNECTION"})
+        run.env.pop("SSH_CONNECTION", None)
+        reply = run()
+        assert reply.returncode == 0, reply.stderr
+        assert "iPhone" not in reply.stdout
+
+    @pytest.mark.parametrize("case", ["no face", "no key offered", "at the Mac"])
+    def test_the_trial_says_no_and_saves_nothing(self, run, phone, case):
+        env, _public = phone
+        run.publish()
+        if case == "no key offered":
+            subprocess.run(["ssh-add", "-q", "-D"], env=dict(os.environ, **env),
+                           check=True, capture_output=True)
+        if case == "at the Mac":
+            env = dict(env, SSH_CONNECTION="")
+        reply = self._trial(run, env, "\n\nn\n")
+        assert reply.returncode != 0
+        assert not os.path.exists(env["TAPPROVAL_PHONE_KEY"])
 
     @pytest.mark.parametrize("flags", [(), ("--dry-run",)])
     @pytest.mark.parametrize("change", ["a changed file", "an added file", "a missing file"])
