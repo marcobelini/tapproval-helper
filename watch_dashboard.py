@@ -3463,27 +3463,9 @@ def thread_tool_id(path):
     return (_THREAD_STATE.get(path) or {}).get("running_tool_id")
 
 
-def recent_sessions(limit=12, projects_dir=None, include_idle=False,
-                    waiting=()):
-    """The user's ACTIVE Claude Code sessions, straight from local storage.
-
-    ``include_idle`` lifts the liveness filter. The session LIST never wants
-    that — it mirrors the phone, which shows active sessions — but the
-    "start a new session where?" list does: a project you worked in
-    yesterday is exactly where you might start one today.
-
-    Claude Code keeps transcripts at ~/.claude/projects/<munged-path>/<id>.jsonl
-    — the only sanctioned way to enumerate sessions today (no remote API).
-    Only sessions with a live Claude process are returned: the phone app's
-    list shows the active sessions, and the wrist mirrors the phone —
-    never a graveyard of every transcript on disk. Newest first.
-    Never raises.
-    """
-    # Two reads of the same directory, on purpose: live_sessions() is the
-    # seam the tests patch to stage a live set, and a registry read costs
-    # about 2 ms — not worth taking that seam away.
-    live = live_sessions()
-    registry = session_registry()
+def _sessions_to_list(limit, projects_dir, include_idle, waiting, live, registry):
+    """Which transcripts recent_sessions() shows, newest first, and how far
+    each one asked to archive itself has come: ``(found, leaving)``."""
     # Only what the filter below could keep is stat-ed; the filter still
     # runs, so the answer is the same.
     found = transcripts_newest_first(
@@ -3520,84 +3502,115 @@ def recent_sessions(limit=12, projects_dir=None, include_idle=False,
     found = [f for f in found if not (f[3] in seen or seen.add(f[3]))]
     # The cap keeps the list short, never a card's session out of it.
     found = found[:limit] + [f for f in found[limit:] if f[3] in waiting]
+    return found, leaving
+
+
+def _session_row(found, waiting, live, registry, leaving, at_mac, remember):
+    """One session as the watch's list shows it; ``remember`` keeps where its
+    transcript is, for the first open of the thread."""
+    mtime, path, project, session_id = found
+    # Only the ones we actually return are worth opening.
+    cwd, opening, turns = session_meta(path)
+    # The repository, as the app names it: the registry knows where the
+    # session is now (a desktop session can move), the transcript where
+    # it began, and a worktree folds into the repository it is part of.
+    where = project_root(registry.get(session_id, {}).get("cwd") or cwd)
+    name = os.path.basename(where.rstrip("/")) if where else ""
+    if not name:
+        name = project.rstrip("-").rsplit("-", 1)[-1] or project
+    running_tasks, running_tool, github = _thread_activity(path)
+    if remember:
+        # The row's short id is what the watch opens the thread by, so
+        # that first open finds the transcript without walking every
+        # project folder — and the thread state is already warm, parsed
+        # just now for this row.
+        _remember_transcript(path)
+    wake_at = (_THREAD_STATE.get(path) or {}).get("wake_at")
+    state, reason = session_state(
+        max(0, int(time.time() - mtime)), running_tool, running_tasks,
+        card_waiting=session_id in waiting,
+        waiting_at_mac=thread_tool_id(path) in at_mac,
+        wake_at=wake_at, turn=registry.get(session_id, {}).get("turn"),
+        turn_over=thread_turn_over(path))
+    running_tasks = tasks_shown(reason, running_tasks)
+    repo = repo_slug(cwd)
+    # The app's own title wins outright — a /rename, or the title the
+    # desktop app gave it, which is what the phone shows too. Otherwise
+    # the opening ask: the phone titles a session once, from how it
+    # began, and a wrist that re-titled by the newest message showed a
+    # different name for the same session — which read as a different
+    # session.
+    named = registry.get(session_id, {}).get("name", "")
+    beside = (side_reason(registry.get(session_id), path)
+              if session_id in live else "")
+    return {
+        "title": named or derive_title(opening) or name,
+        "project": name,
+        "repo": repo,
+        "status": live.get(session_id, ""),
+        "live": session_id in live,
+        # A process on this computer holds the session open, so a
+        # message from the wrist runs beside it — a side thread the
+        # open session does not read. Said per row, by the side that
+        # knows, so a route that does reach a live session can turn it
+        # off without a new watch build.
+        "side_thread": bool(beside),
+        # And why, so the watch can say what to do about it: "plan",
+        # "bypass" or "no_inbox"; "" when the message reaches it.
+        "side_reason": beside,
+        # Asked from the wrist to archive itself, and not there yet:
+        # the watch shows the row on its way out, not as it was.
+        "archiving": leaving.get(session_id) == "archiving",
+        "path": cwd or "",
+        "session_id": session_id[:12],
+        "opening": opening or "",
+        "turns": turns,
+        "modified": int(mtime),
+        "minutes_ago": max(0, int((time.time() - mtime) / 60)),
+        # The ring's truth, same sources as the detail screen: the
+        # list must tell "working now" from "connected but quiet".
+        "active_seconds_ago": max(0, int(time.time() - mtime)),
+        "running_tool": running_tool,
+        "running_tasks": running_tasks,
+        # What is running, in Claude's own words, when anything is.
+        "running_label": ((_THREAD_STATE.get(path) or {}).get("running_label")
+                          if running_tasks else None),
+        "github": github,
+        # The state itself, decided here (session_state). A watch
+        # older than this field keeps its own 20-second rule.
+        "state": state,
+        "state_reason": reason,
+        # When a scheduled session comes back, epoch seconds.
+        "wake_at": int(wake_at) if state == "scheduled" else None,
+    }
+
+
+def recent_sessions(limit=12, projects_dir=None, include_idle=False,
+                    waiting=()):
+    """The user's ACTIVE Claude Code sessions, straight from local storage.
+
+    ``include_idle`` lifts the liveness filter. The session LIST never wants
+    that — it mirrors the phone, which shows active sessions — but the
+    "start a new session where?" list does: a project you worked in
+    yesterday is exactly where you might start one today.
+
+    Claude Code keeps transcripts at ~/.claude/projects/<munged-path>/<id>.jsonl
+    — the only sanctioned way to enumerate sessions today (no remote API).
+    Only sessions with a live Claude process are returned: the phone app's
+    list shows the active sessions, and the wrist mirrors the phone —
+    never a graveyard of every transcript on disk. Newest first.
+    Never raises.
+    """
+    # Two reads of the same directory, on purpose: live_sessions() is the
+    # seam the tests patch to stage a live set, and a registry read costs
+    # about 2 ms — not worth taking that seam away.
+    live = live_sessions()
+    registry = session_registry()
+    found, leaving = _sessions_to_list(limit, projects_dir, include_idle, waiting,
+                                       live, registry)
     at_mac = prompts_at_the_mac()
-    sessions = []
-    for mtime, path, project, session_id in found:
-        # Only the ones we actually return are worth opening.
-        cwd, opening, turns = session_meta(path)
-        # The repository, as the app names it: the registry knows where the
-        # session is now (a desktop session can move), the transcript where
-        # it began, and a worktree folds into the repository it is part of.
-        where = project_root(registry.get(session_id, {}).get("cwd") or cwd)
-        name = os.path.basename(where.rstrip("/")) if where else ""
-        if not name:
-            name = project.rstrip("-").rsplit("-", 1)[-1] or project
-        running_tasks, running_tool, github = _thread_activity(path)
-        if projects_dir is None:
-            # The row's short id is what the watch opens the thread by, so
-            # that first open finds the transcript without walking every
-            # project folder — and the thread state is already warm, parsed
-            # just now for this row.
-            _remember_transcript(path)
-        wake_at = (_THREAD_STATE.get(path) or {}).get("wake_at")
-        state, reason = session_state(
-            max(0, int(time.time() - mtime)), running_tool, running_tasks,
-            card_waiting=session_id in waiting,
-            waiting_at_mac=thread_tool_id(path) in at_mac,
-            wake_at=wake_at, turn=registry.get(session_id, {}).get("turn"),
-            turn_over=thread_turn_over(path))
-        running_tasks = tasks_shown(reason, running_tasks)
-        repo = repo_slug(cwd)
-        # The app's own title wins outright — a /rename, or the title the
-        # desktop app gave it, which is what the phone shows too. Otherwise
-        # the opening ask: the phone titles a session once, from how it
-        # began, and a wrist that re-titled by the newest message showed a
-        # different name for the same session — which read as a different
-        # session.
-        named = registry.get(session_id, {}).get("name", "")
-        beside = (side_reason(registry.get(session_id), path)
-                  if session_id in live else "")
-        sessions.append({
-            "title": named or derive_title(opening) or name,
-            "project": name,
-            "repo": repo,
-            "status": live.get(session_id, ""),
-            "live": session_id in live,
-            # A process on this computer holds the session open, so a
-            # message from the wrist runs beside it — a side thread the
-            # open session does not read. Said per row, by the side that
-            # knows, so a route that does reach a live session can turn it
-            # off without a new watch build.
-            "side_thread": bool(beside),
-            # And why, so the watch can say what to do about it: "plan",
-            # "bypass" or "no_inbox"; "" when the message reaches it.
-            "side_reason": beside,
-            # Asked from the wrist to archive itself, and not there yet:
-            # the watch shows the row on its way out, not as it was.
-            "archiving": leaving.get(session_id) == "archiving",
-            "path": cwd or "",
-            "session_id": session_id[:12],
-            "opening": opening or "",
-            "turns": turns,
-            "modified": int(mtime),
-            "minutes_ago": max(0, int((time.time() - mtime) / 60)),
-            # The ring's truth, same sources as the detail screen: the
-            # list must tell "working now" from "connected but quiet".
-            "active_seconds_ago": max(0, int(time.time() - mtime)),
-            "running_tool": running_tool,
-            "running_tasks": running_tasks,
-            # What is running, in Claude's own words, when anything is.
-            "running_label": ((_THREAD_STATE.get(path) or {}).get("running_label")
-                              if running_tasks else None),
-            "github": github,
-            # The state itself, decided here (session_state). A watch
-            # older than this field keeps its own 20-second rule.
-            "state": state,
-            "state_reason": reason,
-            # When a scheduled session comes back, epoch seconds.
-            "wake_at": int(wake_at) if state == "scheduled" else None,
-        })
-    return sessions
+    return [_session_row(f, waiting, live, registry, leaving, at_mac,
+                         remember=projects_dir is None) for f in found]
 
 
 def active_sessions(limit=12, projects_dir=None, waiting=(), codex_rows=None):

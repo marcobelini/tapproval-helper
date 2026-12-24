@@ -49,7 +49,7 @@ SEND_TIMEOUT = 5.0               # the process is usually dying; do not hang it
 
 # In ~/.tapproval/data since 1.1.60; the relay moves the old loose
 # ~/.tapproval-crashes.jsonl there once, and until it has, that is used.
-# (watch_relay.home_file says the same; this file must stand alone.)
+# (relay_state.home_file says the same; this file must stand alone.)
 _NEW_CRASH_LOG = os.path.expanduser("~/.tapproval/data/crashes.jsonl")
 _OLD_CRASH_LOG = os.path.expanduser("~/.tapproval-crashes.jsonl")
 

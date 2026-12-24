@@ -10,19 +10,21 @@ from tests_common import *
 
 class TestModuleCachesStartEmpty:
     def test_every_cache_is_found_and_emptied(self, monkeypatch):
-        names = set(_module_caches(watch_relay)) | set(_module_caches(watch_dashboard))
+        names = set().union(*map(_module_caches, CACHED_MODULES))
+        for module in (relay_state, relay_tunnel):
+            assert not _module_caches(module), "%s: add it to CACHED_MODULES" % module.__name__
         assert {"_SKILLS_CACHE", "_TAILSCALE_CACHE", "_RECAP_CACHE", "_META_CACHE",
                 "_ORIGIN_CACHE", "_AT_MAC_CACHE", "_AUDIT_PATH_MEMO"} <= names
         # Fill every one, as an earlier test would, then reset as the
         # fixture does before the next test.
-        for module in (watch_relay, watch_dashboard):
+        for module in CACHED_MODULES:
             for name, value in _module_caches(module).items():
                 if isinstance(value, dict):
                     value["left over"] = "by an earlier test"
                 else:
                     monkeypatch.setattr(module, name, ("left", "over"))
         _reset_module_caches(monkeypatch)
-        for module in (watch_relay, watch_dashboard):
+        for module in CACHED_MODULES:
             for name, value in _module_caches(module).items():
                 assert not any(v is not None for v in (value.values() if isinstance(value, dict)
                                                         else value)), name
@@ -34,6 +36,24 @@ class TestModuleCachesStartEmpty:
         fake._ODD_CACHE = ["a list"]
         with pytest.raises(TypeError, match="_ODD_CACHE"):
             _reset_module_caches(monkeypatch, modules=(fake,))
+
+
+class TestTheFakeMacIsDated:
+    """#917: an assumption nobody re-checks is how a fake keeps a suite green
+    after the real thing changed."""
+
+    def test_every_quirk_has_a_day_somebody_saw_it(self):
+        import datetime
+        for name, (_said, meaning, seen) in MAC_QUIRKS.items():
+            assert datetime.date.fromisoformat(seen) <= datetime.date.today(), name
+            assert meaning.endswith("."), "%s: say what it means, in a sentence" % name
+
+    def test_every_quirk_is_one_the_fake_reads(self):
+        import inspect
+        source = inspect.getsource(_FakeMac)
+        for name, (said, _meaning, _seen) in MAC_QUIRKS.items():
+            assert 'mac_quirk("%s")' % name in source, "%s: named and read nowhere" % name
+            assert len(said) < 10 or said not in source, "%s is spelled out beside the table" % name
 
 
 class TestInstaller:
@@ -1174,8 +1194,8 @@ class TestAnUpdateKeepsTheAwayAddress:
 
     @pytest.fixture(autouse=True)
     def _state(self, monkeypatch):
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", None)
-        monkeypatch.setattr(watch_relay, "TUNNEL_PROBE_GAP", 0)
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", None)
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_PROBE_GAP", 0)
         watch_relay.clear_condition("tunnel")
         yield
         watch_relay.clear_condition("tunnel")
@@ -1183,26 +1203,26 @@ class TestAnUpdateKeepsTheAwayAddress:
     def test_the_probe_waits_out_a_bad_edge(self, monkeypatch):
         replies = iter([False, False, True])
         calls = []
-        monkeypatch.setattr(watch_relay, "_tunnel_answers",
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers",
                             lambda url, token: calls.append(url) or next(replies))
-        assert watch_relay._tunnel_answers_soon(self.URL, "tok", tries=5)
+        assert relay_tunnel._tunnel_answers_soon(self.URL, "tok", tries=5)
         assert len(calls) == 3, "stops at the first real answer"
 
     def test_the_probe_gives_up_after_its_tries(self, monkeypatch):
         calls = []
-        monkeypatch.setattr(watch_relay, "_tunnel_answers",
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers",
                             lambda url, token: calls.append(url) or False)
-        assert not watch_relay._tunnel_answers_soon(self.URL, "tok", tries=4)
+        assert not relay_tunnel._tunnel_answers_soon(self.URL, "tok", tries=4)
         assert len(calls) == 4
 
     def test_adoption_survives_one_bad_reply(self, monkeypatch):
         replies = iter([False, True])
-        monkeypatch.setattr(watch_relay, "_cloudflared", lambda: "/usr/bin/true")
-        monkeypatch.setattr(watch_relay, "_adoptable_tunnel",
+        monkeypatch.setattr(relay_tunnel, "_cloudflared", lambda: "/usr/bin/true")
+        monkeypatch.setattr(relay_tunnel, "_adoptable_tunnel",
                             lambda port: {"pid": 4242, "url": self.URL, "port": port})
-        monkeypatch.setattr(watch_relay, "_tunnel_answers",
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers",
                             lambda url, token: next(replies))
-        monkeypatch.setattr(watch_relay, "_reap_stale_tunnels",
+        monkeypatch.setattr(relay_tunnel, "_reap_stale_tunnels",
                             lambda port, keep=None: None)
 
         def no_new_tunnel(*a, **k):
@@ -1210,22 +1230,22 @@ class TestAnUpdateKeepsTheAwayAddress:
         monkeypatch.setattr(watch_relay.subprocess, "Popen", no_new_tunnel)
         handle = watch_relay.start_tunnel(8978, "tok")
         assert handle.pid == 4242
-        assert watch_relay.TUNNEL_URL == self.URL + "/t/tok"
+        assert relay_tunnel.TUNNEL_URL == self.URL + "/t/tok"
 
     def test_a_changed_address_is_said_not_silent(self, monkeypatch):
-        monkeypatch.setattr(watch_relay, "_cloudflared", lambda: "/usr/bin/true")
-        monkeypatch.setattr(watch_relay, "_adoptable_tunnel",
+        monkeypatch.setattr(relay_tunnel, "_cloudflared", lambda: "/usr/bin/true")
+        monkeypatch.setattr(relay_tunnel, "_adoptable_tunnel",
                             lambda port: {"pid": 4242, "url": self.URL, "port": port})
-        monkeypatch.setattr(watch_relay, "_tunnel_answers", lambda url, token: False)
-        monkeypatch.setattr(watch_relay, "_reap_stale_tunnels",
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers", lambda url, token: False)
+        monkeypatch.setattr(relay_tunnel, "_reap_stale_tunnels",
                             lambda port, keep=None: None)
-        monkeypatch.setattr(watch_relay, "_remember_tunnel", lambda *a: None)
+        monkeypatch.setattr(relay_tunnel, "_remember_tunnel", lambda *a: None)
         fresh = "https://new-words-here.trycloudflare.com"
 
         _fake_cloudflared(monkeypatch, fresh)
         watch_relay.start_tunnel(8978, "tok")
-        _wait_until(lambda: watch_relay.TUNNEL_URL, what="the tunnel address")
-        assert watch_relay.TUNNEL_URL == fresh + "/t/tok"
+        _wait_until(lambda: relay_tunnel.TUNNEL_URL, what="the tunnel address")
+        assert relay_tunnel.TUNNEL_URL == fresh + "/t/tok"
         said = [c["detail"] for c in watch_relay.conditions() if c["key"] == "tunnel"]
         assert said and "changed" in said[0] and "icloud" in said[0].lower(), said
         # Nothing is asked of the person: iCloud carries the new address.
@@ -1236,11 +1256,11 @@ class TestAnUpdateKeepsTheAwayAddress:
         """Its stderr was a pipe into the relay: when the relay exited,
         cloudflared's next log line killed it. It now writes to its own
         file, in its own session, so the next relay can adopt it."""
-        monkeypatch.setattr(watch_relay, "_cloudflared", lambda: "/usr/bin/true")
-        monkeypatch.setattr(watch_relay, "_adoptable_tunnel", lambda port: None)
-        monkeypatch.setattr(watch_relay, "_reap_stale_tunnels",
+        monkeypatch.setattr(relay_tunnel, "_cloudflared", lambda: "/usr/bin/true")
+        monkeypatch.setattr(relay_tunnel, "_adoptable_tunnel", lambda port: None)
+        monkeypatch.setattr(relay_tunnel, "_reap_stale_tunnels",
                             lambda port, keep=None: None)
-        monkeypatch.setattr(watch_relay, "_remember_tunnel", lambda *a: None)
+        monkeypatch.setattr(relay_tunnel, "_remember_tunnel", lambda *a: None)
         calls = []
         _fake_cloudflared(monkeypatch, "https://own-file.trycloudflare.com", calls)
         watch_relay.start_tunnel(8978, "tok")
@@ -1251,16 +1271,16 @@ class TestAnUpdateKeepsTheAwayAddress:
             assert started.get("start_new_session") is True
         assert started.get("stderr") is not watch_relay.subprocess.PIPE
         assert started.get("stdout") is not watch_relay.subprocess.PIPE
-        assert _owner_only(watch_relay.TUNNEL_LOG)
+        assert _owner_only(relay_tunnel.TUNNEL_LOG)
 
     def test_a_healthy_check_clears_the_notice(self, monkeypatch):
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", self.URL + "/t/tok")
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", self.URL + "/t/tok")
         watch_relay.note_condition("tunnel", "The away address changed.")
-        monkeypatch.setattr(watch_relay, "_pid_alive", lambda pid: True)
-        monkeypatch.setattr(watch_relay, "_tunnel_answers", lambda url, token: True)
-        watch_relay.watch_tunnel(watch_relay._AdoptedTunnel(4242), 8978, "tok",
+        monkeypatch.setattr(relay_tunnel, "_pid_alive", lambda pid: True)
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers", lambda url, token: True)
+        watch_relay.watch_tunnel(relay_tunnel._AdoptedTunnel(4242), 8978, "tok",
                                  sleep=lambda s: None,
-                                 checks=watch_relay.TUNNEL_PROBE_EVERY)
+                                 checks=relay_tunnel.TUNNEL_PROBE_EVERY)
         assert not [c for c in watch_relay.conditions() if c["key"] == "tunnel"]
 
 
@@ -1577,9 +1597,9 @@ class TestTheHelperKeepsItsFilesInOneFolder:
         os.makedirs(watch_relay.LEGACY_HOME, exist_ok=True)
         before = _RealAuth(path=old)
         token = before.issue_device("watch-1")
-        assert watch_relay.home_file("data", "auth.json", ".tapproval-auth.json") == old
+        assert relay_state.home_file("data", "auth.json", ".tapproval-auth.json") == old
         assert watch_relay.move_loose_files() == ["auth.json"]
-        where = watch_relay.home_file("data", "auth.json", ".tapproval-auth.json")
+        where = relay_state.home_file("data", "auth.json", ".tapproval-auth.json")
         assert where == os.path.join(watch_relay.TAPPROVAL_DIR, "data", "auth.json")
         assert _owner_only(where)
         after = _RealAuth(path=where)
@@ -1624,8 +1644,10 @@ class TestTheHelperKeepsItsFilesInOneFolder:
         the same recipe the import used, and keeps a path a variable chose."""
         names = ("AUTH_FILE", "PID_FILE", "RELAY_LOG", "SAY_LOG", "_UPDATE_STAMP",
                  "TUNNEL_STATE", "TUNNEL_LOG")
+        def home(name):
+            return relay_tunnel if name.startswith("TUNNEL_") else watch_relay
         for name in names:                      # put back whatever this test sets
-            monkeypatch.setattr(watch_relay, name, getattr(watch_relay, name))
+            monkeypatch.setattr(home(name), name, getattr(home(name), name))
         monkeypatch.setattr(crash_report, "CRASH_LOG", crash_report.CRASH_LOG)
         monkeypatch.setenv("TAPPROVAL_PID_FILE", "/chosen/relay.pid")
         monkeypatch.delenv("TAPPROVAL_UPDATE_STAMP", raising=False)
@@ -1635,7 +1657,7 @@ class TestTheHelperKeepsItsFilesInOneFolder:
         watch_relay._use_moved_files()
         data = os.path.join(watch_relay.TAPPROVAL_DIR, "data")
         logs = os.path.join(watch_relay.TAPPROVAL_DIR, "logs")
-        assert {name: getattr(watch_relay, name) for name in names} == {
+        assert {name: getattr(home(name), name) for name in names} == {
             "AUTH_FILE": os.path.join(data, "auth.json"),
             "PID_FILE": "/chosen/relay.pid",
             "RELAY_LOG": os.path.join(logs, "relay.log"),
@@ -1647,7 +1669,7 @@ class TestTheHelperKeepsItsFilesInOneFolder:
         assert crash_report.CRASH_LOG == os.path.join(data, "crashes.jsonl")
 
     def test_a_new_install_starts_in_the_new_place(self):
-        assert watch_relay.home_file("logs", "relay.log", ".tapproval-relay.log") == \
+        assert relay_state.home_file("logs", "relay.log", ".tapproval-relay.log") == \
             os.path.join(watch_relay.TAPPROVAL_DIR, "logs", "relay.log")
 
     def test_a_relay_that_loses_the_port_moves_nothing(self, tmp_path, monkeypatch):
@@ -1684,8 +1706,10 @@ class TestTheHelperKeepsItsFilesInOneFolder:
         monkeypatch.delenv("TAPPROVAL_PID_FILE", raising=False)
         monkeypatch.delenv("TAPPROVAL_TUNNEL_STATE", raising=False)
         monkeypatch.delenv("TAPPROVAL_UPDATE_STAMP", raising=False)
-        for name in ("PID_FILE", "RELAY_LOG", "SAY_LOG", "_UPDATE_STAMP", "TUNNEL_STATE", "TUNNEL_LOG"):
+        for name in ("PID_FILE", "RELAY_LOG", "SAY_LOG", "_UPDATE_STAMP"):
             monkeypatch.setattr(watch_relay, name, getattr(watch_relay, name))  # put back after
+        for name in ("TUNNEL_STATE", "TUNNEL_LOG"):
+            monkeypatch.setattr(relay_tunnel, name, getattr(relay_tunnel, name))
 
         class Server:
             def serve_forever(self):
@@ -1699,7 +1723,7 @@ class TestTheHelperKeepsItsFilesInOneFolder:
         assert watch_relay.main(["--host", "127.0.0.1", "--port", "1", "--no-bonjour"]) == 0
         new_key = os.path.join(watch_relay.TAPPROVAL_DIR, "data", "auth.json")
         assert auth.path == new_key == watch_relay.AUTH_FILE
-        assert watch_relay.TUNNEL_STATE == os.path.join(watch_relay.TAPPROVAL_DIR, "data", "tunnel.json")
+        assert relay_tunnel.TUNNEL_STATE == os.path.join(watch_relay.TAPPROVAL_DIR, "data", "tunnel.json")
         assert not os.path.exists(old_key)
         auth.issue_device("watch-2")                    # a pairing after the move
         assert {d.get("id") for d in _RealAuth(path=new_key).devices} >= {"watch-1", "watch-2"}
@@ -2128,7 +2152,7 @@ class TestTunnelBinaryLookup:
         fake.write_text("#!/bin/sh\n", encoding="utf-8")
         fake.chmod(0o755)
         monkeypatch.setenv("PATH", str(tmp_path))
-        assert os.path.normcase(watch_relay._cloudflared()) == os.path.normcase(str(fake))
+        assert os.path.normcase(relay_tunnel._cloudflared()) == os.path.normcase(str(fake))
 
     def test_found_where_homebrew_puts_it_when_path_is_bare(
             self, monkeypatch, tmp_path):
@@ -2136,14 +2160,14 @@ class TestTunnelBinaryLookup:
         fake.write_text("#!/bin/sh\n", encoding="utf-8")
         fake.chmod(0o755)
         monkeypatch.setenv("PATH", "/nonexistent")
-        monkeypatch.setattr(watch_relay, "_TUNNEL_PATHS", (str(fake),))
-        assert watch_relay._cloudflared() == str(fake)
+        monkeypatch.setattr(relay_tunnel, "_TUNNEL_PATHS", (str(fake),))
+        assert relay_tunnel._cloudflared() == str(fake)
 
     def test_none_when_genuinely_absent(self, monkeypatch):
         monkeypatch.setenv("PATH", "/nonexistent")
-        monkeypatch.setattr(watch_relay, "_TUNNEL_PATHS",
+        monkeypatch.setattr(relay_tunnel, "_TUNNEL_PATHS",
                             ("/nonexistent/cloudflared",))
-        assert watch_relay._cloudflared() is None
+        assert relay_tunnel._cloudflared() is None
 
 
 class TestHelperKeepsItselfCurrent:
@@ -4852,14 +4876,14 @@ class TestReview20261122HelperLows:
     # L4 -------------------------------------------------------------------
     def test_the_travel_address_record_survives_a_failed_write(self, tmp_path, monkeypatch):
         path = tmp_path / "tunnel.json"
-        watch_relay._remember_tunnel(41, "https://a.example.test", 8977, path=str(path))
+        relay_tunnel._remember_tunnel(41, "https://a.example.test", 8977, path=str(path))
         before = path.read_text()
 
         def broken(*_args, **_kwargs):
             raise OSError("disk full")
         monkeypatch.setattr(watch_relay.json, "dump", broken)
         monkeypatch.setattr(watch_relay.json, "dumps", broken)
-        watch_relay._remember_tunnel(42, "https://b.example.test", 8977, path=str(path))
+        relay_tunnel._remember_tunnel(42, "https://b.example.test", 8977, path=str(path))
         monkeypatch.undo()
         assert path.read_text() == before, "a failed write emptied the travel address"
         assert not [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")], \
@@ -4871,8 +4895,8 @@ class TestReview20261122HelperLows:
         lost at the next restart had nothing to explain it."""
         def broken(*_args, **_kwargs):
             raise OSError("disk full")
-        monkeypatch.setattr(watch_relay, "_write_private_atomic", broken)
-        watch_relay._remember_tunnel(43, "https://c.example.test", 8977,
+        monkeypatch.setattr(relay_tunnel, "_write_private_atomic", broken)
+        relay_tunnel._remember_tunnel(43, "https://c.example.test", 8977,
                                      path=str(tmp_path / "tunnel.json"))
         said = capsys.readouterr().err
         assert "travel address" in said and "disk full" in said, said
@@ -4909,8 +4933,8 @@ class TestReview20261122HelperLows:
             return real_replace(src, dst)
         watch_relay.os.replace = spying
         try:
-            watch_relay._write_private_atomic(str(path), "one")
-            watch_relay._write_private_atomic(str(path), "two")
+            relay_state._write_private_atomic(str(path), "one")
+            relay_state._write_private_atomic(str(path), "two")
         finally:
             watch_relay.os.replace = real_replace
         assert path.read_text() == "two"

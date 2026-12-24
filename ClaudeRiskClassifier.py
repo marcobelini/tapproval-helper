@@ -146,7 +146,7 @@ RELAY_PORT = 8977
 # review, S1). CLAUDE_RISK_AUTH_FILE points an isolated relay's hook at
 # that relay's own file. It lives in ~/.tapproval/data since 1.1.60; the
 # relay moves the old ~/.tapproval-auth.json there once the Mac bridge can
-# read it, and until then the old place is the file (watch_relay.home_file).
+# read it, and until then the old place is the file (relay_state.home_file).
 AUTH_FILE = wire.home_file("data", "auth.json", ".tapproval-auth.json",
                            os.path.expanduser("~/.tapproval"), os.path.expanduser("~"))
 
