@@ -119,7 +119,7 @@ class TestRelayTunnelToken:
 
 class TestRelayTunnelDiscovery:
     def test_lan_listener_serves_tunnel_url(self, fresh_auth):
-        watch_relay.TUNNEL_URL = "https://example.trycloudflare.com/t/tok"
+        relay_tunnel.TUNNEL_URL = "https://example.trycloudflare.com/t/tok"
         try:
             server, _ = watch_relay.serve(port=0, auth=fresh_auth)
             _serve(server)
@@ -129,7 +129,7 @@ class TestRelayTunnelDiscovery:
             server.shutdown()
             server.server_close()
         finally:
-            watch_relay.TUNNEL_URL = None
+            relay_tunnel.TUNNEL_URL = None
 
     def test_the_encrypted_listener_names_the_plain_port_for_the_tailnet(self, fresh_auth, monkeypatch):
         """Over TLS /tunnel named the tailnet address with the encrypted
@@ -287,7 +287,7 @@ class TestAStaleTapLands:
             if args and str(args[0]).startswith("relay: left"):
                 seen.append((queue.left_because("0123456789ab"),
                              "0123456789ab" in [c.get("id") for c in queue.pending()]))
-        monkeypatch.setattr(watch_relay, "print", said, raising=False)
+        monkeypatch.setattr(relay_state, "print", said, raising=False)
         self._queued(queue, dict(self.CARD, post_id="0123456789ab"), wait=30)
         _wait_until(queue.pending, what="the card")
         assert queue.decide("0123456789ab", "allow") is True
@@ -843,18 +843,18 @@ class TestTheAwayAddressIsWatched:
 
     @pytest.fixture(autouse=True)
     def _state(self, monkeypatch):
-        monkeypatch.setattr(watch_relay, "TUNNEL_PROBE_GAP", 0)
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", self.URL + "/t/tok")
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_PROBE_GAP", 0)
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", self.URL + "/t/tok")
         watch_relay.clear_condition("tunnel")
         self.restarts = []
-        self.fresh = watch_relay._AdoptedTunnel(7777)
+        self.fresh = relay_tunnel._AdoptedTunnel(7777)
 
         def restart(port, token):
             self.restarts.append((port, token))
             # What start_tunnel does on the way up: the condition waits for
             # the new address to be announced, and is cleared then.
             return self.fresh
-        monkeypatch.setattr(watch_relay, "start_tunnel", restart)
+        monkeypatch.setattr(relay_tunnel, "start_tunnel", restart)
         self.slept = []
         yield
         watch_relay.clear_condition("tunnel")
@@ -867,10 +867,10 @@ class TestTheAwayAddressIsWatched:
         return [c["detail"] for c in watch_relay.conditions() if c["key"] == "tunnel"]
 
     def test_a_tunnel_that_exits_is_reopened_and_says_so(self, monkeypatch):
-        monkeypatch.setattr(watch_relay, "_pid_alive", lambda pid: pid == 7777)
-        self._watch(watch_relay._AdoptedTunnel(4242), checks=1)
+        monkeypatch.setattr(relay_tunnel, "_pid_alive", lambda pid: pid == 7777)
+        self._watch(relay_tunnel._AdoptedTunnel(4242), checks=1)
         assert self.restarts == [(8978, "tok")]
-        assert watch_relay.TUNNEL_URL is None, "a dead address is not handed out"
+        assert relay_tunnel.TUNNEL_URL is None, "a dead address is not handed out"
         said = self._said()
         assert said and "away" in said[0].lower() and "icloud" in said[0].lower(), said
         assert [c["tone"] for c in watch_relay.conditions()
@@ -881,7 +881,7 @@ class TestTheAwayAddressIsWatched:
         returned None and nothing looked again: the wrist said "Install
         it", the owner did, and the away route stayed off until the relay
         next restarted, which can be weeks."""
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", None)
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", None)
         self._watch(None, checks=1)
         assert self.restarts == [(8978, "tok")], "it looks again by itself"
 
@@ -889,10 +889,10 @@ class TestTheAwayAddressIsWatched:
         """Nothing stopped: there was never a tunnel. The sentence on the
         wrist stays the one start_tunnel wrote (what to install), not
         "Answering from away stopped"."""
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", None)
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", None)
         said = "Answering from away is off: cloudflared is not installed."
         watch_relay.note_condition("tunnel", said)
-        monkeypatch.setattr(watch_relay, "start_tunnel",
+        monkeypatch.setattr(relay_tunnel, "start_tunnel",
                             lambda port, token: self.restarts.append(port))
         self._watch(None, checks=3)
         assert self.restarts == [8978, 8978, 8978]
@@ -908,7 +908,7 @@ class TestTheAwayAddressIsWatched:
 
     def test_the_route_is_watched_even_when_it_did_not_open(self, monkeypatch, fresh_auth):
         watched = []
-        monkeypatch.setattr(watch_relay, "_TUNNEL_HANDLER", None)
+        monkeypatch.setattr(relay_tunnel, "_TUNNEL_HANDLER", None)
         monkeypatch.setattr(watch_relay, "serve",
                             lambda *a, **k: (self._Listener(), None))
         monkeypatch.setattr(watch_relay, "start_tunnel", lambda port, token: None)
@@ -932,7 +932,7 @@ class TestTheAwayAddressIsWatched:
             if len(binds) < 3:
                 raise OSError(48, "Address already in use")
             return self._Listener(), None
-        monkeypatch.setattr(watch_relay, "_TUNNEL_HANDLER", None)
+        monkeypatch.setattr(relay_tunnel, "_TUNNEL_HANDLER", None)
         monkeypatch.setattr(watch_relay, "serve", serve)
         monkeypatch.setattr(watch_relay, "start_tunnel",
                             lambda port, token: started.append(port))
@@ -951,13 +951,13 @@ class TestTheAwayAddressIsWatched:
         assert self._said() == [], "and the sentence about the busy port is withdrawn"
 
     def test_a_tunnel_that_stops_answering_is_reopened(self, monkeypatch):
-        monkeypatch.setattr(watch_relay, "_pid_alive", lambda pid: True)
+        monkeypatch.setattr(relay_tunnel, "_pid_alive", lambda pid: True)
         asked = []
-        monkeypatch.setattr(watch_relay, "_tunnel_answers",
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers",
                             lambda url, token: asked.append(url) or False)
-        self._watch(watch_relay._AdoptedTunnel(4242),
-                    checks=watch_relay.TUNNEL_PROBE_EVERY)
-        assert asked == [self.URL] * watch_relay.TUNNEL_WATCH_TRIES, \
+        self._watch(relay_tunnel._AdoptedTunnel(4242),
+                    checks=relay_tunnel.TUNNEL_PROBE_EVERY)
+        assert asked == [self.URL] * relay_tunnel.TUNNEL_WATCH_TRIES, \
             "asked through the public address, a few times before giving up"
         assert self.restarts == [(8978, "tok")]
         assert self._said()
@@ -965,11 +965,11 @@ class TestTheAwayAddressIsWatched:
     def test_a_tunnel_that_never_names_its_address_is_reopened(self, monkeypatch):
         """Alive with no address used to count as "still announcing" for as
         long as it ran, and the travel route stayed off (2026-10-05)."""
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", None)
-        monkeypatch.setattr(watch_relay, "_pid_alive", lambda pid: True)
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", None)
+        monkeypatch.setattr(relay_tunnel, "_pid_alive", lambda pid: True)
         stopped = []
-        monkeypatch.setattr(watch_relay, "_stop_tunnel", lambda handle: stopped.append(handle))
-        stuck = watch_relay._AdoptedTunnel(4242)
+        monkeypatch.setattr(relay_tunnel, "_stop_tunnel", lambda handle: stopped.append(handle))
+        stuck = relay_tunnel._AdoptedTunnel(4242)
         # Within the announce wait: left alone.
         self._watch(stuck, checks=2)
         assert self.restarts == [] and stopped == []
@@ -983,37 +983,37 @@ class TestTheAwayAddressIsWatched:
         one it started with, judged the healthy tunnel dead on the old
         path, and reopened it every few minutes under the retired secret
         (2026-09-30 review)."""
-        monkeypatch.setattr(watch_relay, "_pid_alive", lambda pid: True)
+        monkeypatch.setattr(relay_tunnel, "_pid_alive", lambda pid: True)
         asked = []
-        monkeypatch.setattr(watch_relay, "_tunnel_answers",
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers",
                             lambda url, token: asked.append(token) or token == "new")
 
         class Rotated:
             required_token = "new"
-        monkeypatch.setattr(watch_relay, "_TUNNEL_HANDLER", Rotated)
-        self._watch(watch_relay._AdoptedTunnel(4242),
-                    checks=watch_relay.TUNNEL_PROBE_EVERY)
+        monkeypatch.setattr(relay_tunnel, "_TUNNEL_HANDLER", Rotated)
+        self._watch(relay_tunnel._AdoptedTunnel(4242),
+                    checks=relay_tunnel.TUNNEL_PROBE_EVERY)
         assert asked == ["new"]
         assert self.restarts == []
 
     def test_a_reopening_after_rotation_uses_the_new_secret(self, monkeypatch):
-        monkeypatch.setattr(watch_relay, "_pid_alive", lambda pid: pid == 7777)
+        monkeypatch.setattr(relay_tunnel, "_pid_alive", lambda pid: pid == 7777)
 
         class Rotated:
             required_token = "new"
-        monkeypatch.setattr(watch_relay, "_TUNNEL_HANDLER", Rotated)
-        self._watch(watch_relay._AdoptedTunnel(4242), checks=1)
+        monkeypatch.setattr(relay_tunnel, "_TUNNEL_HANDLER", Rotated)
+        self._watch(relay_tunnel._AdoptedTunnel(4242), checks=1)
         assert self.restarts == [(8978, "new")]
 
     def test_a_healthy_tunnel_is_left_alone(self, monkeypatch):
-        monkeypatch.setattr(watch_relay, "_pid_alive", lambda pid: True)
-        monkeypatch.setattr(watch_relay, "_tunnel_answers", lambda url, token: True)
-        self._watch(watch_relay._AdoptedTunnel(4242),
-                    checks=3 * watch_relay.TUNNEL_PROBE_EVERY)
+        monkeypatch.setattr(relay_tunnel, "_pid_alive", lambda pid: True)
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers", lambda url, token: True)
+        self._watch(relay_tunnel._AdoptedTunnel(4242),
+                    checks=3 * relay_tunnel.TUNNEL_PROBE_EVERY)
         assert self.restarts == []
         assert self._said() == []
-        assert watch_relay.TUNNEL_URL == self.URL + "/t/tok"
-        assert set(self.slept) == {watch_relay.TUNNEL_CHECK_EVERY}
+        assert relay_tunnel.TUNNEL_URL == self.URL + "/t/tok"
+        assert set(self.slept) == {relay_tunnel.TUNNEL_CHECK_EVERY}
 
     def test_our_own_child_is_judged_by_poll(self, monkeypatch):
         class Child:
@@ -1021,15 +1021,15 @@ class TestTheAwayAddressIsWatched:
 
             def poll(self):
                 return 1                      # exited
-        monkeypatch.setattr(watch_relay, "_pid_alive", lambda pid: True)
+        monkeypatch.setattr(relay_tunnel, "_pid_alive", lambda pid: True)
         self._watch(Child(), checks=1)
         assert self.restarts, "an exited child is dead even if its pid is reused"
 
     def test_repeated_failures_back_off(self, monkeypatch):
-        monkeypatch.setattr(watch_relay, "_pid_alive", lambda pid: False)
-        self._watch(watch_relay._AdoptedTunnel(4242), checks=6)
+        monkeypatch.setattr(relay_tunnel, "_pid_alive", lambda pid: False)
+        self._watch(relay_tunnel._AdoptedTunnel(4242), checks=6)
         assert len(self.restarts) == 6
-        assert self.slept[0] == watch_relay.TUNNEL_CHECK_EVERY
+        assert self.slept[0] == relay_tunnel.TUNNEL_CHECK_EVERY
         assert self.slept[1:] == sorted(self.slept[1:]), "waits only grow"
         assert self.slept[-1] == watch_relay.TUNNEL_BACKOFF[-1]
         assert max(self.slept) <= watch_relay.TUNNEL_BACKOFF[-1]
@@ -1052,9 +1052,9 @@ class TestTheTravelAddressSurvivesARestart:
     @pytest.fixture(autouse=True)
     def _state(self, tmp_path, monkeypatch):
         self.state = tmp_path / "tunnel.json"
-        monkeypatch.setattr(watch_relay, "TUNNEL_STATE", str(self.state))
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", None)
-        monkeypatch.setattr(watch_relay, "TUNNEL_PROBE_GAP", 0)
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_STATE", str(self.state))
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", None)
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_PROBE_GAP", 0)
         watch_relay.clear_condition("tunnel")
 
     def _remember(self, pid=4242, port=8978, url=URL):
@@ -1062,7 +1062,7 @@ class TestTheTravelAddressSurvivesARestart:
 
     def _process(self, monkeypatch, alive=True, command=None):
         import subprocess as sp
-        monkeypatch.setattr(watch_relay, "_pid_alive", lambda pid: alive)
+        monkeypatch.setattr(relay_tunnel, "_pid_alive", lambda pid: alive)
         command = command or ("/opt/homebrew/bin/cloudflared tunnel --no-autoupdate "
                               "--url http://127.0.0.1:8978")
         monkeypatch.setattr(watch_relay.subprocess, "run",
@@ -1074,7 +1074,7 @@ class TestTheTravelAddressSurvivesARestart:
     def test_a_live_tunnel_for_this_port_is_adoptable(self, monkeypatch):
         self._remember()
         self._process(monkeypatch)
-        assert watch_relay._adoptable_tunnel(8978) == {
+        assert relay_tunnel._adoptable_tunnel(8978) == {
             "pid": 4242, "url": self.URL, "port": 8978}
 
     @pytest.mark.parametrize("why", ["dead", "other-port", "not-cloudflared",
@@ -1089,27 +1089,27 @@ class TestTheTravelAddressSurvivesARestart:
             "other-port": "cloudflared tunnel --url http://127.0.0.1:9999",
             "not-cloudflared": "python3 -m http.server 8978",
         }.get(why))
-        assert watch_relay._adoptable_tunnel(8978) is None
+        assert relay_tunnel._adoptable_tunnel(8978) is None
 
     def test_a_test_relay_keeps_its_address_in_a_file_of_its_own(self, monkeypatch, tmp_path):
         """2026-12-17: a test relay on travel port 18998 shared the owner's
         home folder and wrote its address over his, so the next restart
         would have opened a new one."""
         monkeypatch.delenv("TAPPROVAL_TUNNEL_STATE", raising=False)
-        monkeypatch.setattr(watch_relay, "TUNNEL_LOG", str(tmp_path / "tunnel.log"))
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_LOG", str(tmp_path / "tunnel.log"))
         watch_relay._own_tunnel_files(watch_relay.TUNNEL_PORT)
-        assert watch_relay.TUNNEL_STATE == str(self.state), "the owner's own relay"
+        assert relay_tunnel.TUNNEL_STATE == str(self.state), "the owner's own relay"
         watch_relay._own_tunnel_files(18998)
-        assert watch_relay.TUNNEL_STATE == str(tmp_path / "tunnel-18998.json")
-        assert watch_relay.TUNNEL_LOG == str(tmp_path / "tunnel-18998.log")
+        assert relay_tunnel.TUNNEL_STATE == str(tmp_path / "tunnel-18998.json")
+        assert relay_tunnel.TUNNEL_LOG == str(tmp_path / "tunnel-18998.log")
 
     def _watched(self, monkeypatch, sleep, checks):
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", self.URL + "/t/tok")
-        monkeypatch.setattr(watch_relay, "_tunnel_alive", lambda handle: True)
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", self.URL + "/t/tok")
+        monkeypatch.setattr(relay_tunnel, "_tunnel_alive", lambda handle: True)
         probes = []
-        monkeypatch.setattr(watch_relay, "_tunnel_answers",
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers",
                             lambda url, token: probes.append(url) or True)
-        watch_relay.watch_tunnel(watch_relay._AdoptedTunnel(4242), 8978, "tok",
+        watch_relay.watch_tunnel(relay_tunnel._AdoptedTunnel(4242), 8978, "tok",
                                  sleep=sleep, checks=checks)
         return probes
 
@@ -1119,7 +1119,7 @@ class TestTheTravelAddressSurvivesARestart:
         self._process(monkeypatch)
         if stray:
             self.state.write_text(json.dumps(stray))
-        self._watched(monkeypatch, lambda _s: None, watch_relay.TUNNEL_PROBE_EVERY)
+        self._watched(monkeypatch, lambda _s: None, relay_tunnel.TUNNEL_PROBE_EVERY)
         assert json.loads(self.state.read_text()) == {
             "pid": 4242, "url": self.URL, "port": 8978}
 
@@ -1129,19 +1129,19 @@ class TestTheTravelAddressSurvivesARestart:
         watch_relay.note_condition("tunnel", "off", repair="off")
         assert watch_relay.start_repair("tunnel") == (200, {"ok": True, "status": "repairing"})
         started = time.monotonic()
-        assert self._watched(monkeypatch, watch_relay._tunnel_pause, 1) == [self.URL]
+        assert self._watched(monkeypatch, relay_tunnel._tunnel_pause, 1) == [self.URL]
         assert time.monotonic() - started < 5
         assert watch_relay.conditions() == []
         assert not watch_relay._TUNNEL_ASKED.is_set(), "one tap, one look"
 
     def test_a_restart_keeps_the_address(self, monkeypatch):
         self._remember()
-        monkeypatch.setattr(watch_relay, "_cloudflared", lambda: "/usr/bin/true")
-        monkeypatch.setattr(watch_relay, "_adoptable_tunnel",
+        monkeypatch.setattr(relay_tunnel, "_cloudflared", lambda: "/usr/bin/true")
+        monkeypatch.setattr(relay_tunnel, "_adoptable_tunnel",
                             lambda port: {"pid": 4242, "url": self.URL, "port": port})
-        monkeypatch.setattr(watch_relay, "_tunnel_answers", lambda url, token: True)
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers", lambda url, token: True)
         reaped = []
-        monkeypatch.setattr(watch_relay, "_reap_stale_tunnels",
+        monkeypatch.setattr(relay_tunnel, "_reap_stale_tunnels",
                             lambda port, keep=None: reaped.append(keep))
 
         def no_new_tunnel(*a, **k):
@@ -1149,24 +1149,24 @@ class TestTheTravelAddressSurvivesARestart:
         monkeypatch.setattr(watch_relay.subprocess, "Popen", no_new_tunnel)
         handle = watch_relay.start_tunnel(8978, "tok")
         assert handle is not None and handle.pid == 4242
-        assert watch_relay.TUNNEL_URL == self.URL + "/t/tok"
+        assert relay_tunnel.TUNNEL_URL == self.URL + "/t/tok"
         assert reaped == [4242], "orphans go, the adopted one stays"
 
     def test_a_tunnel_that_does_not_answer_is_replaced_and_remembered(self, monkeypatch):
-        monkeypatch.setattr(watch_relay, "_cloudflared", lambda: "/usr/bin/true")
-        monkeypatch.setattr(watch_relay, "_adoptable_tunnel",
+        monkeypatch.setattr(relay_tunnel, "_cloudflared", lambda: "/usr/bin/true")
+        monkeypatch.setattr(relay_tunnel, "_adoptable_tunnel",
                             lambda port: {"pid": 4242, "url": self.URL, "port": port})
-        monkeypatch.setattr(watch_relay, "_tunnel_answers", lambda url, token: False)
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers", lambda url, token: False)
         reaped = []
-        monkeypatch.setattr(watch_relay, "_reap_stale_tunnels",
+        monkeypatch.setattr(relay_tunnel, "_reap_stale_tunnels",
                             lambda port, keep=None: reaped.append(keep))
         fresh = "https://new-words-here.trycloudflare.com"
 
         _fake_cloudflared(monkeypatch, fresh)
         handle = watch_relay.start_tunnel(8978, "tok")
         assert handle.pid == 5151
-        _wait_until(lambda: watch_relay.TUNNEL_URL, what="the tunnel address")
-        assert watch_relay.TUNNEL_URL == fresh + "/t/tok"
+        _wait_until(lambda: relay_tunnel.TUNNEL_URL, what="the tunnel address")
+        assert relay_tunnel.TUNNEL_URL == fresh + "/t/tok"
         assert reaped == [None], "nothing is kept when nothing is adopted"
         saved = json.loads(self.state.read_text())
         assert saved == {"pid": 5151, "url": fresh, "port": 8978}
@@ -1177,9 +1177,9 @@ class TestTheTravelAddressSurvivesARestart:
         https://api.trycloudflare.com, and the relay took that for its own
         address: a road that leads nowhere, handed to the watch."""
         import types
-        monkeypatch.setattr(watch_relay, "_cloudflared", lambda: "/usr/bin/true")
-        monkeypatch.setattr(watch_relay, "_adoptable_tunnel", lambda port: None)
-        monkeypatch.setattr(watch_relay, "_reap_stale_tunnels", lambda port, keep=None: None)
+        monkeypatch.setattr(relay_tunnel, "_cloudflared", lambda: "/usr/bin/true")
+        monkeypatch.setattr(relay_tunnel, "_adoptable_tunnel", lambda port: None)
+        monkeypatch.setattr(relay_tunnel, "_reap_stale_tunnels", lambda port, keep=None: None)
         _fake_cloudflared(monkeypatch, 'failed: Post "https://api.trycloudflare.com/tunnel": EOF')
         started = watch_relay.subprocess.Popen
 
@@ -1188,13 +1188,13 @@ class TestTheTravelAddressSurvivesARestart:
             return types.SimpleNamespace(pid=5151, poll=lambda: 1)
         monkeypatch.setattr(watch_relay.subprocess, "Popen", exits)
         said = threading.Event()
-        monkeypatch.setattr(watch_relay, "note_condition", lambda *a, **k: said.set())
-        monkeypatch.setattr(watch_relay, "clear_condition", lambda key: said.set())
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", None)
+        monkeypatch.setattr(relay_tunnel, "note_condition", lambda *a, **k: said.set())
+        monkeypatch.setattr(relay_tunnel, "clear_condition", lambda key: said.set())
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", None)
         watch_relay.start_tunnel(8978, "tok")
         assert said.wait(10)
         time.sleep(0.2)                                # the address is set just after
-        assert watch_relay.TUNNEL_URL is None
+        assert relay_tunnel.TUNNEL_URL is None
         assert not self.state.exists()
 
     def test_a_rotation_while_the_tunnel_opens_is_in_the_address_it_announces(self, monkeypatch):
@@ -1202,20 +1202,20 @@ class TestTheTravelAddressSurvivesARestart:
         started with. A rotation during its wait found no address yet to
         rewrite, so the one handed out carried a secret the listener no
         longer answered. Rotate at the last moment before the write."""
-        monkeypatch.setattr(watch_relay, "_cloudflared", lambda: "/usr/bin/true")
-        monkeypatch.setattr(watch_relay, "_adoptable_tunnel", lambda port: None)
-        monkeypatch.setattr(watch_relay, "_reap_stale_tunnels", lambda port, keep=None: None)
+        monkeypatch.setattr(relay_tunnel, "_cloudflared", lambda: "/usr/bin/true")
+        monkeypatch.setattr(relay_tunnel, "_adoptable_tunnel", lambda port: None)
+        monkeypatch.setattr(relay_tunnel, "_reap_stale_tunnels", lambda port, keep=None: None)
 
         class Listener:
             required_token = "tok"
-        monkeypatch.setattr(watch_relay, "_TUNNEL_HANDLER", Listener)
-        monkeypatch.setattr(watch_relay, "_remember_tunnel",
+        monkeypatch.setattr(relay_tunnel, "_TUNNEL_HANDLER", Listener)
+        monkeypatch.setattr(relay_tunnel, "_remember_tunnel",
                             lambda *a, **k: watch_relay._rotate_tunnel_prefix("rotated"))
         fresh = "https://rotate-race.trycloudflare.com"
         _fake_cloudflared(monkeypatch, fresh)
         watch_relay.start_tunnel(8978, "tok")
-        _wait_until(lambda: watch_relay.TUNNEL_URL, what="the tunnel address")
-        assert watch_relay.TUNNEL_URL == fresh + "/t/rotated"
+        _wait_until(lambda: relay_tunnel.TUNNEL_URL, what="the tunnel address")
+        assert relay_tunnel.TUNNEL_URL == fresh + "/t/rotated"
         assert Listener.required_token == "rotated"
 
     def test_the_record_goes_where_the_tunnel_was_started(self, monkeypatch, tmp_path):
@@ -1230,10 +1230,10 @@ class TestTheTravelAddressSurvivesARestart:
         # What the paths are put back to: here, stand-ins for the real ones.
         home_log = tmp_path / "home.log"
         home_log.write_text("INF |  https://home-words.trycloudflare.com  |\n")
-        monkeypatch.setattr(watch_relay, "TUNNEL_LOG", str(home_log))
-        monkeypatch.setattr(watch_relay, "_cloudflared", lambda: "/usr/bin/true")
-        monkeypatch.setattr(watch_relay, "_adoptable_tunnel", lambda port: None)
-        monkeypatch.setattr(watch_relay, "_reap_stale_tunnels",
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_LOG", str(home_log))
+        monkeypatch.setattr(relay_tunnel, "_cloudflared", lambda: "/usr/bin/true")
+        monkeypatch.setattr(relay_tunnel, "_adoptable_tunnel", lambda port: None)
+        monkeypatch.setattr(relay_tunnel, "_reap_stale_tunnels",
                             lambda port, keep=None: None)
         run_state, run_log = tmp_path / "run.json", tmp_path / "run.log"
 
@@ -1244,15 +1244,15 @@ class TestTheTravelAddressSurvivesARestart:
                 return None
 
         with monkeypatch.context() as during:
-            during.setattr(watch_relay, "TUNNEL_STATE", str(run_state))
-            during.setattr(watch_relay, "TUNNEL_LOG", str(run_log))
+            during.setattr(relay_tunnel, "TUNNEL_STATE", str(run_state))
+            during.setattr(relay_tunnel, "TUNNEL_LOG", str(run_log))
             during.setattr(watch_relay.subprocess, "Popen", lambda *a, **k: Proc())
             watch_relay.start_tunnel(8978, "tok")
         # The patches are gone, as at a test's teardown; the address comes now.
         with open(run_log, "a", encoding="utf-8") as handle:
             handle.write("INF |  https://run-words.trycloudflare.com  |\n")
-        _wait_until(lambda: watch_relay.TUNNEL_URL, what="the tunnel address")
-        assert watch_relay.TUNNEL_URL == "https://run-words.trycloudflare.com/t/tok"
+        _wait_until(lambda: relay_tunnel.TUNNEL_URL, what="the tunnel address")
+        assert relay_tunnel.TUNNEL_URL == "https://run-words.trycloudflare.com/t/tok"
         assert not self.state.exists(), "the record in force afterwards is untouched"
         assert json.loads(run_state.read_text())["url"] == \
             "https://run-words.trycloudflare.com"
@@ -1282,18 +1282,18 @@ class TestTheTravelAddressSurvivesARestart:
                                              {"Content-Type": ctype}, None)
             return Reply()
         monkeypatch.setattr(watch_relay.urllib.request, "urlopen", opener)
-        assert watch_relay._tunnel_answers(self.URL, "tok") is expected
+        assert relay_tunnel._tunnel_answers(self.URL, "tok") is expected
 
     def test_an_unreachable_tunnel_does_not_answer(self, monkeypatch):
         def opener(request, timeout=None):
             raise OSError("no route")
         monkeypatch.setattr(watch_relay.urllib.request, "urlopen", opener)
-        assert watch_relay._tunnel_answers(self.URL, "tok") is False
+        assert relay_tunnel._tunnel_answers(self.URL, "tok") is False
 
     def test_nothing_reaches_stdout(self, monkeypatch, capsys):
         self._remember()
         self._process(monkeypatch)
-        watch_relay._adoptable_tunnel(8978)
+        relay_tunnel._adoptable_tunnel(8978)
         assert capsys.readouterr().out == ""
 
 
@@ -3368,7 +3368,7 @@ class TestLocalMeansLocal:
         assert auth._window_claims == 0
 
     def test_a_process_here_cannot_pair_over_the_real_wifi_address(self, fresh_auth):
-        ips = [ip for ip in watch_relay.lan_ips() if ip]
+        ips = [ip for ip in relay_network.lan_ips() if ip]
         if not ips:
             pytest.skip("no LAN address on this machine")
         watch_relay.LIMITS.reset()
@@ -3899,7 +3899,7 @@ class TestEncryptedListener:
     @pytest.fixture(autouse=True)
     def _isolate(self, tmp_path, monkeypatch):
         monkeypatch.setenv("TAPPROVAL_TLS_DIR", str(tmp_path / "tls"))
-        monkeypatch.setattr(watch_relay, "TLS_INFO", None)
+        monkeypatch.setattr(relay_network, "TLS_INFO", None)
         watch_relay.clear_condition("no_tls")
         yield
         watch_relay.clear_condition("no_tls")
@@ -4021,8 +4021,8 @@ class TestEncryptedListener:
     def test_the_pin_rides_only_proven_answers(self, monkeypatch, fresh_auth):
         cert, _ = self._identity()
         info = {"port": 8979, "sha256": watch_relay.tls_fingerprint(cert)}
-        monkeypatch.setattr(watch_relay, "TLS_INFO", info)
-        txt = watch_relay.advertise_txt(8977)
+        monkeypatch.setattr(relay_network, "TLS_INFO", info)
+        txt = relay_network.advertise_txt(8977)
         assert txt.get("tls") == "8979"
         assert info["sha256"] not in json.dumps(txt), "never in a broadcast"
         server, _ = watch_relay.serve(port=0, auth=fresh_auth)
@@ -4538,7 +4538,7 @@ class TestTheEncryptedListenerStarts:
 
     @pytest.fixture(autouse=True)
     def _isolate(self, monkeypatch):
-        monkeypatch.setattr(watch_relay, "TLS_INFO", None)
+        monkeypatch.setattr(relay_network, "TLS_INFO", None)
         watch_relay.clear_condition("no_tls")
         yield
         watch_relay.clear_condition("no_tls")
@@ -4548,14 +4548,14 @@ class TestTheEncryptedListenerStarts:
         made = []
         monkeypatch.setattr(watch_relay, "ensure_tls_identity", lambda *a, **k: made.append(1))
         assert watch_relay._start_tls(self._args(host=host), None, None) is False
-        assert made == [] and watch_relay.TLS_INFO is None
+        assert made == [] and relay_network.TLS_INFO is None
 
     def test_no_identity_means_no_listener(self, monkeypatch):
         monkeypatch.setattr(watch_relay, "ensure_tls_identity", lambda *a, **k: None)
         served = []
         monkeypatch.setattr(watch_relay, "serve_tls", lambda *a, **k: served.append(1))
         assert watch_relay._start_tls(self._args(), None, None) is False
-        assert served == [] and watch_relay.TLS_INFO is None
+        assert served == [] and relay_network.TLS_INFO is None
 
     @pytest.mark.parametrize("error", [OSError(48, "Address already in use"), ValueError("bad key")])
     def test_a_taken_port_is_said_on_the_wrist_and_costs_only_the_encryption(self, monkeypatch,
@@ -4569,7 +4569,7 @@ class TestTheEncryptedListenerStarts:
         said = {c["key"]: c for c in watch_relay.conditions()}
         assert "no_tls" in said
         assert "18443" in json.dumps(said["no_tls"]), "the wrist is told which port"
-        assert watch_relay.TLS_INFO is None, "no fingerprint for a listener that is not there"
+        assert relay_network.TLS_INFO is None, "no fingerprint for a listener that is not there"
         assert "encrypted port 18443 unavailable" in capsys.readouterr().err
 
     def test_a_running_listener_hands_out_its_port_and_fingerprint(self, monkeypatch):
@@ -4593,7 +4593,7 @@ class TestTheEncryptedListenerStarts:
         assert given["port"] == 18443 and given["cert"] == "c.pem" and given["key"] == "k.pem"
         assert given["queue"] is queue and given["auth"] is auth, "the main listener's own routes"
         assert given["plain_port"] == 18977
-        assert watch_relay.TLS_INFO == {"port": 18443, "sha256": "ab" * 32}
+        assert relay_network.TLS_INFO == {"port": 18443, "sha256": "ab" * 32}
         for _ in range(50):
             if served:
                 break
@@ -4611,12 +4611,12 @@ class TestATunnelThatDiesOnTheWayUpIsSaid:
 
     @pytest.fixture(autouse=True)
     def _state(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", None)
-        monkeypatch.setattr(watch_relay, "TUNNEL_LOG", str(tmp_path / "tunnel.log"))
-        monkeypatch.setattr(watch_relay, "TUNNEL_STATE", str(tmp_path / "tunnel.json"))
-        monkeypatch.setattr(watch_relay, "_cloudflared", lambda: "/usr/bin/true")
-        monkeypatch.setattr(watch_relay, "_adoptable_tunnel", lambda port: None)
-        monkeypatch.setattr(watch_relay, "_reap_stale_tunnels", lambda port, keep=None: None)
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", None)
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_LOG", str(tmp_path / "tunnel.log"))
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_STATE", str(tmp_path / "tunnel.json"))
+        monkeypatch.setattr(relay_tunnel, "_cloudflared", lambda: "/usr/bin/true")
+        monkeypatch.setattr(relay_tunnel, "_adoptable_tunnel", lambda port: None)
+        monkeypatch.setattr(relay_tunnel, "_reap_stale_tunnels", lambda port, keep=None: None)
         watch_relay.clear_condition("tunnel")
         yield
         watch_relay.clear_condition("tunnel")
@@ -4644,22 +4644,22 @@ class TestATunnelThatDiesOnTheWayUpIsSaid:
         said = _wait_until(self._said, what="the tunnel condition")
         assert "not working" in said[0]["detail"]
         assert "your own Wi-Fi" in said[0]["detail"]
-        assert watch_relay.TUNNEL_URL is None
+        assert relay_tunnel.TUNNEL_URL is None
         _wait_until(lambda: "tunnel did not open" in capsys.readouterr().err,
                     what="the log line")
 
     def test_one_that_never_names_an_address_is_said_when_the_wait_ends(self, monkeypatch):
-        monkeypatch.setattr(watch_relay, "TUNNEL_ANNOUNCE_WAIT", 0.3)
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_ANNOUNCE_WAIT", 0.3)
         self._start(monkeypatch, exits=False, banner="INF still starting\n")
         said = _wait_until(self._said, what="the tunnel condition")
         assert "not working" in said[0]["detail"]
-        assert watch_relay.TUNNEL_URL is None
+        assert relay_tunnel.TUNNEL_URL is None
 
     def test_one_that_names_its_address_says_nothing(self, monkeypatch):
-        monkeypatch.setattr(watch_relay, "_remember_tunnel", lambda *a: None)
+        monkeypatch.setattr(relay_tunnel, "_remember_tunnel", lambda *a: None)
         self._start(monkeypatch, exits=False,
                     banner="INF |  https://quiet-calm-sea.trycloudflare.com  |\n")
-        _wait_until(lambda: watch_relay.TUNNEL_URL, what="the tunnel address")
+        _wait_until(lambda: relay_tunnel.TUNNEL_URL, what="the tunnel address")
         assert self._said() == []
 
 

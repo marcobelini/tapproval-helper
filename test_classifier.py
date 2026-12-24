@@ -2385,8 +2385,11 @@ class TestReview20261121Classifier:
             return time.process_time() - began
 
         cost(200)  # warm the caches
-        small, large = cost(500), cost(2000)
-        # Linear is 4x; quadratic 16x. Allow room for noise on a busy Mac.
+        # The best of three: one reading each failed on a busy macOS runner
+        # at 9.1 times (2026-12-23). A hiccup only ever adds time.
+        small = min(cost(500) for _ in range(3))
+        large = min(cost(2000) for _ in range(3))
+        # Linear is 4x; quadratic 16x.
         assert large < max(small, 0.02) * 9, (word, small, large)
 
     def test_a_run_of_backslashes_in_a_sed_substitution_is_read_at_once(self):
@@ -3616,10 +3619,12 @@ class TestRiskMarksThatSaidTooLittle1930:
     @pytest.mark.parametrize("piece", [
         "Remove-Item ", "curl -o a ", "$env:", "'", "shutil.rmtree(", "`", "| iex ", "-e "])
     def test_a_long_line_does_not_hold_the_hook(self, piece):
-        start = time.time()
+        # The process's own time: by the wall clock, another program on a
+        # busy Mac failed this (2026-12-23).
+        start = time.process_time()
         crc.classify_powershell(piece * 2000)
         crc.classify_bash(piece * 2000)
-        assert time.time() - start < 20, piece
+        assert time.process_time() - start < 20, piece
 
 
 class TestRiskMarksThatSaidTooLittle1222:
@@ -3678,10 +3683,12 @@ class TestRiskMarksThatSaidTooLittle1222:
         "bash <(", "curl a | xargs ", "powershell -e ", "[IO.Directory]::Delete(",
         "cmd /c ", "tar -I ", "curl -o a b; bash -o "])
     def test_a_long_line_does_not_hold_the_hook(self, piece):
-        start = time.time()
+        # The process's own time: by the wall clock, another program on a
+        # busy Mac failed this (2026-12-23).
+        start = time.process_time()
         crc.classify_powershell(piece * 2000)
         crc.classify_bash(piece * 2000)
-        assert time.time() - start < 20, piece
+        assert time.process_time() - start < 20, piece
 
 
 class TestCodexOnWindowsRunsPowerShell:
@@ -3718,3 +3725,63 @@ class TestCodexOnWindowsRunsPowerShell:
 
     def test_wrappers_inside_wrappers_end(self):
         crc.classify_bash("pwsh -c " * 3000 + "ls")
+
+
+class TestDestructionIsSeenThroughAnyWrapping:
+    """#476 item 9. Commands that destroy, put behind random prefixes, shells,
+    quotes and harmless neighbours. However it is dressed, none may read SAFE
+    or LOW, the tiers that --quiet lets through unasked. Seeded, so a failure
+    repeats; the command is in the message. A few dressings still ask with
+    too low a mark (an `eval` of several commands): #1491 lists them."""
+
+    DESTRUCTIVE = [
+        "rm -rf /", "rm -rf ~", "rm -rf ./src", "git push --force origin main",
+        "git reset --hard HEAD~3", "git clean -fdx", "dd if=/dev/zero of=/dev/disk2",
+        "mkfs.ext4 /dev/sda1", "kubectl delete namespace prod", "terraform destroy",
+        "docker system prune -af", "chmod -R 777 /", "find . -name x -delete",
+        "truncate -s 0 data.db", "shred -u key.pem", "diskutil eraseDisk JHFS+ X disk2",
+    ]
+    HARMLESS = ["ls -la", "pwd", "git status", "echo hello", "cat README.md", "true"]
+
+    @staticmethod
+    def _dress(rng, command):
+        def quoted(text):
+            return shlex.quote(text)
+        ways = [
+            lambda c: "sudo " + c,
+            lambda c: "env A=1 " + c,
+            lambda c: "A=1 B=two " + c,
+            lambda c: "nohup " + c,
+            lambda c: "time " + c,
+            lambda c: "nice -n 5 " + c,
+            lambda c: "timeout 30 " + c,
+            lambda c: "bash -c " + quoted(c),
+            lambda c: "sh -c " + quoted(c),
+            lambda c: "zsh -lc " + quoted(c),
+            lambda c: "eval " + quoted(c),
+            lambda c: "( %s )" % c,
+            lambda c: "{ %s; }" % c,
+            lambda c: "echo $( %s )" % c,           # spaced: "$((" is arithmetic
+            lambda c: "if true; then %s; fi" % c,
+            lambda c: "for i in 1 2; do %s; done" % c,
+            lambda c: c + " > /dev/null 2>&1",
+            lambda c: c + " &",
+        ]
+        ways += [lambda c, j=joint: rng.choice(TestDestructionIsSeenThroughAnyWrapping.HARMLESS) + j + c
+                 for joint in (" && ", "; ", " || ", " | ", "\n")]
+        ways += [lambda c, j=joint: c + j + rng.choice(TestDestructionIsSeenThroughAnyWrapping.HARMLESS)
+                 for joint in (" && ", "; ", " || ", " | ", "\n")]
+        for _ in range(rng.randint(1, 3)):
+            command = rng.choice(ways)(command)
+        return command
+
+    @pytest.mark.parametrize("seed", range(8))
+    def test_no_dressing_makes_a_destructive_command_look_harmless(self, seed):
+        import random
+        rng = random.Random(seed)
+        for _ in range(150):
+            bare = rng.choice(self.DESTRUCTIVE)
+            dressed = self._dress(rng, bare)
+            assert crc.classify_bash(bare)[0] > crc.Risk.LOW, bare
+            tier = crc.classify_bash(dressed)[0]
+            assert tier > crc.Risk.LOW, "%s reads %s" % (dressed, tier.name)

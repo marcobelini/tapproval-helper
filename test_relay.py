@@ -16,12 +16,12 @@ class TestRelayBonjour:
         computer was (2026-12-17). Same facts, said by the relay."""
         said = []
         monkeypatch.setattr(watch_relay.shutil, "which", lambda _: None)
-        monkeypatch.setattr(watch_relay, "lan_ips", lambda: ["192.168.1.9"])
-        monkeypatch.setattr(watch_relay, "_computer_name", lambda: "Test PC")
+        monkeypatch.setattr(relay_network, "lan_ips", lambda: ["192.168.1.9"])
+        monkeypatch.setattr(relay_network, "_computer_name", lambda: "Test PC")
         monkeypatch.setattr(watch_relay._host, "Announcer",
                             lambda *a: said.append(a) or "an announcer")
-        assert watch_relay.advertise(8977, {"ip": "192.168.1.9", "port": "8977"}) == "an announcer"
-        assert said == [("Tapproval on Test PC", watch_relay.BONJOUR_TYPE, 8977,
+        assert relay_network.advertise(8977, {"ip": "192.168.1.9", "port": "8977"}) == "an announcer"
+        assert said == [("Tapproval on Test PC", relay_network.BONJOUR_TYPE, 8977,
                          ["ip=192.168.1.9", "port=8977"], "192.168.1.9", "Test PC")]
 
     def test_advertise_survives_spawn_failure(self, monkeypatch):
@@ -29,7 +29,7 @@ class TestRelayBonjour:
         def boom(*a, **k):
             raise OSError("nope")
         monkeypatch.setattr(watch_relay.subprocess, "Popen", boom)
-        assert watch_relay.advertise(8977) is None
+        assert relay_network.advertise(8977) is None
 
 
 class TestTheRelaysOwnAnnouncement:
@@ -240,15 +240,15 @@ class TestBonjourTXTAddresses:
     that silently fails on real hardware."""
 
     def test_txt_carries_port_always(self):
-        txt = watch_relay.advertise_txt(8977)
+        txt = relay_network.advertise_txt(8977)
         assert txt["port"] == "8977"
 
     def test_txt_never_carries_the_tunnel(self, monkeypatch):
         """The tunnel URL embeds the travel secret; a TXT record would
         hand it to every device on the network. Never broadcast."""
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL",
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL",
                             "https://x.trycloudflare.com/t/tok")
-        txt = watch_relay.advertise_txt(8977)
+        txt = relay_network.advertise_txt(8977)
         assert "tunnel" not in txt
         assert "tok" not in json.dumps(txt)
 
@@ -258,8 +258,8 @@ class TestBonjourTXTAddresses:
         monkeypatch.setattr(watch_relay.subprocess, "run",
                             lambda *a, **k: FakeRun())
         monkeypatch.setattr(watch_relay.shutil, "which", lambda _: "/usr/sbin/ipconfig")
-        assert watch_relay.lan_ips() == [] or all(
-            not ip.startswith("100.") for ip in watch_relay.lan_ips())
+        assert relay_network.lan_ips() == [] or all(
+            not ip.startswith("100.") for ip in relay_network.lan_ips())
 
 
 class TestEachRequestOnAConnectionStandsAlone:
@@ -1421,7 +1421,8 @@ class TestTwoRelaysOnePort:
                 said.append(" ".join(str(word) for word in words))
             else:
                 print(*words, **how)
-        monkeypatch.setattr(watch_relay, "print", heard, raising=False)
+        for module in (watch_relay, relay_state):       # a condition prints there
+            monkeypatch.setattr(module, "print", heard, raising=False)
         assert watch_relay._port_taken(port) == 0
         assert len(said) == 1 and "another relay already serves" in said[0], said
         assert "port" not in [c["key"] for c in watch_relay.conditions()]
@@ -1910,7 +1911,7 @@ class TestRelayRoutes:
         assert [t["text"] for t in body["turns"]] == ["r%d" % n for n in range(16, 30)]
 
     def test_the_tunnel_route_hands_over_the_away_addresses(self, relay, monkeypatch):
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", "https://t.example")
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", "https://t.example")
         base, _, auth = relay
         status, body = self._call(base + "/tunnel", token=auth.bootstrap)
         assert status == 200 and body["url"] == "https://t.example"
@@ -1931,7 +1932,7 @@ class TestRelayRoutes:
         """--status reads the travel address from /tunnel; since S2 that
         takes the key file, so the command signs with it."""
         base, _, auth = relay
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", "https://t.example")
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", "https://t.example")
         key_file = tmp_path / "auth.json"
         key_file.write_text(json.dumps({"bootstrap": auth.bootstrap}))
         monkeypatch.setattr(crc, "AUTH_FILE", str(key_file))
@@ -2811,7 +2812,7 @@ class TestTheRelayLosesNothingWhenAWriteFails:
             raise fault
         monkeypatch.setattr(watch_relay.os, "replace", replace)
         with pytest.raises(type(fault)):
-            watch_relay._write_private_atomic(str(path), "new")
+            relay_state._write_private_atomic(str(path), "new")
         assert path.read_text(encoding="utf-8") == "old"
         assert sorted(p.name for p in own.iterdir()) == ["keys.json"]
 
@@ -3119,3 +3120,79 @@ class TestTheAnnouncerWatchdogBacksOff:
     def test_nothing_left_to_watch_ends_the_loop(self, monkeypatch, end):
         slept, followed = self._run(monkeypatch, [end])
         assert slept == [5.0] and followed == []
+
+
+class TestTheCardQueueUnderLoad:
+    """#476 item 6. Dozens of cards at once, answered, retracted and expiring
+    while watches poll. Each card must end exactly once, and the hook must be
+    told what the wrist was told: no answer lost, doubled or given to
+    another card."""
+
+    CARDS = 48
+
+    @pytest.mark.parametrize("seed", [1, 2, 3, 4, 5])
+    def test_no_card_is_lost_doubled_or_answered_twice(self, seed):
+        import random
+        rng = random.Random(seed)
+        queue = watch_relay.CardQueue()
+        ids = ["%012x" % (seed * 1000 + n) for n in range(self.CARDS)]
+        plan = {card_id: rng.choice(["allow", "deny", "answer", "withdraw", "expire"])
+                for card_id in ids}
+        ended, accepted, problems = {}, {card_id: [] for card_id in ids}, []
+        noted = threading.Lock()
+        done = threading.Event()
+
+        def hook(card_id):
+            wait = 0.4 if plan[card_id] == "expire" else 30
+            result = queue.submit({"session_id": card_id, "tool": "Bash", "tier": "HIGH",
+                                   "title": "t", "post_id": card_id}, wait=wait)
+            with noted:
+                ended.setdefault(card_id, []).append(result)
+
+        def poll():
+            while not done.is_set():
+                seen = [card["id"] for card in queue.pending(from_watch=True)]
+                if len(seen) != len(set(seen)):
+                    problems.append("a card listed twice")
+                time.sleep(0.001)
+
+        def tap(order, decisions):
+            """One watch: taps each card once, as soon as it is up."""
+            for card_id in order:
+                _wait_until(lambda card_id=card_id: card_id in queue._seen, what="the card")
+                if plan[card_id] == "withdraw":
+                    queue.withdraw(card_id)
+                elif plan[card_id] != "expire":
+                    decision = decisions.get(card_id, plan[card_id])
+                    words = "words for %s" % card_id if decision == "answer" else None
+                    if queue.decide(card_id, decision, words):
+                        with noted:
+                            accepted[card_id].append((decision, words))
+
+        # Two watches in different orders, the second one often disagreeing.
+        orders = [rng.sample(ids, len(ids)) for _ in range(2)]
+        other = {card_id: rng.choice(["allow", "deny"]) for card_id in ids}
+        hooks = [threading.Thread(target=hook, args=(card_id,), daemon=True) for card_id in ids]
+        pollers = [threading.Thread(target=poll, daemon=True) for _ in range(3)]
+        taps = [threading.Thread(target=tap, args=(orders[0], {}), daemon=True),
+                threading.Thread(target=tap, args=(orders[1], other), daemon=True)]
+        for thread in pollers + hooks + taps:
+            thread.start()
+        for thread in hooks + taps:
+            thread.join(30)
+        done.set()
+        assert not any(thread.is_alive() for thread in hooks + taps), "something never ended"
+        assert not problems, problems[0]
+        assert queue.pending() == [] and queue._decisions == {}
+        for card_id in ids:
+            assert len(ended.get(card_id, [])) == 1, card_id
+            got_id, decision, words = ended[card_id][0]
+            assert got_id == card_id
+            if plan[card_id] in ("withdraw", "expire"):
+                assert (decision, words) == ("none", None), plan[card_id]
+                assert accepted[card_id] == []
+                assert queue.left_because(card_id) == (
+                    "expired" if plan[card_id] == "expire" else "answered-elsewhere")
+            else:
+                assert accepted[card_id] == [(decision, words)], "one answer, and the hook got it"
+                assert queue.left_because(card_id) == "answered-here"
