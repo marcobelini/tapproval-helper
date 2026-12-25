@@ -479,7 +479,11 @@ class TestTapprovalIsDescribedOneWay:
                                        ("WatchApp", "asc", "asc_write_meta.py")])
     def test_every_front_door_says_what_it_is(self, parts):
         text = " ".join(self._read(*parts).replace(">", " ").split())
-        assert self.IDENTITY.lower() in text.lower(), parts
+        # The store may name no other company's product (guideline 4.1), so
+        # its sentence says the kind of tool instead.
+        store = parts[-1] == "asc_write_meta.py"
+        said = "a remote control for your computer's coding agent, on your Apple Watch" if store else self.IDENTITY
+        assert said.lower() in text.lower(), parts
 
     # Not the store listing since 2026-11-18 (#1433, the owner's call): its
     # visible opening shows the waiting agent with examples instead of
@@ -1192,9 +1196,10 @@ class TestTheReleaseWritesTheWebsite:
         files = git(bare, "show", "--name-only", "--format=", "main").split()
         assert sorted(files) == ["public/sitemap.xml", "src/content/pages/privacy.ts"]
 
-    def _on_its_own(self, tmp_path, changelog_status):
+    def _on_its_own(self, tmp_path, changelog_status, since=None):
         """sync-site.sh without --rendered: it renders first. The renderers
-        are stand-ins; the changelog's ends with the status given."""
+        are stand-ins; the changelog's ends with the status given. ``since``
+        changes the checkout after its origin was made from it."""
         product, bare, env, git = self._setup(tmp_path)
         (product / "render-privacy.py").write_text(
             "open('helper/docs/privacy.html', 'w').write('<p>policy two</p>\\n')\n")
@@ -1210,9 +1215,30 @@ class TestTheReleaseWritesTheWebsite:
         (fake / "uvx").write_text("#!/bin/sh\nexit 0\n")
         (fake / "uvx").chmod(0o755)
         env = dict(env, PATH="%s:%s" % (fake, env["PATH"]))
+        git(tmp_path, "clone", "-q", "--bare", str(product), str(tmp_path / "product.git"))
+        git(product, "remote", "add", "origin", str(tmp_path / "product.git"))
+        if since:
+            since(product, git)
         done = subprocess.run([str(product / "sync-site.sh")], env=env,
                               capture_output=True, text=True, timeout=60)
         return done, bare, git
+
+    @pytest.mark.parametrize("how, says", [
+        ("edited", "not committed"), ("ahead", "not main"), ("no answer", "could not ask GitHub")])
+    def test_on_its_own_it_writes_only_from_a_clean_main(self, tmp_path, how, says):
+        """By hand from a branch, the privacy policy as it stood there went
+        to the site's main (#1491)."""
+        def since(product, git):
+            if how == "no answer":
+                git(product, "remote", "set-url", "origin", str(tmp_path / "gone.git"))
+                return
+            (product / "render-privacy.py").write_text(
+                "open('helper/docs/privacy.html', 'w').write('<p>not merged</p>\\n')\n")
+            if how == "ahead":
+                git(product, "commit", "-q", "-am", "a branch")
+        done, bare, git = self._on_its_own(tmp_path, 0, since)
+        assert done.returncode == 1 and says in done.stderr, done.stderr
+        assert git(bare, "show", "main:src/content/pages/privacy.ts") == "old\n"
 
     def test_on_its_own_a_rendered_changelog_goes(self, tmp_path):
         done, bare, git = self._on_its_own(tmp_path, 0)
@@ -1749,6 +1775,31 @@ class TestTheReleaseToolsSayWhenAStepFailed:
                 if proc.poll() is None:
                     proc.kill()
                 proc.wait()
+
+    def test_windows_says_removed_only_when_it_is(self):
+        """It deleted with every complaint silenced and then said "removed",
+        the watch's key perhaps still there (2026-12-25 review)."""
+        text = self._read("uninstall.ps1")
+        assert (text.index("Wait-Process") < text.index("Remove-Item -Recurse -Force $Dir")
+                < text.index("is not removed yet") < text.index("TAPPROVAL_BASE_REMOVED"))
+
+    @pytest.mark.skipif(os.name != "nt", reason="PowerShell, and Windows' rule about open files")
+    @pytest.mark.parametrize("held", [True, False])
+    def test_windows_looks_whether_the_folder_is_gone(self, tmp_path, held):
+        text = self._read("uninstall.ps1")
+        part = text[text.index("for ($try = 1"):text.index("Get-ChildItem -Path $HOME")]
+        folder = tmp_path / ".tapproval"
+        folder.mkdir()
+        script = tmp_path / "part.ps1"
+        script.write_text("$Dir = '%s'\n%s\nWrite-Host 'gone'\n" % (folder, part), encoding="utf-8-sig")
+        with open(str(folder / "relay.log"), "w") as log:
+            if not held:
+                log.close()
+            done = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                   "-File", str(script)], capture_output=True, timeout=60)
+        said = (done.stdout + done.stderr).decode("utf-8", "replace")
+        assert ("gone" in done.stdout.decode("utf-8", "replace")) is not held, said
+        assert ("not removed yet" in " ".join(said.split())) is held and folder.exists() is held, said
 
     @posix_scripts
     @pytest.mark.parametrize("record", ["data/tunnel.json", "legacy"])

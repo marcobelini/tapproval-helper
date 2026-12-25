@@ -102,6 +102,12 @@ def unlock(descriptor):
 
 # ---- processes ---------------------------------------------------------------
 
+#: How to read what git, claude or codex prints: they write UTF-8 on every
+#: computer. Without it Windows' own code page is used, and a letter that
+#: page lacks (a Polish L with a stroke in a home folder's name) ends the
+#: whole read.
+UTF8 = {"encoding": "utf-8", "errors": "replace"}
+
 _STILL_ACTIVE = 259
 _QUERY_LIMITED = 0x1000
 _ACCESS_DENIED = 5
@@ -308,8 +314,10 @@ def processes():
     if native_windows():
         return _windows_processes()
     try:
+        # Any program's own words are in here, in any encoding: one Linux
+        # process with a byte that is not UTF-8 raised through every caller.
         out = subprocess.run(["ps", "-axo", "pid=,uid=,command="], capture_output=True,
-                             text=True, timeout=5).stdout
+                             encoding="utf-8", errors="replace", timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
         return []
     found = []
@@ -328,7 +336,8 @@ def command_of(pid):
                      if found == int(pid)), "")
     try:
         return subprocess.run(["ps", "-o", "command=", "-p", str(int(pid))],
-                              capture_output=True, text=True, timeout=5).stdout.strip()
+                              capture_output=True, encoding="utf-8", errors="replace",
+                              timeout=5).stdout.strip()
     except (OSError, ValueError, subprocess.SubprocessError):
         return ""
 
@@ -778,7 +787,9 @@ class Announcer:
                 if self._joined and said < 2 and self._say():
                     said += 1
                 try:
-                    packet, caller = self._socket.recvfrom(9000)
+                    # As large as a packet can be: Windows raises on a longer
+                    # one, and any stranger's would end this thread.
+                    packet, caller = self._socket.recvfrom(65535)
                 except socket.timeout:
                     continue
                 except ConnectionResetError:     # Windows: an earlier answer bounced
@@ -1141,15 +1152,30 @@ def quiet_python(python):
     return quiet if os.path.exists(quiet) else python
 
 
+def batch_path(path):
+    """``path`` as it stands between double quotes in a Windows batch file.
+
+    cmd reads such a file in the computer's old code page, where the UTF-8
+    of "ø" is two other letters: with C:\\Users\\Søren written out, the
+    login file started nothing (2026-12-25 review). So the home folder is
+    left for Windows to fill in, which it does whatever the letters. A
+    folder outside it with such letters would still be misread.
+    %name% is a variable there and a lone % is dropped: one that is part
+    of the path is written twice."""
+    home = os.path.expanduser("~").rstrip("\\/")
+    under = path[len(home):]
+    if home and path[:len(home)].lower() == home.lower() and under[:1] in ("\\", "/"):
+        return "%USERPROFILE%" + under.replace("%", "%%")
+    return path.replace("%", "%%")
+
+
 def login_file_text(python, relay):
     """The login file's contents, running ``relay --ensure`` once: it starts
     the relay if none answers and exits, as the Mac's job does."""
     if is_windows():
         python = quiet_python(python)            # no console window at login
-        # In a batch file %name% is a variable and a lone % is dropped: a
-        # percent sign that is part of a path is written twice.
         return '@echo off\r\nstart "" "%s" "%s" --ensure\r\n' % (
-            python.replace("%", "%%"), relay.replace("%", "%%"))
+            batch_path(python), batch_path(relay))
     def quoted(word):
         # The Desktop Entry spec's quoting: double quotes, with \\ \" \` \$,
         # and %% for a percent sign (%f, %u and the rest are field codes).

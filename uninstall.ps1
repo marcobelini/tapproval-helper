@@ -49,6 +49,7 @@ if (Test-Path $PidFile) {
         $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $RelayPid" -ErrorAction SilentlyContinue
         if ($proc -and $proc.CommandLine -like "*watch_relay.py*") {
             Stop-Process -Id $RelayPid -Force -ErrorAction SilentlyContinue
+            Wait-Process -Id $RelayPid -Timeout 10 -ErrorAction SilentlyContinue
         }
     }
 }
@@ -58,7 +59,16 @@ Get-CimInstance Win32_Process -Filter "Name = 'cloudflared.exe'" -ErrorAction Si
     Where-Object { $_.CommandLine -like "*127.0.0.1:8978*" } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
-if (Test-Path $Dir) { Remove-Item -Recurse -Force $Dir -ErrorAction SilentlyContinue }
+# Windows deletes no file that a program still has open, so it is tried a few
+# times, and "removed" is said only once the folder is gone: the paired
+# watch's key is in it (2026-12-25 review).
+for ($try = 1; $try -le 5 -and (Test-Path $Dir); $try++) {
+    if ($try -gt 1) { Start-Sleep -Seconds 1 }
+    Remove-Item -Recurse -Force $Dir -ErrorAction SilentlyContinue
+}
+if (Test-Path $Dir) {
+    throw "Tapproval is not removed yet: a program still uses $Dir. Close Claude and Codex, then run this again."
+}
 Get-ChildItem -Path $HOME -Directory -Filter ".tapproval.superseded-*" -Force -ErrorAction SilentlyContinue |
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 Get-ChildItem -Path $HOME -Directory -Filter ".tapproval.fresh-*" -Force -ErrorAction SilentlyContinue |

@@ -183,4 +183,8 @@ if ($HadCodex -or $HadClaude) {
     Write-Host "  Claude: nothing more to do. If an open chat still asks on the computer,"
     Write-Host "     start a new one."
   }
+  if ($HadCodex -and $HadClaude) {
+    Write-Host "  On your watch, Claude Code is Agent A and Codex is Agent B. Name them"
+    Write-Host "     yourself there: Settings, Agent names."
+  }
 }

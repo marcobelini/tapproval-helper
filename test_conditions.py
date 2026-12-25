@@ -837,12 +837,12 @@ class TestTheReportingItselfIsChecked:
 
     def test_every_trouble_has_a_button_or_a_reason_it_cannot(self):
         offered = set()
-        for node in ast.walk(self._module_source("watch_relay.py")):
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                    and node.func.id == "note_condition" and node.args
-                    and isinstance(node.args[0], ast.Constant)
-                    and any(word.arg == "repair" for word in node.keywords)):
-                offered.add(node.args[0].value)
+        for tree in self._reporting_trees():
+            for node in ast.walk(tree):
+                if (self._is_note(node) and node.args
+                        and isinstance(node.args[0], ast.Constant)
+                        and any(word.arg == "repair" for word in node.keywords)):
+                    offered.add(node.args[0].value)
         assert offered == self.VOCABULARY - set(self.NO_REPAIR), (
             offered ^ (self.VOCABULARY - set(self.NO_REPAIR)))
         assert {"claude", "codex_sync", "codex_shared_service"} <= offered, "both agents"
@@ -865,13 +865,46 @@ class TestTheReportingItselfIsChecked:
             return ast.parse(handle.read())
 
     @staticmethod
-    def _note_keys(tree):
-        """Every literal key passed to note_condition() in this module."""
+    def _reporting_modules(root=_ROOT):
+        """Every file of the helper that names note_condition, found by
+        looking: parts of the relay move to files of their own (ADR-1,
+        #717), and a list kept by hand would miss the next one."""
+        found = []
+        for name in sorted(os.listdir(root)):
+            if (not name.endswith(".py") or name.endswith("_test.py")
+                    or name.startswith(("test_", "tests_", "e2e_", "conftest"))):
+                continue
+            with open(os.path.join(root, name), encoding="utf-8") as handle:
+                if "note_condition(" in handle.read():
+                    found.append(name)
+        return found
+
+    @classmethod
+    def _reporting_trees(cls):
+        return [cls._module_source(name) for name in cls._reporting_modules()]
+
+    @staticmethod
+    def _is_note(node):
+        """A call to note_condition, by its own name or through a module."""
+        return isinstance(node, ast.Call) and "note_condition" in (
+            getattr(node.func, "id", None), getattr(node.func, "attr", None))
+
+    def test_the_checks_read_every_file_that_reports(self, tmp_path):
+        """A relay part in a file of its own, and a call through the module,
+        are seen; a test that names note_condition is not the product."""
+        for name in ("relay_part.py", "test_part.py", "part_test.py"):
+            (tmp_path / name).write_text("def f():\n    state.note_condition('new', 'x')\n")
+        (tmp_path / "quiet.py").write_text("x = 1\n")
+        assert self._reporting_modules(str(tmp_path)) == ["relay_part.py"]
+        assert self._note_keys(ast.parse((tmp_path / "relay_part.py").read_text())) == {"new"}
+        assert "watch_relay.py" in self._reporting_modules()
+
+    @classmethod
+    def _note_keys(cls, tree):
+        """Every literal key passed to note_condition() in this tree."""
         keys = set()
         for node in ast.walk(tree):
-            if (isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Name)
-                    and node.func.id == "note_condition"
+            if (cls._is_note(node)
                     and node.args
                     and isinstance(node.args[0], ast.Constant)):
                 keys.add(node.args[0].value)
@@ -883,7 +916,7 @@ class TestTheReportingItselfIsChecked:
         The vocabulary above is the list the sibling class exercises one by
         one. A new note_condition() lands here first, before it can be
         believed."""
-        found = self._note_keys(self._module_source("watch_relay.py"))
+        found = set().union(*map(self._note_keys, self._reporting_trees()))
         assert found == self.VOCABULARY, (
             "condition keys in the code and keys with a test disagree: "
             "only in code %s, only in the test %s"
@@ -900,15 +933,15 @@ class TestTheReportingItselfIsChecked:
         already call note_condition, so ordinary "no match found" helpers
         are not dragged in: returning None is not a fault, but reporting
         one failure and not its neighbour is."""
-        tree = self._module_source("watch_relay.py")
         silent = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.FunctionDef):
-                continue
-            if not self._note_keys(node):
-                continue                       # not a reporting function
-            silent += ["%s:%d" % (node.name, line)
-                       for line in _unreported_none_returns(node)]
+        for name in self._reporting_modules():
+            for node in ast.walk(self._module_source(name)):
+                if not isinstance(node, ast.FunctionDef):
+                    continue
+                if not self._note_keys(node):
+                    continue                   # not a reporting function
+                silent += ["%s %s:%d" % (name, node.name, line)
+                           for line in _unreported_none_returns(node)]
         assert not silent, (
             "these return None with nothing said on the way out, in a "
             "function that reports its other failures: %s" % silent)
@@ -930,6 +963,8 @@ class TestConditionsCarryATone:
         ("update", "A newer Tapproval is waiting to take over."),
         ("tunnel", "The away address changed."),
         ("tunnel", "Answering from away stopped. Reopening it"),
+        # The watchdog tries again by itself, a few minutes later.
+        ("tunnel", "Answering from away is not working: cloudflared did not start."),
         ("bonjour", "The network announcement stopped"),
         # A tip, not a fault: the old helper keeps working, and the owner
         # releases often, so this must never look like something broke.
@@ -940,17 +975,17 @@ class TestConditionsCarryATone:
     def _calls():
         """(key, sentence opening, tone or None, line) per note_condition(),
         however each argument is passed — by position or by name."""
-        tree = TestTheReportingItselfIsChecked._module_source("watch_relay.py")
+        checks = TestTheReportingItselfIsChecked
         found = []
-        for node in ast.walk(tree):
-            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                    and node.func.id == "note_condition"):
-                continue
-            names = ("key", "detail", "tone")
-            given = {names[i]: arg for i, arg in enumerate(node.args[:len(names)])}
-            given.update({k.arg: k.value for k in node.keywords})
-            found.append(tuple(TestConditionsCarryATone._literal(given.get(name))
-                               for name in names) + (node.lineno,))
+        for tree in checks._reporting_trees():
+            for node in ast.walk(tree):
+                if not checks._is_note(node):
+                    continue
+                names = ("key", "detail", "tone")
+                given = {names[i]: arg for i, arg in enumerate(node.args[:len(names)])}
+                given.update({k.arg: k.value for k in node.keywords})
+                found.append(tuple(TestConditionsCarryATone._literal(given.get(name))
+                                   for name in names) + (node.lineno,))
         return found
 
     @staticmethod
@@ -964,9 +999,11 @@ class TestConditionsCarryATone:
     def test_the_guard_sees_every_call(self):
         """The first cut of the guard below skipped a call whose sentence
         was passed by name, so tone="in_hand" there went unseen."""
-        assert len(self._calls()) == len(re.findall(
-            r"\bnote_condition\(", open(os.path.join(_ROOT, "watch_relay.py"),
-                                         encoding="utf-8").read())) - 1   # minus the def
+        written = 0
+        for name in TestTheReportingItselfIsChecked._reporting_modules():
+            with open(os.path.join(_ROOT, name), encoding="utf-8") as handle:
+                written += len(re.findall(r"(?<!def )\bnote_condition\(", handle.read()))
+        assert len(self._calls()) == written
 
     def test_a_condition_asks_for_the_person_unless_told_otherwise(self):
         watch_relay.note_condition("port", "Another program is using the port.")
@@ -1071,9 +1108,9 @@ class TestSilentFailuresStayLoud:
         in order (None = could not start). Built by the constructor, with
         its two seams stubbed — not by __new__ and three hand-set fields,
         which is the shape the fresh_auth fixture was written to end."""
-        monkeypatch.setattr(watch_relay, "advertise_txt", lambda _port: {})
+        monkeypatch.setattr(relay_network, "advertise_txt", lambda _port: {})
         queue = [first, *replacements]
-        monkeypatch.setattr(watch_relay, "advertise",
+        monkeypatch.setattr(relay_network, "advertise",
                             lambda port, txt=None: queue.pop(0) if queue else None)
         return watch_relay._Advertiser(8977)
 
@@ -1086,7 +1123,7 @@ class TestSilentFailuresStayLoud:
         spawned = [self._Dead(), self._Alive()]
         monkeypatch.setattr(watch_relay.shutil, "which", lambda name: "/usr/bin/dns-sd")
         monkeypatch.setattr(watch_relay.subprocess, "Popen", lambda *a, **k: spawned.pop(0))
-        monkeypatch.setattr(watch_relay, "advertise_txt", lambda _port: {})
+        monkeypatch.setattr(relay_network, "advertise_txt", lambda _port: {})
         adv = watch_relay._Advertiser(8977)
         assert watch_relay.conditions() == []                  # startup: fine
         assert adv.check_once() == "restarted"
@@ -1126,7 +1163,7 @@ class TestSilentFailuresStayLoud:
     def test_an_announcer_that_cannot_be_restarted_stays_reported(self, monkeypatch):
         adv = self._advertiser(monkeypatch, self._Dead())      # no replacement at all
         # advertise() reports its own reason on that path; stand in for it.
-        monkeypatch.setattr(watch_relay, "advertise",
+        monkeypatch.setattr(relay_network, "advertise",
                             lambda port, txt=None: watch_relay.note_condition("bonjour", "no dns-sd") or None)
         assert adv.check_once() == "down"
         assert [c["key"] for c in watch_relay.conditions()] == ["bonjour"]
@@ -1139,9 +1176,9 @@ class TestSilentFailuresStayLoud:
         process it would have blamed."""
         old = self._Alive()
         adv = self._advertiser(monkeypatch, old, self._Alive())
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", "https://x.trycloudflare.com/t/tok")
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", "https://x.trycloudflare.com/t/tok")
         monkeypatch.setattr(watch_relay.time, "sleep", lambda seconds: None)
-        monkeypatch.setattr(watch_relay, "advertise_txt", lambda _port: {"ip": "10.0.0.9"})
+        monkeypatch.setattr(relay_network, "advertise_txt", lambda _port: {"ip": "10.0.0.9"})
         adv._republish()
         assert old.terminated
         assert adv.process is not old                          # the replacement, not the corpse
@@ -1158,8 +1195,8 @@ class TestSilentFailuresStayLoud:
         old, new = self._Alive(), self._Alive()
         adv = self._advertiser(monkeypatch, old, new)
         adv.txt = {"ip": "192.168.1.20", "port": "8977"}
-        monkeypatch.setattr(watch_relay, "lan_ips", lambda: ["10.0.4.7"])
-        monkeypatch.setattr(watch_relay, "advertise_txt",
+        monkeypatch.setattr(relay_network, "lan_ips", lambda: ["10.0.4.7"])
+        monkeypatch.setattr(relay_network, "advertise_txt",
                             lambda _port: {"ip": "10.0.4.7", "port": "8977"})
         assert adv.follow_address() is True
         assert old.terminated and adv.process is new
@@ -1174,7 +1211,7 @@ class TestSilentFailuresStayLoud:
         only = self._Alive()
         adv = self._advertiser(monkeypatch, only, self._Alive())
         adv.txt = {"ip": "192.168.1.20", "port": "8977"}
-        monkeypatch.setattr(watch_relay, "lan_ips", lambda: ["192.168.1.20"])
+        monkeypatch.setattr(relay_network, "lan_ips", lambda: ["192.168.1.20"])
         assert adv.follow_address() is False
         assert not only.terminated and adv.process is only
 
@@ -1184,7 +1221,7 @@ class TestSilentFailuresStayLoud:
         only = self._Alive()
         adv = self._advertiser(monkeypatch, only, self._Alive())
         adv.txt = {"ip": "192.168.1.20", "port": "8977"}
-        monkeypatch.setattr(watch_relay, "lan_ips", lambda: [])
+        monkeypatch.setattr(relay_network, "lan_ips", lambda: [])
         assert adv.follow_address() is False
         assert not only.terminated and adv.process is only
 
@@ -1192,7 +1229,7 @@ class TestSilentFailuresStayLoud:
         adv = self._advertiser(monkeypatch, self._Alive())
         adv.terminate()
         adv.process = None
-        monkeypatch.setattr(watch_relay, "lan_ips", lambda: ["10.0.4.7"])
+        monkeypatch.setattr(relay_network, "lan_ips", lambda: ["10.0.4.7"])
         assert adv.follow_address() is False and adv.process is None
 
     def test_the_watchdog_looks_at_the_address(self):
@@ -1205,7 +1242,7 @@ class TestSilentFailuresStayLoud:
         watch could lose the computer for a moment (2026-10-05 review)."""
         old = self._Alive()
         adv = self._advertiser(monkeypatch, old, self._Alive())
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", "https://x.trycloudflare.com/t/tok")
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", "https://x.trycloudflare.com/t/tok")
         monkeypatch.setattr(watch_relay.time, "sleep", lambda seconds: None)
         adv._republish()
         assert not old.terminated and adv.process is old
@@ -1219,9 +1256,9 @@ class TestSilentFailuresStayLoud:
         adv = self._advertiser(monkeypatch, self._Dead(), *dead, self._Alive(), self._Alive())
         assert adv.check_once() == "restarted"
         assert adv.check_once() == "restarted"                 # two unproven
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", "https://x.trycloudflare.com/t/tok")
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", "https://x.trycloudflare.com/t/tok")
         monkeypatch.setattr(watch_relay.time, "sleep", lambda seconds: None)
-        monkeypatch.setattr(watch_relay, "advertise_txt", lambda _port: {"ip": "10.0.0.9"})
+        monkeypatch.setattr(relay_network, "advertise_txt", lambda _port: {"ip": "10.0.0.9"})
         adv._republish()                                        # installs an _Alive
         assert [c["key"] for c in watch_relay.conditions()] == ["bonjour"]   # not yet proven
         assert adv.check_once() == "fine"
@@ -1414,7 +1451,7 @@ class TestConditionsAreSaidOutLoud:
             raise OSError("address in use")
         monkeypatch.setattr(watch_relay.shutil, "which", lambda _name: None)
         monkeypatch.setattr(watch_relay._host, "Announcer", taken)
-        assert watch_relay.advertise(8977, {}) is None
+        assert relay_network.advertise(8977, {}) is None
         (told,) = watch_relay.conditions()
         assert told["key"] == "bonjour" and "address by hand" in str(told)
 
@@ -1429,16 +1466,16 @@ class TestConditionsAreSaidOutLoud:
                             lambda name: "/usr/bin/dns-sd")
         # advertise_txt reaches for the LAN address through subprocess, and
         # a stubbed Popen would break that on the way past.
-        monkeypatch.setattr(watch_relay, "advertise_txt", lambda _port: {})
+        monkeypatch.setattr(relay_network, "advertise_txt", lambda _port: {})
         monkeypatch.setattr(watch_relay.subprocess, "Popen",
                             lambda *a, **k: "a running dns-sd")
-        assert watch_relay.advertise(8977) is not None
+        assert relay_network.advertise(8977) is not None
         assert [c["key"] for c in watch_relay.conditions()] == ["bonjour"]   # not advertise's call
         watch_relay._Advertiser(8977)
         assert watch_relay.conditions() == []
 
     def test_a_missing_tunnel_binary_is_a_condition(self, monkeypatch):
-        monkeypatch.setattr(watch_relay, "_cloudflared", lambda: None)
+        monkeypatch.setattr(relay_tunnel, "_cloudflared", lambda: None)
         assert watch_relay.start_tunnel(8978, "tok") is None
         detail = watch_relay.conditions()[0]["detail"]
         assert "cloudflared" in detail

@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -124,12 +125,24 @@ def decide(base, token, card_id, decision):
 
 
 def wait_for_card(base, token, needle, seconds=20):
-    deadline = time.time() + seconds
+    """The card carrying ``needle``, or None when it has not come in time.
+    A look the computer could not make is only made again: on 2026-12-25 a
+    Mac for a moment out of free ports failed an hour's CI run here. An
+    answer that is a refusal still ends the check at once."""
+    deadline, trouble = time.time() + seconds, None
     while time.time() < deadline:
-        for card in get(base + "/pending", token).get("cards") or []:
+        try:
+            cards, trouble = get(base + "/pending", token).get("cards") or [], None
+        except urllib.error.HTTPError:
+            raise
+        except OSError as error:
+            cards, trouble = [], error
+        for card in cards:
             if needle in json.dumps(card):
                 return card
         time.sleep(0.3)
+    if trouble:
+        raise trouble
     return None
 
 

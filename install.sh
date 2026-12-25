@@ -182,4 +182,8 @@ if [ -n "$had_codex" ] || [ -n "$had_claude" ]; then
     echo "  Claude: nothing more to do. If an open chat still asks on the computer,"
     echo "     start a new one."
   fi
+  if [ -n "$had_codex" ] && [ -n "$had_claude" ]; then
+    echo "  On your watch, Claude Code is Agent A and Codex is Agent B. Name them"
+    echo "     yourself there: Settings, Agent names."
+  fi
 fi

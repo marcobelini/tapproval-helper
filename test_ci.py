@@ -59,6 +59,39 @@ class TestHostRoundtripRelayIsolation:
             host.plugin_hook("http://127.0.0.1:38977")
 
 
+class TestHostRoundtripWaitsOutASpell:
+    """2026-12-25: a Mac out of free ports for a moment ("Can't assign
+    requested address") ended an hour's CI run at the first look."""
+
+    def looks(self, monkeypatch, *answers):
+        import e2e_host_roundtrip as host
+        left = list(answers)
+
+        def get(url, token):
+            answer = left.pop(0) if len(left) > 1 else left[0]
+            if isinstance(answer, Exception):
+                raise answer
+            return {"cards": answer}
+        monkeypatch.setattr(host, "get", get)
+        monkeypatch.setattr(host.time, "sleep", lambda s: None)
+        return host
+
+    def test_a_look_that_could_not_be_made_is_made_again(self, monkeypatch):
+        host = self.looks(monkeypatch, urllib.error.URLError(OSError(49, "no address")), [{"id": "mine"}])
+        assert host.wait_for_card("http://127.0.0.1:1", "t", "mine") == {"id": "mine"}
+
+    def test_a_relay_that_never_answers_is_still_a_failure(self, monkeypatch):
+        host = self.looks(monkeypatch, urllib.error.URLError("gone"))
+        with pytest.raises(urllib.error.URLError):
+            host.wait_for_card("http://127.0.0.1:1", "t", "mine", seconds=0.05)
+
+    def test_a_refusal_ends_it_at_once(self, monkeypatch):
+        refused = urllib.error.HTTPError("http://127.0.0.1:1", 401, "no", {}, None)
+        host = self.looks(monkeypatch, refused, [{"id": "mine"}])
+        with pytest.raises(urllib.error.HTTPError):
+            host.wait_for_card("http://127.0.0.1:1", "t", "mine")
+
+
 class TestTestsNeverReachTheRealLaunchd:
     """2026-09-23: an installer test run as a subprocess replaced the
     owner's login job `com.tapproval.relay` with one pointing at a pytest
@@ -94,6 +127,29 @@ class TestTestsNeverReachTheRealLaunchd:
         assert crc._launch_agent_is_real()
         monkeypatch.setenv("CLAUDE_LAUNCH_AGENT_PATH", "/tmp/x.plist")
         assert not crc._launch_agent_is_real()
+
+
+@pytest.mark.private_layout
+class TestAnE2EReportNamesEachVerdict:
+    """#1192: xcodebuild words a test's end one way with cloned simulators
+    and another without, and the report knew only the first: a face that
+    passed printed its heading and no verdict."""
+
+    @pytest.mark.parametrize("line", [
+        "Test case 'PillUITests.testS1()' passed on 'Clone 1 of Watch - Runner (170)' (12.1 seconds)",
+        "Test Case '-[TapprovalUITests.PillUITests testS1]' passed (211.123 seconds).",
+        "Test Case '-[TapprovalUITests.PillUITests testS1]' failed (3.0 seconds).",
+    ])
+    def test_both_wordings_are_printed(self, tmp_path, line):
+        library = os.path.join(_ROOT, "WatchApp", "e2e-lib.sh")
+        if not os.path.isfile(library):
+            pytest.skip("no e2e library in this layout")
+        log = tmp_path / "face.log"
+        log.write_text("Test Case '-[TapprovalUITests.PillUITests testS1]' started.\n%s\n" % line)
+        run = subprocess.run(["bash", "-c", '. "$1"; e2e_report_face 40mm "$2" 0 20', "-",
+                              library, str(log)], cwd=os.path.dirname(library),
+                             capture_output=True, text=True, timeout=60)
+        assert run.stdout.splitlines() == ["==> 40mm", line], run.stdout + run.stderr
 
 
 @pytest.mark.private_layout
@@ -1349,7 +1405,7 @@ class TestTheLocalFallbackRunsWhatCiRuns:
         assert "PURCHASES UNPROVEN: record a device purchase check for this build (RELEASING.md)" in local
         # A new skip is a failure, through the same mechanism as every
         # other job, not a line that scrolls past.
-        assert re.search(r'record "?\$\(\(\w+ & 1\)\)"? "[^"]*skips', watch), watch
+        assert len(re.findall(r'record "?\$\(\(\w+ & ~4\)\)"? "[^"]*skips', watch)) == 2, watch
 
 
 class TestSwift6WarningsFailCi:
@@ -1475,7 +1531,7 @@ class TestNewSkipsFailCi:
 
     def test_todays_watch_run_passes_but_proves_no_purchase(self, tmp_path):
         done = self._run(tmp_path, self.WATCH_LOG)
-        assert done.returncode == 2, done.stdout + done.stderr
+        assert done.returncode == 4, done.stdout + done.stderr
 
     def test_a_new_skip_fails_the_run(self, tmp_path):
         done = self._run(tmp_path, self.WATCH_LOG + _xctest_suite("AlertsTests", 21, 1))
@@ -1497,7 +1553,16 @@ class TestNewSkipsFailCi:
         """The run that was normal until 2026-10-17 is a regression now."""
         done = self._run(tmp_path, _xctest_suite("PurchaseOnIOSHostTests", 5, 5)
                          + _xctest_suite("StoreKitHarnessTests", 1, 1))
-        assert done.returncode == 3, done.stdout + done.stderr
+        assert done.returncode == 5, done.stdout + done.stderr
+
+    def test_a_check_that_never_ran_is_a_failure_and_proves_nothing(self, tmp_path):
+        """Python answers 2 when it cannot open the script; that was also
+        "purchases unproven", so a missing check read as no new skips."""
+        gone = subprocess.run([sys.executable, str(tmp_path / "ci_skips.py")],
+                              capture_output=True).returncode
+        assert gone & ~4, "ci-local.sh would record a pass"
+        ran = self._run(tmp_path, self.WATCH_LOG).returncode
+        assert ran and not ran & ~4, "unproven alone is not a failure"
 
     def test_a_log_with_no_counts_is_not_a_clean_one(self, tmp_path):
         done = self._run(tmp_path, "** BUILD FAILED **\n")
@@ -3823,6 +3888,32 @@ def test_a_stopped_e2e_script_stops_the_test_run_it_started(tmp_path):
                     os.kill(int(pid), 9)
                 except (OSError, ValueError):
                     pass
+def test_every_script_reaches_only_for_what_the_relay_has():
+    """A hand-run check is not in the suite, so a name moved out of
+    watch_relay.py broke e2e_installer.py unseen until it ran on GitHub's
+    machines (2026-12-23, #717). Read, not run: each `relay.name`, whatever
+    the script calls the module, must be there."""
+    reached, missing = 0, []
+    for path in sorted(glob.glob(os.path.join(_ROOT, "*.py"))
+                       + glob.glob(os.path.join(_ROOT, "WatchApp", "**", "*.py"), recursive=True)):
+        with open(path, encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+        called = {alias.asname or alias.name for node in ast.walk(tree)
+                  if isinstance(node, ast.Import)
+                  for alias in node.names if alias.name == "watch_relay"}
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                    and node.value.id in called):
+                reached += 1
+                if not hasattr(watch_relay, node.attr):
+                    missing.append("%s:%d %s" % (os.path.relpath(path, _ROOT), node.lineno, node.attr))
+            elif isinstance(node, ast.ImportFrom) and node.module == "watch_relay":
+                missing += ["%s:%d %s" % (os.path.relpath(path, _ROOT), node.lineno, alias.name)
+                            for alias in node.names if not hasattr(watch_relay, alias.name)]
+    assert reached > 50, "it found nothing to check"
+    assert not missing, missing
+
+
 def test_every_hand_run_check_has_a_row_in_the_testing_guide():
     """TESTING.md is the one home for "which check answers what"; a script
     it never names is a check nobody knows to run (review 2026-12-20: four
@@ -3832,7 +3923,7 @@ def test_every_hand_run_check_has_a_row_in_the_testing_guide():
     if not (root / "TESTING.md").exists():
         pytest.skip("the public tree carries the helper's checks, not this guide")
     guide = (root / "TESTING.md").read_text(encoding="utf-8")
-    scripts = sorted(p.name for p in root.glob("e2e_*.py")) + ["which_road.py", "codex_catalog_check.py"]
+    scripts = sorted(p.name for p in root.glob("e2e_*.py")) + ["which_road.py", "shapes_seen.py", "codex_catalog_check.py"]
     scripts += sorted(p.name for p in (root / "WatchApp").glob("*-e2e.sh"))
     missing = [name for name in scripts if "`%s`" % name not in guide and "/%s`" % name not in guide]
     assert not missing, missing

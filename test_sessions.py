@@ -3902,7 +3902,7 @@ class TestTheWristAnswersAHeadlessSend:
         fake = self._Fake("deny")
         out = wpt.decide("ExitPlanMode", tool_input, crc=fake)
         assert fake.asked_the_watch
-        assert fake.card["headline"] == "Claude has a plan"
+        assert fake.card["headline"] == "Your agent has a plan"
         assert "Not this one" not in json.dumps(fake.card)
         assert out["behavior"] == "deny"
 
@@ -6984,6 +6984,9 @@ class TestEveryHostHasItsOwnWindows:
         assert 'Exec="/o\\"dd/\\$py\\`" "/r\\\\elay.py" --ensure' in text
 
     def test_windows_wakes_at_login_from_the_startup_folder(self, windows, monkeypatch, tmp_path):
+        # Windows' own temp folder is inside the home folder, which is
+        # written %USERPROFILE%: a home that holds neither path.
+        _set_home(monkeypatch, tmp_path / "home")
         monkeypatch.setenv("APPDATA", str(tmp_path))
         assert tapproval_host.login_file_path() == os.path.join(
             str(tmp_path), "Microsoft", "Windows", "Start Menu", "Programs", "Startup",
@@ -8071,7 +8074,7 @@ class TestAnAnswerToTheWristArrives:
         events = wrist_turns.finished(now=now - 5)
         assert len(events) == 1, events
         event = events[0]
-        assert event["heading"] == "Claude finished"
+        assert event["heading"] == "Your agent finished"
         assert event["title"] == "Fix the login bug"
         assert event["session_id"] == "abcdef12-3"
         assert event["agent"] == "claude"
@@ -8097,7 +8100,7 @@ class TestAnAnswerToTheWristArrives:
         events = wrist_turns.finished(
             now=sent + 6, reader=lambda agent, sid: (turns, True, lambda: "Release notes"))
         assert [(e["heading"], e["title"], e["agent"]) for e in events] == [
-            ("Codex finished", "Release notes", "codex")]
+            ("Your agent finished", "Release notes", "codex")]
 
     def test_a_message_from_the_wrist_is_noted_on_either_route(self, monkeypatch):
         import wrist_turns
@@ -8119,7 +8122,7 @@ class TestAnAnswerToTheWristArrives:
     def test_pending_carries_what_finished(self, fresh_auth, monkeypatch):
         import wrist_turns
         event = {"id": "done-x", "session_id": "abc", "agent": "claude", "at": int(time.time()),
-                 "heading": "Claude finished", "title": "t"}
+                 "heading": "Your agent finished", "title": "t"}
         monkeypatch.setattr(wrist_turns, "finished", lambda: [event])
         server, _ = watch_relay.serve(port=0, auth=fresh_auth)
         _serve(server)

@@ -25,6 +25,7 @@ import time
 import urllib.request
 
 import tapproval_host as host
+import relay_network as network
 import watch_relay as relay
 from e2e_host_roundtrip import FAILURES, check, say
 
@@ -95,7 +96,7 @@ def found_on_the_network(seconds=20):
     """The address a watch would read, asked for as a simple client does, on
     the network this computer is on: a Windows PC often has cards of its own
     for Docker or Linux, and Windows may pick one of those by itself."""
-    card = (relay.lan_ips() or ["0.0.0.0"])[0]
+    card = (network.lan_ips() or ["0.0.0.0"])[0]
     name = ("_wristtriage", "_tcp", "local")
     ask = struct.pack(">6H", 7, 0, 1, 0, 0, 0) + host._dns_name(name) + struct.pack(">2H", 12, 1)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as wire:
@@ -117,7 +118,7 @@ def found_on_the_network(seconds=20):
 def why_not_found(installed):
     """Not found: what this computer and the relay say about it, and on
     Windows whether its firewall is the reason."""
-    say("    this computer's address: %s" % relay.lan_ips())
+    say("    this computer's address: %s" % network.lan_ips())
     say("    what Tapproval reports: %s" % json.dumps((answers() or {}).get("conditions")))
     for name in ("relay.log",):
         try:

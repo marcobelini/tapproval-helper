@@ -303,17 +303,17 @@ class TestCardFacts:
     @pytest.mark.private_layout
     def test_the_install_sentence_is_not_drawn_like_a_button(self):
         """Design review, proposal 11b (2026-12-13): the first screen's
-        install sentence was coral, the colour of the tappable "See a
+        install sentence was in the accent, the colour of the tappable "See a
         demo" just above it, so it read as a second button. It is white on
-        a code chip; "See a demo" keeps the coral and its place."""
+        a code chip; "See a demo" keeps the accent and its place."""
         swift = Path(__file__).with_name("WatchApp").joinpath(
             "Tapproval", "Theme.swift").read_text()
         view = swift[swift.index("if let setupInstruction {"):]
         view = view[:view.index("// First setup: the step stays")]
-        assert "claudeCoral" not in view, "the sentence is coral, like a button"
+        assert "wtAccent" not in view, "the sentence is in the accent colour, like a button"
         assert ".background(" in view, "the sentence sits on a code chip"
         demo = swift[swift.index('Button("See a demo"'):]
-        assert "Color.claudeCoral" in demo[:demo.index("}")]
+        assert "Color.wtAccent" in demo[:demo.index("}")]
 
     @pytest.mark.private_layout
     def test_the_tier_badge_on_the_card_screen_is_never_cut_or_wrapped(self):
@@ -816,7 +816,7 @@ class TestQuestionCards:
     def test_malformed_questions_fail_soft(self):
         card = crc.wrist_card("AskUserQuestion", {"questions": "junk"},
                               Risk.MEDIUM, 64, 80)
-        assert card["headline"] == "Claude has a question"
+        assert card["headline"] == "Your agent has a question"
         assert "options" not in card
 
     TWO_QUESTIONS = {"questions": [
@@ -1254,7 +1254,7 @@ class TestThePlanCard:
 
     def test_an_empty_plan_still_asks(self):
         card = crc.wrist_card("ExitPlanMode", {}, Risk.MEDIUM)
-        assert card["headline"] == "Claude has a plan" and card["options"]
+        assert card["headline"] == "Your agent has a plan" and card["options"]
 
 
 class TestThePlanKnowsWhetherAutoModeIsThere:
@@ -1297,7 +1297,7 @@ class TestThePlanKnowsWhetherAutoModeIsThere:
 
 
 class TestThePlanComesFromItsFile:
-    """2026-10-13, a photo from the owner's wrist: "Claude has a plan" and
+    """2026-10-13, a photo from the owner's wrist: "Claude has a plan" (its words then) and
     nothing to read. Claude Code now calls ExitPlanMode with an empty input
     and keeps the plan in a file the transcript names."""
 
@@ -1351,7 +1351,7 @@ class TestThePlanComesFromItsFile:
         elsewhere.write_text("# Private notes\n- not a plan", encoding="utf-8")
         card = self._card({"tool_name": "ExitPlanMode",
                            "tool_input": {"planFilePath": str(elsewhere)}}, tmp_path, monkeypatch)
-        assert card["headline"] == "Claude has a plan" and "Private" not in card["plan"]
+        assert card["headline"] == "Your agent has a plan" and "Private" not in card["plan"]
         secret = tmp_path / "id_rsa"
         secret.write_text("-----BEGIN KEY-----", encoding="utf-8")
         assert crc.plan_text({"planFilePath": str(secret)}, plans_dir=str(plans)) == ""
@@ -1361,7 +1361,7 @@ class TestThePlanComesFromItsFile:
         plan.unlink()
         card = self._card({"tool_name": "ExitPlanMode", "tool_input": {},
                            "transcript_path": str(transcript)}, tmp_path, monkeypatch)
-        assert card["headline"] == "Claude has a plan" and card["options"]
+        assert card["headline"] == "Your agent has a plan" and card["options"]
         assert crc.plan_text({}, {"transcript_path": str(tmp_path / "none.jsonl")}) == ""
 
     def test_a_plan_in_the_input_is_still_used_first(self, tmp_path, monkeypatch):
@@ -2616,6 +2616,33 @@ class TestTheHookFallsBackToAHuman:
         assert closed == [1]
 
 
+class TestHalfAnEmojiStillReachesTheWrist:
+    """A program that cuts text by UTF-16 leaves half an emoji, which has no
+    UTF-8: the hook gave up before the card was made, and only the terminal
+    asked (2026-12-25 review)."""
+
+    def test_the_card_is_offered_and_can_be_sent(self, monkeypatch):
+        monkeypatch.setattr(crc, "load_policy", lambda *a: dict(
+            crc.DEFAULT_POLICY, mode="enforce", relay="http://127.0.0.1:1"))
+        monkeypatch.setattr(crc, "write_audit", lambda *a: None)
+        offered = []
+        monkeypatch.setattr(crc, "ask_watch",
+                            lambda card, *a, **k: offered.append(card) or ("deny", None))
+        out = io.StringIO()
+        crc.run_hook(stdin=io.StringIO('{"tool_name": "Bash", "session_id": "s", '
+                                       '"tool_input": {"command": "rm -rf build \\ud83d"}}'),
+                     stdout=out)
+        assert offered, "the wrist was never asked"
+        json.dumps(offered[0], ensure_ascii=False).encode("utf-8")
+        assert "\ufffd" in offered[0]["detail"]
+        decision = json.loads(out.getvalue())["hookSpecificOutput"]["decision"]
+        assert decision["behavior"] == "deny"
+
+    def test_whole_text_is_left_alone(self):
+        event = {"tool_input": {"command": "echo \U0001f600 å"}}
+        assert crc._whole_characters(event) is event
+
+
 class TestDontAskSaysEverythingItWouldAllow:
     """"Don't ask again" on the wrist writes a rule the terminal keeps. The
     row's words are the only place the wearer sees what that rule allows,
@@ -2662,7 +2689,7 @@ class TestDontAskSaysEverythingItWouldAllow:
 
 
 class TestAWristTurnIsToldOnceAndForgottenInTime:
-    """The edges of the "Claude finished" news (#722 D, #1009) no test
+    """The edges of the "Your agent finished" news (#722 D, #1009) no test
     reached (measured 2026-12-18): a message whose turn never ends, one
     session that cannot be read beside one that can, a Codex chat, and a
     note that names no session or an agent nobody knows. Each must leave
@@ -2728,7 +2755,7 @@ class TestAWristTurnIsToldOnceAndForgottenInTime:
         wrist_turns.note("cx-1", "codex", now=sent)
         [event] = wrist_turns.finished(now=sent + 6)
         assert (event["agent"], event["heading"], event["title"]) == (
-            "codex", "Codex finished", "Release notes")
+            "codex", "Your agent finished", "Release notes")
 
     def test_a_codex_chat_still_working_is_not_finished(self, monkeypatch):
         import codex_sessions

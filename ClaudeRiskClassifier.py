@@ -77,6 +77,7 @@ import sys
 from collections import Counter
 from datetime import datetime, timezone
 from enum import IntEnum
+from functools import lru_cache
 
 import tapproval_wire as wire
 import tapproval_host as _host  # noqa: E402  after wire: a hook missing both names wire
@@ -113,7 +114,7 @@ class Risk(IntEnum):
 # One number the whole install can be identified by. Surfaced by --status
 # and by the relay's /health, so a support question ("what are you
 # running?") has an answer that does not depend on the user knowing.
-__version__ = "1.1.172"
+__version__ = "1.1.173"
 
 # The project's own public page. Not a deployment hostname — those belong
 # in site-rules.json — but a constant of the project itself, the same way
@@ -146,7 +147,7 @@ RELAY_PORT = 8977
 # review, S1). CLAUDE_RISK_AUTH_FILE points an isolated relay's hook at
 # that relay's own file. It lives in ~/.tapproval/data since 1.1.60; the
 # relay moves the old ~/.tapproval-auth.json there once the Mac bridge can
-# read it, and until then the old place is the file (watch_relay.home_file).
+# read it, and until then the old place is the file (relay_state.home_file).
 AUTH_FILE = wire.home_file("data", "auth.json", ".tapproval-auth.json",
                            os.path.expanduser("~/.tapproval"), os.path.expanduser("~"))
 
@@ -462,6 +463,8 @@ def _heredoc_reading(text):
     never closes, carriage returns): a reader that tracks quotes of its
     own must not trust them then."""
     lines = str(text).split("\n")
+    if "<<" not in str(text):
+        return lines, [], False         # most commands: no letter-by-letter look
     # A carriage return is a line end to some shells and text to others.
     bodies, open_, tainted, i, waiting = [], (), "\r" in str(text), 0, []
     astray = tainted and "<<" in str(text)
@@ -972,6 +975,25 @@ def _outside_single_quotes(segment):
     return "".join(out)
 
 
+@lru_cache(maxsize=256)
+def _read_words(text):
+    try:
+        return tuple(shlex.split(text))
+    except ValueError as error:
+        return str(error)
+
+
+def _shell_words(text):
+    """``shlex.split``, which most readings of a command begin with: the
+    same text was split three times over for an ordinary command, eighteen
+    for one wrapped in itself. Read once and remembered; a text that does
+    not end its quotes raises ValueError each time, as shlex does."""
+    words = _read_words(text)
+    if isinstance(words, str):
+        raise ValueError(words)
+    return list(words)
+
+
 def _reveals_a_keyed_variable(segment):
     """Whether the shell puts the value of a variable named for a key, a
     password or a personal access token into this command: `$OPENAI_KEY`,
@@ -979,7 +1001,7 @@ def _reveals_a_keyed_variable(segment):
     (`${#X_KEY}`), not the words `${X_KEY:+…}` stands for in its place, and
     not a test's comparison (`[ -n "$X_KEY" ]`)."""
     try:
-        words = shlex.split(segment)
+        words = _shell_words(segment)
     except ValueError:
         words = segment.split()
     while words and words[0] in _SHELL_KEYWORDS:
@@ -1568,7 +1590,7 @@ def _gh_api_words(segment):
     plain split where the splitter cut a quote in half."""
     text = _LEADING_PAREN.sub("", _ENV_ASSIGNS.sub("", _without_substitutions(segment.strip())))
     try:
-        words = shlex.split(text)
+        words = _shell_words(text)
     except ValueError:
         words = _QUOTING.sub("", text).split()
     return words[words.index("api") + 1:] if "api" in words else None
@@ -1715,8 +1737,9 @@ _FOLDER = r"(?:(?:~|\.{1,2})?/(?:[\w.+-]+/)*)?"
 _PIPED_INTO = r"(?:(?:sudo|" + _FOLDER + r"env|command|exec|nohup)\s+)*" + _FOLDER
 
 class _Then:
-    """``first``, then ``then`` later in the same stretch of text: the
-    pattern `first[^stops]*then`, read in linear time. Written as one
+    """``first``, then ``then`` later in the same stretch of text (all of
+    it when nothing stops it): the pattern `first[^stops]*then`, read in
+    linear time. Written as one
     pattern, every `curl` on a line scanned to the line's end, and
     `"curl " * 4000` held the hook three seconds, sixteen times as long
     for each fourfold (2026-11-21 review)."""
@@ -1724,10 +1747,10 @@ class _Then:
     def __init__(self, first, then, stops, flags=0):
         self.first = re.compile(first, flags)
         self.then = re.compile(then, flags)
-        self.stops = re.compile("[%s]" % stops)
+        self.stops = re.compile("[%s]" % stops) if stops else None
 
     def search(self, text):
-        for stretch in self.stops.split(text):
+        for stretch in self.stops.split(text) if self.stops else (text,):
             found = self.first.search(stretch)
             if found and self.then.search(stretch, found.end()):
                 return True
@@ -1836,8 +1859,10 @@ WHOLE_LINE_RULES = [
                 r"[^)`\n]*\bbase64\s+(?:-\w+\s+)*(?:-[dD]\b|--decode\b)"), Risk.CRITICAL),
     # xargs hands what it is piped to the shell it starts as the script.
     ("fetch-and-run",
-     re.compile(r"\b(?:curl|wget)\b[^;&\n]*\|\s*xargs\b[^;&|\n]*\s(?:ba|z|k|da)?sh\s+-\w*c\s*"
-                r"(?=$|[;&|\n)])"), Risk.CRITICAL),
+     # The lookahead holds on to the first `curl` of a stretch: tried from
+     # each, `"curl -x " * 16000` took four seconds.
+     re.compile(r"(?:^|(?<=[;&\n]))(?=([^;&\n]*?\b(?:curl|wget)\b))\1[^;&\n]*"
+                r"\|\s*xargs\b[^;&|\n]*\s(?:ba|z|k|da)?sh\s+-\w*c\s*(?=$|[;&|\n)])"), Risk.CRITICAL),
     ("fork-bomb", re.compile(r":\s*\(\s*\)\s*\{.*\}\s*;\s*:"), Risk.CRITICAL),
     ("history-rewrite", re.compile(r"\bgit\s+filter-(branch|repo)\b"), Risk.CRITICAL),
     ("cmd-substitution", re.compile(r"\$\(|[<>]\(|(?<!\S)=\(|`"), Risk.MEDIUM),  # inner cmd classified in classify_bash()
@@ -1870,6 +1895,11 @@ SEGMENT_RULES = [
      re.compile(r"\bgh\s+ext(ension)?\s+(install|upgrade|exec)\b"), Risk.HIGH),
     ("disk-overwrite", _Then(r"\bdd\b", r"\bof=/dev/", "|;&"), Risk.CRITICAL),
     ("format-disk", re.compile(r"\bmkfs(\.\w+)?\b"), Risk.CRITICAL),
+    # Windows' own two: `format D:` empties a disk, and robocopy's mirror
+    # deletes at the far end whatever the near one does not have (#1491).
+    ("format-disk", re.compile(r"^\s*[\"']?(?:[^\s|;&\"']*[\\/])?format(?:\.com|\.exe)?[\"']?\s+"
+                               r"[\"']?[A-Za-z]:[\\/]?(?=[\s\"']|$)", re.I), Risk.CRITICAL),
+    ("mirror-deletes", _Then(r"\brobocopy\b", r"\s/(?:mir|purge)\b", "|;&", re.I), Risk.HIGH),
     ("raw-device-write", re.compile(r">\s*/dev/(sd|nvme|disk|hd)"), Risk.CRITICAL),
     ("chmod-world-root", re.compile(r"\bchmod\s+(-R\s+)?0?777\s+/"), Risk.CRITICAL),
     ("sql-destructive", SQL_DESTRUCTIVE, Risk.CRITICAL),
@@ -1902,6 +1932,12 @@ SEGMENT_RULES = [
     ("install-from-url",
      _Then(r"\b(pip3?|uv|npm|yarn|pnpm)\s+(install|add)\b", r"(https?://|git\+|@github)",
            "|;&"), Risk.HIGH),
+    # A container with every right, or with the whole disk in it, is the
+    # computer itself (#1491).
+    ("container-owns-the-computer",
+     re.compile(r"\b(?:docker|podman|nerdctl)\b[^|;&\n]*\s(?:--privileged(?!=false|\S)"
+                r"|(?:-v|--volume)[\s=]*[\"']?/:"
+                r"|--mount[\s=]+[\"']?(?:\S*,)?(?:source|src)=/,)"), Risk.HIGH),
     ("prune-containers", re.compile(r"\bdocker\s+(system\s+)?prune\b"), Risk.HIGH),
     ("process-kill", re.compile(r"\b(killall|pkill|shutdown|reboot|halt)\b"), Risk.HIGH),
     # What runs later on its own, or how the machine behaves: a new or
@@ -1958,7 +1994,7 @@ GIT_RE = re.compile(
 # current folder and its parent by any spelling: `./` and `../` read HIGH
 # beside `.`'s CRITICAL (2026-10-25 review).
 CATASTROPHIC_TARGETS = re.compile(
-    r"^(/|//|/\*|~|~/|~/\*|\$\{?HOME\}?/?|\$\{?HOME\}?/\*|\.\.?/?\*?|\*|"
+    r"^(/|//|/\*|~|~/|~/\*|\$\{?HOME\}?/?|\$\{?HOME\}?/\*|\.\.?/?\*?|(?:\.\./)+(?:\.\./?)?\*?|\*|"
     r"(%s)/?\*?)$" % "|".join(re.escape(root) for root in
                               SYSTEM_ROOTS + MACHINE_ROOTS + ("/Windows",))
 )
@@ -2114,9 +2150,13 @@ def _first_token(segment):
     return parts[0] if parts else ""
 
 
+# rm under another name: coreutils' on a Mac, and the one that overwrites.
+_RMS = frozenset(("rm", "grm", "srm"))
+
+
 def _rm_risk(segment):
     """Classify an ``rm`` invocation by its flags and targets."""
-    match = RM_RE.search(segment)
+    match = RM_RE.search(re.sub(r"\b[gs]rm\b", "rm", segment, count=1))
     if not match:
         return None
     flags, targets = match.group(1) or "", match.group(2) or ""
@@ -2163,10 +2203,10 @@ def _whole_place_risk(token, segment):
     and `chmod -R 777 ~` opens every file in it to every account; both read
     MEDIUM (#1930). Only what is moved counts, never where it goes, and
     only a change that goes through the whole tree."""
-    if token not in ("mv", "chmod", "chown", "chgrp"):
+    if token not in ("mv", "chmod", "chown", "chgrp", "trash", "trash-put", "rmtrash"):
         return None
     try:
-        words = shlex.split(segment, comments=False)[1:]
+        words = _shell_words(segment)[1:]
     except ValueError:
         words = [_unquoted(w) for w in segment.split()[1:]]
     flags = [w for w in words if w.startswith("-") and w != "-"]
@@ -2176,6 +2216,10 @@ def _whole_place_risk(token, segment):
         if any(_names_a_whole_place(w) for w in (names if into else names[:-1])):
             return ("moves-everything", Risk.CRITICAL)
         return None
+    if "trash" in token:
+        # The Trash can be emptied or full, and nothing in the home folder
+        # works meanwhile (#1491).
+        return ("moves-everything", Risk.CRITICAL) if any(map(_names_a_whole_place, names)) else None
     if not any(re.match(r"-[A-Za-z]*R|--recursive$", f) for f in flags):
         return None
     if not any(_names_a_whole_place(w) for w in names[1:] or names):
@@ -2187,8 +2231,9 @@ def _whole_place_risk(token, segment):
 
 def _runs_a_download(segments):
     """`curl -o x.sh … && sh x.sh`: the pipe into a shell in two steps
-    (#1930). True when a later command on the line runs, by its own name
-    or through an interpreter, a file an earlier one downloaded."""
+    (#1930), and `base64 -d > x.sh && sh x.sh` the same in disguise
+    (#1491). True when a later command on the line runs, by its own name
+    or through an interpreter, a file an earlier one wrote so."""
     fetched, folder = set(), None
 
     def path(name):
@@ -2197,14 +2242,14 @@ def _runs_a_download(segments):
 
     for segment in segments:
         folder = _folder_after(segment, folder)
-        if not fetched and not re.search(r"\b(?:curl|wget)\b", segment):
+        if not fetched and not re.search(r"\b(?:curl|wget|base64)\b", segment):
             continue
         inner = _unwrapped(segment)
         try:
             # As written first: a quote left open is a piece the splitter
             # cut out of a search pattern, not a command.
-            words = shlex.split(segment)
-            words = words if inner is None else shlex.split(inner)
+            words = _shell_words(segment)
+            words = words if inner is None else _shell_words(inner)
         except ValueError:
             continue
         while words and ENV_ASSIGN.match(words[0] + " "):
@@ -2214,6 +2259,10 @@ def _runs_a_download(segments):
         lead = os.path.basename(words[0]).lower()
         if lead in ("curl", "wget"):
             fetched |= {path(name) for name in _downloaded_names(lead, words[1:])}
+            continue
+        if lead in ("base64", "gbase64"):
+            if any(re.fullmatch(r"-[A-Za-z]*[dD]|--decode", word) for word in words[1:]):
+                fetched |= {path(name) for name in _downloaded_names("curl", words[1:])}
             continue
         run = words[0]
         if lead in _SHELLS or lead in ("source", ".") or _INTERPRETER.fullmatch(lead):
@@ -2368,7 +2417,7 @@ def _git_risk(segment):
     if found is None or found[1] >= Risk.HIGH:
         return found
     try:
-        words = shlex.split(segment)
+        words = _shell_words(segment)
     except ValueError:
         words = [w.strip("'\"") for w in segment.split()]
     if any(_GIT_CONFIG_PROGRAM_PLACES.match(key) and _outside_the_repository(value)
@@ -2478,7 +2527,7 @@ def _git_risk_by_subcommand(segment):
 def _find_runs(segment):
     """The commands a find's -exec, -execdir, -ok and -okdir run."""
     try:
-        words = shlex.split(segment)
+        words = _shell_words(segment)
     except ValueError:
         words = segment.split()
     runs, current = [], None
@@ -2520,7 +2569,8 @@ def _git_discards_work(sub, rest):
 # Commands that run the command after them. `env rm -rf ~` is `rm -rf ~`;
 # judged by its lead word it read HIGH instead of CRITICAL (2026-09-25).
 _PASS_THROUGH = frozenset(
-    "env command builtin nice nohup exec time timeout sudo doas ionice".split())
+    "env command builtin nice nohup exec time timeout sudo doas ionice "
+    "gtimeout setsid stdbuf unbuffer chronic caffeinate coproc".split())
 # Each wrapper's own options that take a value: the short letters, then the
 # long names (a long one also takes `--name=value`). One list shared by
 # every wrapper read sudo's `-n`, `-k` and `-s`, which take none, as
@@ -2539,6 +2589,10 @@ _WRAPPER_VALUE_OPTIONS = {
         "--user"))),
     "doas": ("aCu", frozenset()),
     "timeout": ("ks", frozenset(("--kill-after", "--signal"))),
+    "gtimeout": ("ks", frozenset(("--kill-after", "--signal"))),
+    # GNU coreutils' stdbuf(1) and macOS's caffeinate(8).
+    "stdbuf": ("ioe", frozenset(("--input", "--output", "--error"))),
+    "caffeinate": ("tw", frozenset()),
     "nice": ("n", frozenset(("--adjustment",))),
     "ionice": ("cnpPu", frozenset(("--class", "--classdata", "--pid", "--pgid", "--uid"))),
     "env": ("uCPa", frozenset(("--unset", "--chdir", "--argv0"))),
@@ -2571,7 +2625,7 @@ def _after_wrapper_options(lead, rest):
         else:
             break
     rest = rest[i:]
-    if lead == "timeout" and rest:
+    if lead in ("timeout", "gtimeout") and rest:
         rest = rest[1:]
     return rest
 # `if true; then rm -rf ~; fi` splits into segments led by these words.
@@ -2861,7 +2915,7 @@ def _carried(segment):
     if not _may_carry(text):
         return []
     try:
-        words = shlex.split(text)
+        words = _shell_words(text)
     except ValueError:
         words = [w.strip("'\"") for w in text.split()]
     out = []
@@ -2921,7 +2975,7 @@ def _plain_shell_script(command):
     the script, so it takes the script's tier. Anything else is None and
     keeps the old path: fail closed."""
     try:
-        words = shlex.split(command)
+        words = _shell_words(command)
     except ValueError:
         return None
     if len(words) == 4 and words[1] == "-l" and words[2] == "-c":
@@ -2953,7 +3007,7 @@ def _shell_c_script(command):
     the script is judged as if typed bare, and the wrapper keeps its own
     floor on top: a wrapper may only raise what it wraps."""
     try:
-        words = shlex.split(command)
+        words = _shell_words(command)
     except ValueError:
         return None
     if len(words) < 3 or os.path.basename(words[0]).lower() not in _SHELLS:
@@ -2965,6 +3019,96 @@ def _shell_c_script(command):
         if "c" in word[1:]:
             return words[i + 1]
     return None
+
+
+# Programs that may be handed a script: only a line with one of them is
+# read a second time with its quotes whole.
+_HANDS_A_SCRIPT = re.compile(
+    r"\b(?:(?:ba|z|k|da|fi)?sh|ssh|su|eval|flock|tmux|watch|hyperfine|parallel|concurrently|nodemon)\b"
+    r"|\s--\s")
+# Programs that take a whole command as one word of theirs. tmux only for
+# the words that start one: `send-keys` types into whatever is open there.
+_RUN_THEIR_WORDS = frozenset("tmux watch hyperfine parallel concurrently nodemon".split())
+_TMUX_STARTS = frozenset("new new-session neww new-window splitw split-window respawn-pane "
+                         "respawnp respawn-window respawnw run run-shell popup display-popup".split())
+# What stands before a command and leaves it the command.
+_BEFORE_A_COMMAND = frozenset("{ ( then else elif do while until if ! && || |".split())
+
+
+def _whole_commands(command):
+    """The commands of a line with their quotes whole.
+
+    `_segments` knows no quotes: it cuts `ssh host 'cd /srv; terraform
+    destroy'` in two, and what is left of the second half is
+    `terraform destroy'`, whose last word no rule knows. Here a `;` inside
+    quotes cuts nothing. Empty when a quote is left open."""
+    text = _without_heredoc_bodies(command)
+    mask, left_open = _taken_as_written(text)
+    if left_open:
+        return []
+    out, at = [], 0
+    for cut in SEGMENT_SPLIT.finditer(text):
+        if any(text[i] in ";|&\n" and not mask[i] for i in range(cut.start(), cut.end())):
+            out.append(text[at:cut.start()].strip())
+            at = cut.end()
+    out.append(text[at:].strip())
+    return [whole for whole in out if whole]
+
+
+def _scripts_handed_over(whole):
+    """The scripts one command hands to a shell, wherever on it the shell
+    stands: `docker exec c sh -c '…'`, `sudo bash -lc '…'`, `su -c '…'`,
+    `flock f -c '…'`, `eval '…'`, `sh <<< '…'`, `ssh host '…'` and
+    `tmux new -d '…'`; and the command after a lone `--`, which `op run --`,
+    `aws-vault exec x --` and `kubectl exec p --` run as it stands.
+
+    `sh -c` at the start of the whole line was read in full (#1830); after a
+    `cd x &&`, or behind another program, only its first command was, and
+    `cd x && bash -c 'pwd; terraform destroy'` read MEDIUM (2026-12-25
+    review)."""
+    try:
+        words = _shell_words(whole.lstrip("({ "))
+    except ValueError:
+        return []
+    while words and (ENV_ASSIGN.match(words[0] + " ") or words[0] in _BEFORE_A_COMMAND):
+        words.pop(0)
+    if not words:
+        return []
+    names = [os.path.basename(word).lower() for word in words]
+    # A command that only prints or searches runs none of its words.
+    if names[0] in READ_ONLY_COMMANDS and names[0] != "find":
+        return []
+    out = []
+    if "--" in words[1:-1] and names[0] != "git":
+        after = words[words.index("--", 1) + 1:]
+        if not after[0].startswith("-"):
+            out.append(" ".join(map(shlex.quote, after)))
+    if names[0] in _RUN_THEIR_WORDS and (names[0] != "tmux" or _TMUX_STARTS & set(words)):
+        out += [word for word in words[1:] if re.search(r"\S\s+\S", word)]
+    for i, name in enumerate(names):
+        first = i == 0 or names[i - 1] in _PASS_THROUGH or names[0] in ("sudo", "doas", "sshpass")
+        if name == "eval" and first:
+            out.append(" ".join(words[i + 1:]))
+            break
+        if name == "ssh" and first:
+            out.append(_ssh_remote_words(words[i + 1:]) or "")
+            break
+        if name not in _SHELLS and name not in ("su", "flock"):
+            continue
+        k = i + 1
+        while k < len(words) - 1:
+            word = words[k]
+            if word == "<<<":
+                out.append(words[k + 1])
+                break
+            if re.fullmatch(r"-[A-Za-z]*c|--command", word) or (
+                    name in _SHELLS and re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", word)):
+                out.append(words[k + 1])
+                break
+            if name in _SHELLS and not word.startswith(("-", "+")):
+                break                       # a script file and its arguments
+            k += 2 if name in _SHELLS and re.fullmatch(r"[-+][A-Za-z]*[oO]", word) else 1
+    return [script for script in out if script.strip()]
 
 
 _POWERSHELL_PROGRAM = re.compile(r"(?:powershell|pwsh)(?:\.exe)?$", re.I)
@@ -2980,7 +3124,7 @@ def _powershell_script(command):
     issue #3): read as the wrapper, deleting the whole home folder was
     MEDIUM (2026-12-22). PowerShell joins every word after -Command."""
     try:
-        words = shlex.split(command)
+        words = _shell_words(command)
     except ValueError:
         return None
     if len(words) >= 3 and _CMD_PROGRAM.search(words[0]) and re.fullmatch(r"/[ck]", words[1], re.I):
@@ -3000,6 +3144,37 @@ def _powershell_script(command):
         else:
             return None
     return None
+
+
+_FUNCTION_BODY = re.compile(r"(?:function\s+[\w.:-]+\s*(?:\(\s*\))?|[\w.:-]+\s*\(\s*\))\s*\{\s+")
+_CASE_ARM = re.compile(r"(?:case\s+\S+\s+in\s+)?\(?[^\s()]+\)\s+")
+# A `(` where a command stands opens a group; one after a word is a call.
+_OPENS_A_GROUP = re.compile(r"(?:^|[;&|({\n!]|\b(?:then|do|else|if|while|until|time)\s)\s*\((?!\()")
+_BRACE_IN_A_SUBSHELL = re.compile(r"\([\s(]*\{\s+")
+
+
+def _opened_body(segment):
+    """The first command inside what this segment only opens: a function
+    (`f() { git push --force`), a `case` arm, or a brace group in a subshell
+    (`( { terraform destroy`), where the name, the pattern or the `{` stood
+    for the command (#1491). None for any other."""
+    text, at = segment.strip(), 0
+    while True:
+        opened = (_FUNCTION_BODY.match(text, at) or _CASE_ARM.match(text, at)
+                  or _BRACE_IN_A_SUBSHELL.match(text, at))
+        if not opened:
+            return text[at:].strip() or None if at else None
+        at = opened.end()
+
+
+def _without_group_end(segment):
+    """`(cd ~; rm -rf .)` is split at its `;`, and the last half keeps the
+    `)`: `.)` is no folder, so a wiped home folder read HIGH (#1491). Only a
+    `)` nothing on this half opened."""
+    while (segment.endswith(")") and not segment.endswith("\\)")
+           and segment.count("(") < segment.count(")")):
+        segment = segment[:-1].rstrip()
+    return segment
 
 
 def _unwrapped(segment):
@@ -3045,7 +3220,7 @@ def _unwrapped(segment):
         return " ".join(words[1:]) or None
     if lead in _SHELLS:
         try:
-            args, whole = shlex.split(" ".join(words[1:])), True
+            args, whole = _shell_words(" ".join(words[1:])), True
         except ValueError:
             # `bash -c "rm -rf ~; echo done"` reaches here cut at its `;`,
             # an unclosed quote: the script is whatever follows -c here.
@@ -3089,7 +3264,7 @@ def _env_split_string(text):
     `--split-string=` too; only the separate `-S 'rm -rf ~'` was read
     (2026-12-03 review). None when there is no -S."""
     try:
-        words = shlex.split(text)
+        words = _shell_words(text)
     except ValueError:
         return None
     while words and ENV_ASSIGN.match(words[0] + " "):
@@ -3135,9 +3310,14 @@ def _ssh_remote_command(args):
     login. It runs there as a shell line, and `ssh host 'rm -rf /'` read
     MEDIUM (2026-11-21 review)."""
     try:
-        args = shlex.split(" ".join(args))
+        args = _shell_words(" ".join(args))
     except ValueError:
         args = re.sub(r"['\"]", "", " ".join(args)).split()
+    return _ssh_remote_words(args)
+
+
+def _ssh_remote_words(args):
+    """The same, from words the shell's quoting is already out of."""
     i = 0
     while i < len(args) and args[i].startswith("-") and args[i] != "--":
         flag = args[i]
@@ -3997,6 +4177,10 @@ def _braces_written_out(segment, mask=None):
 _SUBSTITUTION_DEPTH = 16
 # Wrappers inside wrappers: `sudo env nice timeout 5 bash -c …` is six.
 _WRAPPER_DEPTH = 32
+# What reads the same words a second time, beside the first reading, does so
+# on the outer levels only: at every level, thirty-two of them would double
+# the work thirty-two times (`ssh h 'ssh h '…`, 2026-12-25).
+_SECOND_READING_DEPTH = 3
 
 
 def classify_bash(command):
@@ -4082,6 +4266,17 @@ def _mark_wrapped_scripts(verdict, command, _depth):
     if script is not None and script.strip():
         sub_risk, sub_rules, _ = _classify_bash(script, _depth + 1)
         verdict.bump("shell-script:" + (sub_rules[0] if sub_rules else "?"), sub_risk)
+    # And one handed over anywhere else on the line. It counts only where it
+    # is worse than what is already known of the line: whatever runs it
+    # keeps its own floor.
+    if _depth < _SECOND_READING_DEPTH and _HANDS_A_SCRIPT.search(command):
+        for whole in _whole_commands(command):
+            for handed in _scripts_handed_over(whole):
+                if handed == script:
+                    continue
+                reading = _classify_bash(handed, _depth + 1)
+                if reading[0] >= Risk.HIGH:
+                    _raise_to(verdict, "shell-script:", reading)
     # PowerShell's script by PowerShell's rules, under the same floor: the
     # shell rules do not know Remove-Item or iex.
     script = _powershell_script(command) if _depth < _WRAPPER_DEPTH else None
@@ -4161,7 +4356,12 @@ def _mark_carried(verdict, command, _depth):
     # (2026-12-02 review). Never from a heredoc's body: that is a program's
     # input, and its lines are not this shell's commands.
     if _depth < _WRAPPER_DEPTH:
-        for segment in _segments(_without_heredoc_bodies(command)):
+        segments = _segments(_without_heredoc_bodies(command))
+        # `trap 'pwd; rm -rf ~' EXIT` is cut at the `;` in its quotes: the
+        # carriers once more, whole (2026-12-25 review).
+        if any(_may_carry(segment) for segment in segments):
+            segments += [whole for whole in _whole_commands(command) if whole not in segments]
+        for segment in segments:
             for carried in _carried(segment):
                 if carried.strip() in ("", "?"):
                     verdict.bump("carried-unread", Risk.MEDIUM)
@@ -4172,7 +4372,7 @@ def _mark_carried(verdict, command, _depth):
 
 def _mark_across_segments(verdict, command):
     """What takes two commands of the line together to see."""
-    if ("curl" in command or "wget" in command) and _runs_a_download(
+    if ("curl" in command or "wget" in command or "base64" in command) and _runs_a_download(
             _segments(_one_line_strings(_without_heredoc_bodies(command)))):
         verdict.bump("fetch-and-run", Risk.CRITICAL)
 
@@ -4183,6 +4383,13 @@ def _mark_across_segments(verdict, command):
         verdict.bump("secret-variable", Risk.HIGH)
 
 
+def _raise_to(verdict, prefix, reading):
+    """A second reading of words already read counts only where it is worse."""
+    risk, rules, levels = reading
+    if risk > verdict.risk:
+        verdict.bump(prefix + _cause(rules, levels), risk)
+
+
 def _mark_segments(verdict, command, _depth, hidden_glob):
     """Each command of the line, one after the other."""
     # The segments the shell runs as commands: not a heredoc's body, and not
@@ -4190,12 +4397,28 @@ def _mark_segments(verdict, command, _depth, hidden_glob):
     # still read, as they always were, but not for a verb in a word.
     commands = set(_segments(_one_line_strings(_without_heredoc_bodies(command))))
     folder = None
+    grouped = _OPENS_A_GROUP.search(command)
     for segment in _segments(command):
         if segment.strip() in ("}", ")"):
             continue  # the closing half of a group split at its `;`
-        folder = _folder_after(segment, folder)
+        is_command = segment in commands
+        # The same words without the group they close or open, read beside
+        # the segment as it stands, never in its place: it may only raise.
+        # No group on the line, and a `)` ends a call: `run(argv, env=env)`.
+        bare = _without_group_end(segment) if is_command and grouped else segment
+        folder = _folder_after(bare, folder)
         if not _mark_unwrapped(verdict, segment, _depth):
-            _mark_command(verdict, segment, _depth, folder, segment in commands, hidden_glob)
+            _mark_command(verdict, segment, _depth, folder, is_command, hidden_glob)
+        if not is_command or _depth >= _SECOND_READING_DEPTH:
+            continue
+        if bare and bare != segment:
+            beside = _Verdict()
+            if not _mark_unwrapped(beside, bare, _depth):
+                _mark_command(beside, bare, _depth, folder, is_command, hidden_glob)
+            _raise_to(verdict, "", beside.said())
+        body = _opened_body(bare)
+        if body:
+            _raise_to(verdict, "wrapped:", _classify_bash(body, _depth + 1, fragment=True))
 
 
 def _mark_unwrapped(verdict, segment, _depth):
@@ -4225,6 +4448,30 @@ def _mark_unwrapped(verdict, segment, _depth):
     return True
 
 
+# A database gone in one word, as finally as `DROP DATABASE`; and the
+# frameworks' own commands that empty one and build it again. Each read
+# MEDIUM beside `heroku pg:reset`'s CRITICAL and `rails db:drop`'s HIGH
+# (2026-12-25 review). HIGH for these: most are run on a copy at hand.
+_DATABASE_DROPPED = re.compile(r"^\s*(?:\S*/)?dropdb\s|\.dropDatabase\s*\(")
+_DATABASE_WIPED = re.compile(
+    r"\bprisma\s+(?:migrate\s+reset|db\s+push\b.*\s--force-reset)\b"
+    r"|\bsupabase\s+db\s+reset\b"
+    r"|(?:^|[\s:])(?:db:(?:migrate:)?(?:reset|fresh|wipe)|db:schema:load|migrate:(?:fresh|reset|refresh))(?![\w-])"
+    r"|\bmanage\.py\s+(?:flush|reset_db)\b")
+
+
+def _database_gone(token, segment):
+    """(rule, tier) of a command that empties a whole database. A search for
+    these words, or a commit message with them, empties none."""
+    if token in READ_ONLY_COMMANDS or token in ("git", "gh") or re.search(r"\s(?:--help|-h|help)\b", segment):
+        return None
+    if _DATABASE_DROPPED.search(segment):
+        return "database-dropped", Risk.CRITICAL
+    if _DATABASE_WIPED.search(segment):
+        return "database-emptied", Risk.HIGH
+    return None
+
+
 def _mark_command(verdict, segment, _depth, folder, is_command, hidden_glob):
     """One plain command, with nothing wrapped round it."""
     segment = _bare_flags(segment)
@@ -4249,9 +4496,10 @@ def _mark_command(verdict, segment, _depth, folder, is_command, hidden_glob):
     if token == "gh" and any(re.fullmatch(r"(?:-i*X=?|--method=)delete", word, re.I)
                              for word in _gh_api_words(segment) or ()):
         verdict.bump("effect:destroy@project", Risk.HIGH)
-    whole = _whole_place_risk(token, segment)
-    if whole is not None:
-        verdict.bump(*whole)
+    for gone in (_whole_place_risk(token, segment),
+                 _database_gone(token, segment) if is_command else None):
+        if gone is not None:
+            verdict.bump(*gone)
 
     special = _recognised(verdict, segment, token, folder)
     if special is not None:
@@ -4279,6 +4527,12 @@ def _mark_what_it_runs(verdict, segment, token, _depth):
         # MEDIUM (it still runs a command), anything more is HIGH or
         # whatever the command is on its own, if that is worse.
         for inner in _find_runs(segment):
+            if _depth >= _WRAPPER_DEPTH:
+                # Unread, as below: `find . -exec find . -exec …` four
+                # hundred deep ended the hook itself, and the wrist got no
+                # card at all (2026-12-25 review).
+                verdict.bump("wrapped-unread", Risk.CRITICAL)
+                break
             sub_risk, sub_rules, _ = _classify_bash(inner, _depth + 1, fragment=True)
             verdict.bump("find-exec:" + (sub_rules[0] if sub_rules else "?"),
                          Risk.MEDIUM if sub_risk <= Risk.LOW else max(sub_risk, Risk.HIGH))
@@ -4313,7 +4567,7 @@ def _mark_what_it_touches(verdict, segment, token, folder):
 def _recognised(verdict, segment, token, folder):
     """(rule, tier) from the readers that know this tool's own grammar, or
     None. A tool that loads code its folder names is marked here too."""
-    special = _rm_risk(segment) if token == "rm" else None
+    special = _rm_risk(segment) if token in _RMS else None
     if special is None and token == "git":
         special = _git_risk(segment)
         # `cd /tmp/r && git status` is `git -C /tmp/r status`
@@ -4396,6 +4650,29 @@ def _mark_braces(verdict, command, _depth, fragment):
             verdict.bump("brace-expansion:" + _cause(sub_rules, sub_levels).split("brace-expansion:")[-1], sub_risk)
 
 
+_SET_ON_ITS_OWN = re.compile(
+    r"(?:^|[;&|\n({])\s*(?:export\s+|local\s+|readonly\s+)?([A-Za-z_]\w*)="
+    r"(\"[^\"\n$`\\]*\"|'[^'\n]*'|\"?\$\{?HOME\}?/?\"?|[^\s;&|\"'$`()]+)\s*(?=[;\n]|&&|$)")
+
+
+def _places_written_out(command):
+    """``command`` with each variable set on it to a whole place replaced by
+    that place, wherever it is used after."""
+    at = 0
+    while True:
+        found = _SET_ON_ITS_OWN.search(command, at)
+        if not found:
+            return command
+        at = found.end()
+        name, place = found.group(1), _unquoted(found.group(2))
+        if not _names_a_whole_place(place):
+            continue
+        # `~` is no home inside double quotes, where the variable often is.
+        place = re.sub(r"^~(?=/|$)", "$HOME", place)
+        used = re.compile(r"\$(?:%s(?!\w)|\{%s\})" % (name, name))
+        command = command[:at] + used.sub(lambda _m, place=place: place, command[at:])
+
+
 def _mark_respelled(verdict, command, _depth, fragment):
     """The line as the shell reads it once its escapes are undone."""
     # `$'…'` decoded, read beside the line as written: `\x2e` is a dot to
@@ -4405,6 +4682,13 @@ def _mark_respelled(verdict, command, _depth, fragment):
         if decoded != command:
             sub_risk, sub_rules, sub_levels = _classify_bash(decoded, _depth + 1, fragment)
             verdict.bump("ansi-c-quoted:" + _cause(sub_rules, sub_levels).split("ansi-c-quoted:")[-1], sub_risk)
+
+    # `D=~; rm -rf $D` is `rm -rf ~` (#1491). Only a variable set on this
+    # line to the home folder, every home, the root or a system folder.
+    respelled = (_places_written_out(command)
+                 if _depth < _SECOND_READING_DEPTH and "$" in command and "=" in command else command)
+    if respelled != command:
+        _raise_to(verdict, "", _classify_bash(respelled, _depth + 1, fragment))
 
     # A backslash before a line end joins the two lines for the shell, and
     # the split above reads them as two commands: `rm \<newline> -rf ~` was an rm
@@ -4447,14 +4731,17 @@ _PS_NET_DELETE = re.compile(
     r"\[(?:System\.)?IO\.Directory\]::Delete\(\s*(\"[^\"\n]*\"|'[^'\n]*'|[^,)\n]+),\s*\$true", re.I)
 _PS_FETCH = r"\b(?:iwr|irm|curl|wget|Invoke-WebRequest|Invoke-RestMethod|DownloadString|DownloadFile)\b"
 _PS_RULES = [
-    ("fetch-and-run", re.compile(
-        _PS_FETCH + r"[\s\S]*\|\s*(?:iex|Invoke-Expression)\b"
-        r"|\b(?:iex|Invoke-Expression)\b[^;\n]*" + _PS_FETCH, re.I), Risk.CRITICAL),
+    ("fetch-and-run", _Either(
+        _Then(_PS_FETCH, r"\|\s*(?:iex|Invoke-Expression)\b", "", re.I),
+        _Then(r"\b(?:iex|Invoke-Expression)\b", _PS_FETCH, r";\n", re.I)), Risk.CRITICAL),
     # A script handed over in base64: nobody has read it.
     ("encoded-command", re.compile(
         r"\b(?:powershell|pwsh)(?:\.exe)?\b[^;|\n]*\s-e(?:c|nc\w*)?\s+[\"']?[A-Za-z0-9+/=]{8,}", re.I),
      Risk.CRITICAL),
     ("format-disk", re.compile(r"\b(?:Format-Volume|Clear-Disk|Initialize-Disk|Remove-Partition)\b", re.I),
+     Risk.CRITICAL),
+    # A drive is `/` by now (_ps_as_paths).
+    ("format-disk", re.compile(r"(?:^|[;|&{(\n\"'])\s*format(?:\.com|\.exe)?\s+/(?=[\s\"']|$)", re.I),
      Risk.CRITICAL),
     ("process-kill", re.compile(r"\b(?:Stop|Restart)-Computer\b", re.I), Risk.HIGH),
     ("sudo", re.compile(r"-Verb\s+[\"']?RunAs\b", re.I), Risk.HIGH),
@@ -5771,7 +6058,7 @@ def plan_text(tool_input, event=None, plans_dir=None):
     pass it as ``tool_input["plan"]``; since about 2026-10 the call comes
     with an empty input and the plan sits in a file, named by
     ``planFilePath`` or by the transcript (2026-10-13: every plan on the
-    wrist read "Claude has a plan", with nothing to read). A path the call
+    wrist read "Your agent has a plan", with nothing to read). A path the call
     itself names must be inside the plans folder, because the model writes
     the call; the transcript's is written by Claude Code. "" when none is
     found — the card then says so, and still waits for the human."""
@@ -5840,7 +6127,7 @@ def _plan_card(tool_input, risk, headline_chars, detail_chars, auto_mode=False):
         "kind": "question",
         "plan_card": True,
         "tier": risk.name,
-        "headline": _fit("Plan: %s" % title if title else "Claude has a plan",
+        "headline": _fit("Plan: %s" % title if title else "Your agent has a plan",
                          TEXT_CHARS),
         "detail": _fit(" · ".join(options + [PLAN_KEEP]), detail_chars),
         "options": options,
@@ -6011,7 +6298,7 @@ def question_cards(card, tool_input, headline_chars=HEADLINE_CHARS,
     cards = []
     for index, (question, header, pairs, multi) in enumerate(found):
         options = [label for label, _ in pairs]
-        question = _fit_lines(question, TEXT_CHARS) or "Claude has a question"
+        question = _fit_lines(question, TEXT_CHARS) or "Your agent has a question"
         if len(found) > 1:
             question = "%d of %d · %s" % (index + 1, len(found), question)
         one = dict(card, kind="question",
@@ -7258,6 +7545,19 @@ def prepare_codex_sync(event, policy):
         return False
 
 
+def _whole_characters(event):
+    """The event with half an emoji (a lone UTF-16 surrogate, left by a
+    program that cuts text by UTF-16) shown as the unreadable mark. It has no
+    UTF-8, so the card could not be made and never reached the wrist: only
+    the terminal asked (2026-12-25 review)."""
+    text = json.dumps(event, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+        return event
+    except UnicodeEncodeError:
+        return json.loads(text.encode("utf-8", "surrogatepass").decode("utf-8", "replace"))
+
+
 def run_hook(stdin=None, stdout=None, agent=None):
     """Hook mode: read the event from stdin, write the decision to stdout.
 
@@ -7275,6 +7575,7 @@ def run_hook(stdin=None, stdout=None, agent=None):
         event = json.loads(raw) if raw and raw.strip() else {}
         if not isinstance(event, dict):
             raise ValueError("event is not a JSON object")
+        event = _whole_characters(event)
         if agent != "codex" and event.get("hook_event_name") == GATE_EVENT:
             gate = wrist_gate(event)
             if gate is not None:
@@ -7686,15 +7987,31 @@ def _install_login_file():
 
 def rename_old_login_file():
     """A helper before 2026-11 named its Linux or Windows login file after
-    one of its parts ("Tapproval relay"). Write it again under the
-    product's name, and only where an old one is: an install that never
-    had a login file gains none. True when one was rewritten."""
+    one of its parts ("Tapproval relay"), and one before 2026-12-25 wrote a
+    path on Windows that cmd misreads (tapproval_host.batch_path). Write it
+    again, and only where such a one is: an install that never had a login
+    file gains none. True when one was rewritten."""
     if _host.is_mac():
         return False
     target = _login_file()
-    if not any(os.path.exists(old) for old in _host.old_login_file_paths(target)):
+    if not (any(os.path.exists(old) for old in _host.old_login_file_paths(target))
+            or _misread_by_cmd(target)):
         return False
     return _install_login_file()
+
+
+def _misread_by_cmd(target):
+    """True for a Windows login file with letters beyond plain ones in it
+    that writing it again would take out."""
+    if not _host.is_windows():
+        return False
+    try:
+        with open(target, "rb") as handle:
+            written = handle.read()
+    except OSError:
+        return False
+    return (not written.isascii()
+            and _host.login_file_text(sys.executable, _relay_path()).isascii())
 
 
 def _remove_old_login_files(target):
@@ -8321,13 +8638,23 @@ def run_codex_plugin_hook(stdin=None, stdout=None):
     return run_hook(stdin=stdin, stdout=stdout, agent="codex")
 
 
+def _claude_code_here():
+    """True when Claude Code is on this computer."""
+    import shutil
+    return bool(shutil.which("claude") or os.path.isdir(os.path.dirname(_settings_path())))
+
+
 def _claude_code_waiting():
     """True when Claude Code is on this computer but Base is not in it."""
-    import shutil
-    if not (shutil.which("claude") or os.path.isdir(os.path.dirname(_settings_path()))):
-        return False
-    return not (_settings_handlers(_read_settings_quietly(_settings_path()))
-                or _plugin_install())
+    return _claude_code_here() and not (
+        _settings_handlers(_read_settings_quietly(_settings_path())) or _plugin_install())
+
+
+# The watch app names no product, so the computer, which knows both, says
+# which is which: here, in --status and at the end of install.sh (owner,
+# 2026-12-24). Only where both are here: one alone needs no telling apart.
+WHICH_IS_WHICH = ("on your watch, Claude Code is Agent A and Codex is Agent B. "
+                  "Name them yourself there: Settings, Agent names")
 
 
 CODEX_PLUGIN_WELCOME = ("Tapproval is set up for Codex. Open Tapproval on your "
@@ -8360,7 +8687,11 @@ def run_codex_plugin_start(stdin=None, stdout=None):
     output = {}
     stamp = os.path.join(os.path.expanduser("~"), ".tapproval", "data", "codex-plugin-welcomed")
     if not os.path.exists(stamp):
-        note = CODEX_PLUGIN_WELCOME + (CLAUDE_CODE_OFFER if _claude_code_waiting() else "")
+        note = CODEX_PLUGIN_WELCOME
+        if _claude_code_waiting():
+            note += CLAUDE_CODE_OFFER
+        elif _claude_code_here():
+            note += " " + WHICH_IS_WHICH[0].upper() + WHICH_IS_WHICH[1:] + "."
         output = {"systemMessage": note, "hookSpecificOutput": {
             "hookEventName": "SessionStart", "additionalContext": note}}
         try:
@@ -8509,11 +8840,14 @@ def _command_path():
 def command_text(python, script):
     """The launcher: two lines that hand every word to this file."""
     if _host.is_windows():
-        # One line, so cmd has read all of it before ``uninstall`` deletes
-        # the file it is reading.
+        # ``(goto)`` leaves the file, and cmd still runs the rest of the
+        # line it has read. So ``uninstall`` can delete the file without
+        # "The batch file cannot be found", and the program's own exit code
+        # is the command's; ``& exit /b`` lost both (2026-12-25 review).
         return ('@echo off\r\nrem %s. Its installer wrote this file; '
-                'its uninstall removes it.\r\n"%s" "%s" %s %%* & exit /b\r\n'
-                % (_COMMAND_MARK, python, script, COMMAND_FLAG))
+                'its uninstall removes it.\r\n(goto) 2>nul & "%s" "%s" %s %%*\r\n'
+                % (_COMMAND_MARK, _host.batch_path(python), _host.batch_path(script),
+                   COMMAND_FLAG))
     def quoted(word):
         return "'%s'" % word.replace("'", "'\\''")
     return ("#!/bin/sh\n# %s. Its installer wrote this file; its uninstall "
@@ -9333,6 +9667,8 @@ def run_status():
                   "and choose \"Trust all and continue\" (or in the ChatGPT app: Settings, Hooks, \"Trust all\")")
     elif os.path.isdir(_codex_home()) and not codex_plugin_enabled():
         print("Codex         : not wired \u2014 re-run --install to add it")
+    if (codex_wired or codex_plugin_enabled()) and _claude_code_here():
+        print("Which         : " + WHICH_IS_WHICH)
     print("Version       : %s" % __version__)
     if f["login_item"]:
         print("Reboot        : the relay wakes again at login")

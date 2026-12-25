@@ -544,7 +544,12 @@ def _install(pin, wait_for_bridge, home):
         except (InstallError, OSError) as error:
             # Every failure after the swap undoes it. Left half-done, the
             # new bridge would read as "current" and never be retried.
-            not_back = _roll_back(app, previous, had_previous, was)
+            try:
+                not_back = _roll_back(app, previous, had_previous, was)
+            except OSError as undo:
+                # A full disk while the old bridge's job file is written,
+                # say: thrown from here it hid why the install failed (#1491).
+                not_back = str(undo)
             reason = getattr(error, "strerror", None) or str(error)
             if not_back:
                 # Both reasons, or the first is lost under the second
