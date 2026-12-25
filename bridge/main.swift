@@ -228,18 +228,19 @@ func log(_ message: String) {
     record["plan"] = encryptedOnly ? nil : card.plan
     record["facts"] = encryptedOnly ? nil : facts
     // What is being done also travels encrypted (#645 S12): CloudKit seals
-    // `encryptedValues` with a key in the user's iCloud Keychain, so Apple
-    // cannot read it even without Advanced Data Protection. A field is plain
-    // or encrypted for life, hence the new names. The plain copies above go
-    // once this computer's watch reads these (`encryptedOnly`, #820);
-    // headline and tier stay plain for good: the alert is built from them.
+    // `encryptedValues`, which with Advanced Data Protection on only the
+    // user's own devices can open. A field is plain or encrypted for life,
+    // hence the new names. The plain copies go once this computer's watch
+    // reads these (`encryptedOnly`, #820); headline and tier stay plain for
+    // good: the alert is built from them. Every watch that reads `encPlan`
+    // draws marks, so the plan goes sealed with its bold kept.
     record.encryptedValues["encDetail"] = card.detail
-    record.encryptedValues["encPlan"] = card.plan
+    record.encryptedValues["encPlan"] = card.planMarked ?? card.plan
     record.encryptedValues["encFacts"] = facts
     record["sessionId"] = card.sessionID
     record["canAlways"] = card.canAlways.map { ($0 ? 1 : 0) as Int64 }
     record["sessionTitle"] = card.sessionTitle
-    record["planMarked"] = card.planMarked
+    record["planMarked"] = encryptedOnly ? nil : card.planMarked
     record["allowLabel"] = card.allowLabel
     record["denyLabel"] = card.denyLabel
     record["agent"] = card.agent

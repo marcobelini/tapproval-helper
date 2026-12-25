@@ -609,6 +609,23 @@ class TestAnICloudCardIsTheWholeCard:
             "the flip alone must re-save relay-info, or its plain key stays"
         assert 'case updatedWatch = "updated_watch"' in bridge
 
+    def test_a_plan_leaves_no_readable_copy_once_the_watch_has_updated(self):
+        """2026-12-25 review: the plan's plain copy stopped with #820, but
+        the same plan with its bold kept (planMarked, #461) still went out
+        readable on every plan card, while the privacy page said Apple saw
+        only the headline and the mark. Sealed, the marked text is the one
+        to send: every watch that reads encPlan draws it."""
+        bridge = self._read("Bridge", "main.swift")
+        mirror = bridge.split("func mirror(", 1)[1].split("\nfunc ", 1)[0]
+        written = re.findall(r'record\["planMarked"\] = (.+)', mirror)
+        assert written == ["encryptedOnly ? nil : card.planMarked"], written
+        sealed = re.findall(r'encryptedValues\["encPlan"\] = (.+)', mirror)
+        assert sealed == ["card.planMarked ?? card.plan"], sealed
+        model = self._read("Tapproval", "RelayModel.swift")
+        source = model.split("var planSource: String? {", 1)[1].split("\n    }\n", 1)[0]
+        assert "return plan" in source
+        assert "MarkdownLines(text: plan" in self._read("Tapproval", "Cards.swift")
+
     def test_the_key_reaches_icloud_soon_after_a_start(self, tmp_path):
         """The bridge's first try at putting the relay's key in iCloud came
         before the relay it had just woken was listening, and the next try
