@@ -818,6 +818,106 @@ class TestCodexThreads:
             "kind": "code", "text": "print('ok')", "lang": "python"}
         assert info["reset"] is True and info["mark"] == path.stat().st_size
 
+    @staticmethod
+    def _memory_citation(body="MEMORY.md:10-12|note=[fixture provenance]"):
+        return ("<oai-mem-citation>\n<citation_entries>\n" + body
+                + "\n</citation_entries>\n<rollout_ids>\nfixture-rollout-id\n"
+                "</rollout_ids>\n</oai-mem-citation>")
+
+    @pytest.mark.parametrize("channel", [None, "final", "commentary"])
+    @pytest.mark.parametrize("closed", [True, False])
+    @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+    def test_memory_citations_are_hidden_in_text_blocks_and_completion_preview(
+            self, tmp_path, monkeypatch, channel, closed, newline):
+        import codex_sessions as cx
+        citation = self._memory_citation()
+        if not closed:
+            citation = citation.removesuffix("</oai-mem-citation>")
+        visible = "Fixed **the connection**.\n\n- Watch works\n- Phone clears"
+        message = {"type": "message", "role": "assistant", "channel": channel,
+                   "content": [{"type": "output_text", "text": visible},
+                               {"type": "output_text", "text": citation}]}
+        path = tmp_path / "rollout.jsonl"
+        original = self._message("user", "Status") + self._line("response_item", message)
+        original_bytes = original.replace("\n", newline).encode("utf-8")
+        path.write_bytes(original_bytes)
+        actual = cx.thread_info(str(path), 0, use_catalog=False)
+        expected = tmp_path / "visible.jsonl"
+        expected_text = self._message("user", "Status") + self._message("assistant", visible)
+        expected.write_bytes(expected_text.replace("\n", newline).encode("utf-8"))
+        wanted = cx.thread_info(str(expected), 0, use_catalog=False)
+        assert actual["turns"] == wanted["turns"]
+        assert actual["mark"] == len(original_bytes)
+        assert path.read_bytes() == original_bytes
+        from wrist_turns import _codex_read, answered
+        monkeypatch.setattr(cx, "_catalog_runtime", lambda _path: None)
+        monkeypatch.setattr(cx, "find_rollout", lambda _sid: str(path))
+        completion_turns, _over, _path = _codex_read("fixture-session")
+        assert "fixture provenance" not in answered(completion_turns, True, 0)[1]
+
+    def test_memory_citation_only_message_is_not_a_blank_turn_or_a_tool_boundary(self, tmp_path):
+        import codex_sessions as cx
+        path = tmp_path / "rollout.jsonl"
+        path.write_text(self._message("assistant", self._memory_citation()))
+        info = cx.thread_info(str(path), 0, use_catalog=False)
+        assert info["turns"] == []
+        assert info["mark"] == path.stat().st_size
+
+    def test_memory_citations_do_not_attach_images_or_clip_the_visible_tail(self, tmp_path, monkeypatch):
+        import codex_sessions as cx
+        citation = self._memory_citation("![hidden](secret.png)\n" + "private fixture " * 3000)
+        raw = "Visible before.\n\n" + citation + "\n\nVisible after."
+        seen = []
+        monkeypatch.setattr(cx, "_reply_images", lambda raw, cwd: seen.append(raw) or [])
+        path = tmp_path / "rollout.jsonl"
+        path.write_text(self._message("assistant", raw))
+        turn = cx.thread_info(str(path), 0, use_catalog=False)["turns"][0]
+        assert turn["text"] == "Visible before.\n\nVisible after."
+        assert "images" not in turn
+        assert "secret.png" not in seen[0] and "private fixture" not in seen[0]
+        assert "Visible after." in seen[0]
+
+    def test_memory_citation_filter_preserves_user_messages_and_literal_examples(self, tmp_path):
+        import codex_sessions as cx
+        from watch_dashboard import plain_text
+        citation = self._memory_citation()
+        examples = [
+            "Read MEMORY.md:10-12 and explain it.",
+            "An inline `<oai-mem-citation>` example is not metadata.",
+            "> <oai-mem-citation>\n> quoted example\n> </oai-mem-citation>",
+            "```xml\n" + citation + "\n```",
+            "~~~~xml\n" + citation + "\n~~~\nstill code\n~~~~",
+            "    <oai-mem-citation>\n    indented code\n    </oai-mem-citation>",
+            "<different-tag>keep this content</different-tag>",
+        ]
+        path = tmp_path / "rollout.jsonl"
+        path.write_text(self._message("user", citation)
+                        + "".join(self._message("assistant", example) for example in examples))
+        turns = cx.thread_info(str(path), 0, limit=30, use_catalog=False)["turns"]
+        assert turns[0]["text"] == plain_text(citation)
+        assert [turn["text"] for turn in turns[1:]] == [plain_text(example) for example in examples]
+
+    def test_memory_citations_are_hidden_on_cold_reads_and_incremental_polls(self, tmp_path):
+        import codex_sessions as cx
+        path = tmp_path / "rollout.jsonl"
+        path.write_text(self._message("assistant", "First."))
+        before = cx.thread_info(str(path), 0, use_catalog=False)
+        raw = ("Second.\n" + self._memory_citation("```text\nhidden code\n```")
+               + "\n" + self._memory_citation() + "\nThird.")
+        added = self._message("assistant", raw).encode("utf-8")
+        with path.open("ab") as handle:
+            handle.write(added[:-1])
+        assert cx.thread_info(str(path), before["mark"], use_catalog=False)["turns"] == []
+        with path.open("ab") as handle:
+            handle.write(added[-1:])
+        delta = cx.thread_info(str(path), before["mark"], use_catalog=False)
+        assert [turn["text"] for turn in delta["turns"]] == ["Second.\nThird."]
+        assert delta["turns"][0]["n"] == before["mark"]
+        cx._THREADS.pop(str(path))
+        cold = cx.thread_info(str(path), before["mark"], use_catalog=False)
+        assert cold["reset"] is True
+        assert cold["turns"][-1] == delta["turns"][0]
+
     def test_complete_lines_catch_up_once_with_stable_numbers(self, tmp_path):
         import codex_sessions as cx
         path = tmp_path / "rollout.jsonl"

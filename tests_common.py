@@ -45,6 +45,9 @@ from unittest import mock
 import bridge_install
 import crash_report
 import watch_permission_tool as wpt
+import relay_network
+import relay_state
+import relay_tunnel
 import watch_relay
 import watch_dashboard
 import tapproval_wire
@@ -115,9 +118,9 @@ def _no_leftover_conditions():
     wrong reason. Cleared around every test, once, here — two classes
     used to carry their own copy, one of them rebinding the dict out
     from under the lock that guards it."""
-    watch_relay._CONDITIONS.clear()
+    relay_state._CONDITIONS.clear()
     yield
-    watch_relay._CONDITIONS.clear()
+    relay_state._CONDITIONS.clear()
 
 
 def _serve(server):
@@ -271,8 +274,23 @@ def _no_real_tunnel_record(tmp_path, monkeypatch):
     somewhere of their own on top of this.
     """
     monkeypatch.setenv("TAPPROVAL_TUNNEL_STATE", str(tmp_path / "tunnel.json"))
-    monkeypatch.setattr(watch_relay, "TUNNEL_STATE", str(tmp_path / "tunnel.json"))
-    monkeypatch.setattr(watch_relay, "TUNNEL_LOG", str(tmp_path / "tunnel.log"))
+    monkeypatch.setattr(relay_tunnel, "TUNNEL_STATE", str(tmp_path / "tunnel.json"))
+    monkeypatch.setattr(relay_tunnel, "TUNNEL_LOG", str(tmp_path / "tunnel.log"))
+
+
+@pytest.fixture(autouse=True)
+def _no_live_relay(monkeypatch):
+    """No test may ask the relay this computer really runs. ``--status``
+    does: fourteen tests read the owner's live one, most of them signed
+    with its real key, and then its away address over the internet
+    (2026-12-25). Refused here, as on a computer with no relay running."""
+    connect = socket.create_connection
+
+    def unless_live(address, *args, **kwargs):
+        if address[1] == crc.RELAY_PORT:
+            raise ConnectionRefusedError("a test asked for the live relay")
+        return connect(address, *args, **kwargs)
+    monkeypatch.setattr(socket, "create_connection", unless_live)
 
 
 @pytest.fixture(autouse=True)
@@ -306,7 +324,11 @@ def _module_caches(module):
     return {name: value for name, value in vars(module).items() if _CACHE_NAME.match(name)}
 
 
-def _reset_module_caches(monkeypatch, modules=(watch_relay, watch_dashboard)):
+# The product files that hold a cache; the test of this looks for others.
+CACHED_MODULES = (watch_relay, relay_network, watch_dashboard)
+
+
+def _reset_module_caches(monkeypatch, modules=CACHED_MODULES):
     """Give each cache a fresh, empty value of its own kind for this test;
     monkeypatch puts the originals back after. A kind it does not know is
     an error, not a skip: a cache left alone is the leak this prevents."""
@@ -328,7 +350,7 @@ def _fresh_module_caches(monkeypatch):
     # undoes: its secret then replaced the one a later test passed to
     # start_tunnel. Hidden while those tests ran first in one file; the
     # split by topic ran them later (#1117, 2026-12-18).
-    monkeypatch.setattr(watch_relay, "_TUNNEL_HANDLER", None)
+    monkeypatch.setattr(relay_tunnel, "_TUNNEL_HANDLER", None)
 
 
 @pytest.fixture
@@ -458,8 +480,9 @@ def _no_real_home_files(tmp_path, monkeypatch):
     # The folder the helper keeps its files in, and the home folder they
     # once lay loose in: a relay a test starts makes the one and moves out
     # of the other.
-    monkeypatch.setattr(watch_relay, "TAPPROVAL_DIR", str(home / "tapproval"))
-    monkeypatch.setattr(watch_relay, "LEGACY_HOME", str(home / "loose"))
+    for module in (relay_state, watch_relay):       # both read them (#717)
+        monkeypatch.setattr(module, "TAPPROVAL_DIR", str(home / "tapproval"))
+        monkeypatch.setattr(module, "LEGACY_HOME", str(home / "loose"))
     # And no test may read the owner's own Claude Code transcripts. Routes
     # that list sessions walked ~/.claude/projects — on this machine a
     # 97 MB transcript among them — so a routing test could time out
@@ -631,7 +654,7 @@ def _fake_cloudflared(monkeypatch, url, calls=None):
     and records how it was started."""
     import tempfile
     log = os.path.join(tempfile.mkdtemp(), "tunnel.log")
-    monkeypatch.setattr(watch_relay, "TUNNEL_LOG", log)
+    monkeypatch.setattr(relay_tunnel, "TUNNEL_LOG", log)
 
     class Proc:
         pid = 5151
@@ -816,8 +839,8 @@ def _unreported_none_returns(func):
 
     def notes(node):
         return any(isinstance(sub, ast.Call)
-                   and isinstance(sub.func, ast.Name)
-                   and sub.func.id == "note_condition"
+                   and "note_condition" in (getattr(sub.func, "id", None),
+                                            getattr(sub.func, "attr", None))
                    for sub in ast.walk(node))
 
     def announced(stmt):
@@ -916,6 +939,26 @@ def _make_app(path, version, item_label=None):
             plistlib.dump({"Label": item_label}, handle)
 
 
+# What macOS does that _FakeMac imitates, and the day somebody last saw a real
+# Mac do it (#917). A fake keeps an assumption alive after Apple changes it:
+# helper 1.1.80 passed its tests and failed every Mac moving from bridge
+# 1.0.3. e2e_login_item.py asks the real macOS; move a date when it has.
+MAC_QUIRKS = {
+    "stale_enabled":
+        ("enabled", "With the old job file of the same label booted out and "
+         "deleted, --login-status still says this though launchd holds no job.",
+         "2026-10-24"),
+    "managed_by":
+        ("managed_by = com.apple.xpc.ServiceManagement", "What launchctl print "
+         "says of a job only when the app registered it as a login item.",
+         "2026-10-24"),
+}
+
+
+def mac_quirk(name):
+    return MAC_QUIRKS[name][0]
+
+
 class _FakeMac:
     """ditto, codesign and spctl as a Developer ID, notarized bridge would
     answer them, each answer changeable to the failure a test is about."""
@@ -951,14 +994,14 @@ class _FakeMac:
             self.registered.pop(bridge_install.item_label(app), None)
             self.stale_enabled = False
         if bridge_install.item_label(app) not in self.registered:
-            return 0, "enabled" if self.stale_enabled else "not-registered"
+            return 0, mac_quirk("stale_enabled") if self.stale_enabled else "not-registered"
         return 0, "requires-approval" if self.switched_off else "enabled"
 
     def _launchctl_print(self, command):
         label = command[2].rsplit("/", 1)[-1]
         held = set(self.registered)
         if label in held and not self.switched_off:
-            return 0, "\tmanaged_by = com.apple.xpc.ServiceManagement\n"
+            return 0, "\t%s\n" % mac_quirk("managed_by")
         return 113, 'Could not find service "%s"' % label
 
     def __call__(self, command, timeout=60):
@@ -1081,12 +1124,14 @@ def _signing_tools_missing():
 # What `from tests_common import *` hands every test file: all of the
 # above, underscored names included, as when the suite was one file.
 __all__ = [
+    'MAC_QUIRKS',
     'CODEX_PLUGIN_DIR',
     'HELPER_DIR',
     'PATIENCE',
     'Path',
     'Risk',
     '_BASH',
+    'CACHED_MODULES',
     '_CACHE_NAME',
     '_FakeMac',
     '_HAS_OPENSSL',
@@ -1124,6 +1169,7 @@ __all__ = [
     '_no_crash_hooks_left_behind',
     '_no_cryptokit',
     '_no_leftover_conditions',
+    '_no_live_relay',
     '_no_real_bridge',
     '_no_real_claude_config',
     '_no_real_codex',
@@ -1175,6 +1221,9 @@ __all__ = [
     'pytest',
     're',
     'relay_call',
+    'relay_network',
+    'relay_state',
+    'relay_tunnel',
     'settings',
     'shlex',
     'shutil',

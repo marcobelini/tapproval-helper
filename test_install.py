@@ -10,19 +10,21 @@ from tests_common import *
 
 class TestModuleCachesStartEmpty:
     def test_every_cache_is_found_and_emptied(self, monkeypatch):
-        names = set(_module_caches(watch_relay)) | set(_module_caches(watch_dashboard))
+        names = set().union(*map(_module_caches, CACHED_MODULES))
+        for module in (relay_state, relay_tunnel):
+            assert not _module_caches(module), "%s: add it to CACHED_MODULES" % module.__name__
         assert {"_SKILLS_CACHE", "_TAILSCALE_CACHE", "_RECAP_CACHE", "_META_CACHE",
                 "_ORIGIN_CACHE", "_AT_MAC_CACHE", "_AUDIT_PATH_MEMO"} <= names
         # Fill every one, as an earlier test would, then reset as the
         # fixture does before the next test.
-        for module in (watch_relay, watch_dashboard):
+        for module in CACHED_MODULES:
             for name, value in _module_caches(module).items():
                 if isinstance(value, dict):
                     value["left over"] = "by an earlier test"
                 else:
                     monkeypatch.setattr(module, name, ("left", "over"))
         _reset_module_caches(monkeypatch)
-        for module in (watch_relay, watch_dashboard):
+        for module in CACHED_MODULES:
             for name, value in _module_caches(module).items():
                 assert not any(v is not None for v in (value.values() if isinstance(value, dict)
                                                         else value)), name
@@ -34,6 +36,24 @@ class TestModuleCachesStartEmpty:
         fake._ODD_CACHE = ["a list"]
         with pytest.raises(TypeError, match="_ODD_CACHE"):
             _reset_module_caches(monkeypatch, modules=(fake,))
+
+
+class TestTheFakeMacIsDated:
+    """#917: an assumption nobody re-checks is how a fake keeps a suite green
+    after the real thing changed."""
+
+    def test_every_quirk_has_a_day_somebody_saw_it(self):
+        import datetime
+        for name, (_said, meaning, seen) in MAC_QUIRKS.items():
+            assert datetime.date.fromisoformat(seen) <= datetime.date.today(), name
+            assert meaning.endswith("."), "%s: say what it means, in a sentence" % name
+
+    def test_every_quirk_is_one_the_fake_reads(self):
+        import inspect
+        source = inspect.getsource(_FakeMac)
+        for name, (said, _meaning, _seen) in MAC_QUIRKS.items():
+            assert 'mac_quirk("%s")' % name in source, "%s: named and read nowhere" % name
+            assert len(said) < 10 or said not in source, "%s is spelled out beside the table" % name
 
 
 class TestInstaller:
@@ -387,8 +407,8 @@ class TestTheShortCommand:
     def test_the_windows_launcher_is_one_line_cmd_has_read_whole(self, monkeypatch):
         monkeypatch.setattr(crc._host, "is_windows", lambda: True)
         text = crc.command_text(r"C:\py\python.exe", r"C:\h\ClaudeRiskClassifier.py")
-        assert text.endswith('"C:\\py\\python.exe" "C:\\h\\ClaudeRiskClassifier.py" '
-                             '--tapproval %* & exit /b\r\n')
+        assert text.endswith('\r\n(goto) 2>nul & "C:\\py\\python.exe" '
+                             '"C:\\h\\ClaudeRiskClassifier.py" --tapproval %*\r\n')
         monkeypatch.setenv("TAPPROVAL_COMMAND_DIR", "bin")
         assert crc._command_path() == os.path.join("bin", "tapproval.cmd")
 
@@ -415,12 +435,23 @@ class TestInstallerCLI:
             capture_output=True, text=True, env=env, timeout=30,
         )
 
+    def _status(self, tmp_path):
+        """--status, told of a port nobody listens on: a program of its own
+        is past _no_live_relay, and asked the relay this computer runs."""
+        env = dict(os.environ, CLAUDE_SETTINGS_PATH=str(tmp_path / "settings.json"),
+                   CLAUDE_RISK_AUDIT_LOG=str(tmp_path / "audit.jsonl"))
+        code = ("import sys, ClaudeRiskClassifier as c; "
+                "c.RELAY_URL = 'http://127.0.0.1:1'; sys.exit(c.main(['--status']))")
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                              env=env, timeout=30, cwd=os.path.dirname(crc.__file__))
+        assert done.returncode == 0, done.stderr
+        return done.stdout
+
     def test_install_then_status_then_uninstall(self, tmp_path):
         assert self._run(["--install"], tmp_path).returncode == 0
-        status = self._run(["--status"], tmp_path)
-        assert "Installed     : yes" in status.stdout
+        assert "Installed     : yes" in self._status(tmp_path)
         assert self._run(["--uninstall"], tmp_path).returncode == 0
-        assert "Installed     : no" in self._run(["--status"], tmp_path).stdout
+        assert "Installed     : no" in self._status(tmp_path)
 
     def test_installed_hook_command_actually_runs(self, tmp_path):
         """The command written into settings.json must work as written."""
@@ -1125,6 +1156,30 @@ class TestSelfStartingRelay:
 
 
 class TestStatusRelayAwareness:
+    def test_the_suite_never_asks_the_live_relay(self, monkeypatch):
+        """_no_live_relay (tests_common.py), against a listener standing in
+        for the relay this computer runs: nobody may knock."""
+        with socket.socket() as live:
+            live.bind(("127.0.0.1", 0))
+            live.listen(1)
+            live.settimeout(0.3)
+            port = live.getsockname()[1]
+            monkeypatch.setattr(crc, "RELAY_PORT", port)
+            monkeypatch.setattr(crc, "RELAY_URL", "http://127.0.0.1:%d" % port)
+            assert crc._relay_json("/health") is None
+            with pytest.raises(socket.timeout):
+                live.accept()
+
+    def test_no_shared_fixture_is_left_off_the_list(self):
+        """A topic file gets only what tests_common's __all__ names, so a
+        guard missing from it protects nothing and says nothing: the one
+        above did just that when it was written."""
+        shared = sys.modules["tests_common"]
+        source = Path(shared.__file__).read_text(encoding="utf-8")
+        fixtures = re.findall(r"^@pytest\.fixture\b.*\ndef (\w+)", source, re.M)
+        assert len(fixtures) > 15
+        assert [name for name in fixtures if name not in shared.__all__] == []
+
     def test_status_reports_wired_relay(self, tmp_path, monkeypatch, capsys):
         monkeypatch.setenv("CLAUDE_SETTINGS_PATH", str(tmp_path / "s.json"))
         monkeypatch.setenv("CLAUDE_RISK_AUDIT_LOG", str(tmp_path / "a.jsonl"))
@@ -1174,8 +1229,8 @@ class TestAnUpdateKeepsTheAwayAddress:
 
     @pytest.fixture(autouse=True)
     def _state(self, monkeypatch):
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", None)
-        monkeypatch.setattr(watch_relay, "TUNNEL_PROBE_GAP", 0)
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", None)
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_PROBE_GAP", 0)
         watch_relay.clear_condition("tunnel")
         yield
         watch_relay.clear_condition("tunnel")
@@ -1183,26 +1238,26 @@ class TestAnUpdateKeepsTheAwayAddress:
     def test_the_probe_waits_out_a_bad_edge(self, monkeypatch):
         replies = iter([False, False, True])
         calls = []
-        monkeypatch.setattr(watch_relay, "_tunnel_answers",
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers",
                             lambda url, token: calls.append(url) or next(replies))
-        assert watch_relay._tunnel_answers_soon(self.URL, "tok", tries=5)
+        assert relay_tunnel._tunnel_answers_soon(self.URL, "tok", tries=5)
         assert len(calls) == 3, "stops at the first real answer"
 
     def test_the_probe_gives_up_after_its_tries(self, monkeypatch):
         calls = []
-        monkeypatch.setattr(watch_relay, "_tunnel_answers",
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers",
                             lambda url, token: calls.append(url) or False)
-        assert not watch_relay._tunnel_answers_soon(self.URL, "tok", tries=4)
+        assert not relay_tunnel._tunnel_answers_soon(self.URL, "tok", tries=4)
         assert len(calls) == 4
 
     def test_adoption_survives_one_bad_reply(self, monkeypatch):
         replies = iter([False, True])
-        monkeypatch.setattr(watch_relay, "_cloudflared", lambda: "/usr/bin/true")
-        monkeypatch.setattr(watch_relay, "_adoptable_tunnel",
+        monkeypatch.setattr(relay_tunnel, "_cloudflared", lambda: "/usr/bin/true")
+        monkeypatch.setattr(relay_tunnel, "_adoptable_tunnel",
                             lambda port: {"pid": 4242, "url": self.URL, "port": port})
-        monkeypatch.setattr(watch_relay, "_tunnel_answers",
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers",
                             lambda url, token: next(replies))
-        monkeypatch.setattr(watch_relay, "_reap_stale_tunnels",
+        monkeypatch.setattr(relay_tunnel, "_reap_stale_tunnels",
                             lambda port, keep=None: None)
 
         def no_new_tunnel(*a, **k):
@@ -1210,22 +1265,22 @@ class TestAnUpdateKeepsTheAwayAddress:
         monkeypatch.setattr(watch_relay.subprocess, "Popen", no_new_tunnel)
         handle = watch_relay.start_tunnel(8978, "tok")
         assert handle.pid == 4242
-        assert watch_relay.TUNNEL_URL == self.URL + "/t/tok"
+        assert relay_tunnel.TUNNEL_URL == self.URL + "/t/tok"
 
     def test_a_changed_address_is_said_not_silent(self, monkeypatch):
-        monkeypatch.setattr(watch_relay, "_cloudflared", lambda: "/usr/bin/true")
-        monkeypatch.setattr(watch_relay, "_adoptable_tunnel",
+        monkeypatch.setattr(relay_tunnel, "_cloudflared", lambda: "/usr/bin/true")
+        monkeypatch.setattr(relay_tunnel, "_adoptable_tunnel",
                             lambda port: {"pid": 4242, "url": self.URL, "port": port})
-        monkeypatch.setattr(watch_relay, "_tunnel_answers", lambda url, token: False)
-        monkeypatch.setattr(watch_relay, "_reap_stale_tunnels",
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers", lambda url, token: False)
+        monkeypatch.setattr(relay_tunnel, "_reap_stale_tunnels",
                             lambda port, keep=None: None)
-        monkeypatch.setattr(watch_relay, "_remember_tunnel", lambda *a: None)
+        monkeypatch.setattr(relay_tunnel, "_remember_tunnel", lambda *a: None)
         fresh = "https://new-words-here.trycloudflare.com"
 
         _fake_cloudflared(monkeypatch, fresh)
         watch_relay.start_tunnel(8978, "tok")
-        _wait_until(lambda: watch_relay.TUNNEL_URL, what="the tunnel address")
-        assert watch_relay.TUNNEL_URL == fresh + "/t/tok"
+        _wait_until(lambda: relay_tunnel.TUNNEL_URL, what="the tunnel address")
+        assert relay_tunnel.TUNNEL_URL == fresh + "/t/tok"
         said = [c["detail"] for c in watch_relay.conditions() if c["key"] == "tunnel"]
         assert said and "changed" in said[0] and "icloud" in said[0].lower(), said
         # Nothing is asked of the person: iCloud carries the new address.
@@ -1236,11 +1291,11 @@ class TestAnUpdateKeepsTheAwayAddress:
         """Its stderr was a pipe into the relay: when the relay exited,
         cloudflared's next log line killed it. It now writes to its own
         file, in its own session, so the next relay can adopt it."""
-        monkeypatch.setattr(watch_relay, "_cloudflared", lambda: "/usr/bin/true")
-        monkeypatch.setattr(watch_relay, "_adoptable_tunnel", lambda port: None)
-        monkeypatch.setattr(watch_relay, "_reap_stale_tunnels",
+        monkeypatch.setattr(relay_tunnel, "_cloudflared", lambda: "/usr/bin/true")
+        monkeypatch.setattr(relay_tunnel, "_adoptable_tunnel", lambda port: None)
+        monkeypatch.setattr(relay_tunnel, "_reap_stale_tunnels",
                             lambda port, keep=None: None)
-        monkeypatch.setattr(watch_relay, "_remember_tunnel", lambda *a: None)
+        monkeypatch.setattr(relay_tunnel, "_remember_tunnel", lambda *a: None)
         calls = []
         _fake_cloudflared(monkeypatch, "https://own-file.trycloudflare.com", calls)
         watch_relay.start_tunnel(8978, "tok")
@@ -1251,16 +1306,16 @@ class TestAnUpdateKeepsTheAwayAddress:
             assert started.get("start_new_session") is True
         assert started.get("stderr") is not watch_relay.subprocess.PIPE
         assert started.get("stdout") is not watch_relay.subprocess.PIPE
-        assert _owner_only(watch_relay.TUNNEL_LOG)
+        assert _owner_only(relay_tunnel.TUNNEL_LOG)
 
     def test_a_healthy_check_clears_the_notice(self, monkeypatch):
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", self.URL + "/t/tok")
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", self.URL + "/t/tok")
         watch_relay.note_condition("tunnel", "The away address changed.")
-        monkeypatch.setattr(watch_relay, "_pid_alive", lambda pid: True)
-        monkeypatch.setattr(watch_relay, "_tunnel_answers", lambda url, token: True)
-        watch_relay.watch_tunnel(watch_relay._AdoptedTunnel(4242), 8978, "tok",
+        monkeypatch.setattr(relay_tunnel, "_pid_alive", lambda pid: True)
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers", lambda url, token: True)
+        watch_relay.watch_tunnel(relay_tunnel._AdoptedTunnel(4242), 8978, "tok",
                                  sleep=lambda s: None,
-                                 checks=watch_relay.TUNNEL_PROBE_EVERY)
+                                 checks=relay_tunnel.TUNNEL_PROBE_EVERY)
         assert not [c for c in watch_relay.conditions() if c["key"] == "tunnel"]
 
 
@@ -1391,6 +1446,21 @@ class TestTheBridgeIsWatched:
     def test_the_relay_starts_the_watch(self):
         import inspect
         assert "watch_bridge" in inspect.getsource(watch_relay.main)
+
+    def test_a_look_that_breaks_is_not_the_last_one(self, monkeypatch, capsys):
+        """The first exception ended the thread, so a bridge that stopped a
+        day later was never said (#1491)."""
+        looks = []
+
+        def bridge(queue, started):
+            looks.append("bridge")
+            if len(looks) == 1:
+                raise RuntimeError("a disk that did not answer")
+        monkeypatch.setattr(watch_relay, "check_bridge", bridge)
+        monkeypatch.setattr(watch_relay, "check_codex_hook", lambda: looks.append("codex"))
+        watch_relay.watch_bridge(self.queue, sleep=lambda _s: None, checks=2)
+        assert looks == ["bridge", "codex", "bridge", "codex"]
+        assert "a disk that did not answer" in capsys.readouterr().err
 
     def _saves_said(self):
         return [c["detail"] for c in watch_relay.conditions() if c["key"] == "bridge_saves"]
@@ -1577,9 +1647,9 @@ class TestTheHelperKeepsItsFilesInOneFolder:
         os.makedirs(watch_relay.LEGACY_HOME, exist_ok=True)
         before = _RealAuth(path=old)
         token = before.issue_device("watch-1")
-        assert watch_relay.home_file("data", "auth.json", ".tapproval-auth.json") == old
+        assert relay_state.home_file("data", "auth.json", ".tapproval-auth.json") == old
         assert watch_relay.move_loose_files() == ["auth.json"]
-        where = watch_relay.home_file("data", "auth.json", ".tapproval-auth.json")
+        where = relay_state.home_file("data", "auth.json", ".tapproval-auth.json")
         assert where == os.path.join(watch_relay.TAPPROVAL_DIR, "data", "auth.json")
         assert _owner_only(where)
         after = _RealAuth(path=where)
@@ -1624,8 +1694,10 @@ class TestTheHelperKeepsItsFilesInOneFolder:
         the same recipe the import used, and keeps a path a variable chose."""
         names = ("AUTH_FILE", "PID_FILE", "RELAY_LOG", "SAY_LOG", "_UPDATE_STAMP",
                  "TUNNEL_STATE", "TUNNEL_LOG")
+        def home(name):
+            return relay_tunnel if name.startswith("TUNNEL_") else watch_relay
         for name in names:                      # put back whatever this test sets
-            monkeypatch.setattr(watch_relay, name, getattr(watch_relay, name))
+            monkeypatch.setattr(home(name), name, getattr(home(name), name))
         monkeypatch.setattr(crash_report, "CRASH_LOG", crash_report.CRASH_LOG)
         monkeypatch.setenv("TAPPROVAL_PID_FILE", "/chosen/relay.pid")
         monkeypatch.delenv("TAPPROVAL_UPDATE_STAMP", raising=False)
@@ -1635,7 +1707,7 @@ class TestTheHelperKeepsItsFilesInOneFolder:
         watch_relay._use_moved_files()
         data = os.path.join(watch_relay.TAPPROVAL_DIR, "data")
         logs = os.path.join(watch_relay.TAPPROVAL_DIR, "logs")
-        assert {name: getattr(watch_relay, name) for name in names} == {
+        assert {name: getattr(home(name), name) for name in names} == {
             "AUTH_FILE": os.path.join(data, "auth.json"),
             "PID_FILE": "/chosen/relay.pid",
             "RELAY_LOG": os.path.join(logs, "relay.log"),
@@ -1647,7 +1719,7 @@ class TestTheHelperKeepsItsFilesInOneFolder:
         assert crash_report.CRASH_LOG == os.path.join(data, "crashes.jsonl")
 
     def test_a_new_install_starts_in_the_new_place(self):
-        assert watch_relay.home_file("logs", "relay.log", ".tapproval-relay.log") == \
+        assert relay_state.home_file("logs", "relay.log", ".tapproval-relay.log") == \
             os.path.join(watch_relay.TAPPROVAL_DIR, "logs", "relay.log")
 
     def test_a_relay_that_loses_the_port_moves_nothing(self, tmp_path, monkeypatch):
@@ -1684,8 +1756,10 @@ class TestTheHelperKeepsItsFilesInOneFolder:
         monkeypatch.delenv("TAPPROVAL_PID_FILE", raising=False)
         monkeypatch.delenv("TAPPROVAL_TUNNEL_STATE", raising=False)
         monkeypatch.delenv("TAPPROVAL_UPDATE_STAMP", raising=False)
-        for name in ("PID_FILE", "RELAY_LOG", "SAY_LOG", "_UPDATE_STAMP", "TUNNEL_STATE", "TUNNEL_LOG"):
+        for name in ("PID_FILE", "RELAY_LOG", "SAY_LOG", "_UPDATE_STAMP"):
             monkeypatch.setattr(watch_relay, name, getattr(watch_relay, name))  # put back after
+        for name in ("TUNNEL_STATE", "TUNNEL_LOG"):
+            monkeypatch.setattr(relay_tunnel, name, getattr(relay_tunnel, name))
 
         class Server:
             def serve_forever(self):
@@ -1699,7 +1773,7 @@ class TestTheHelperKeepsItsFilesInOneFolder:
         assert watch_relay.main(["--host", "127.0.0.1", "--port", "1", "--no-bonjour"]) == 0
         new_key = os.path.join(watch_relay.TAPPROVAL_DIR, "data", "auth.json")
         assert auth.path == new_key == watch_relay.AUTH_FILE
-        assert watch_relay.TUNNEL_STATE == os.path.join(watch_relay.TAPPROVAL_DIR, "data", "tunnel.json")
+        assert relay_tunnel.TUNNEL_STATE == os.path.join(watch_relay.TAPPROVAL_DIR, "data", "tunnel.json")
         assert not os.path.exists(old_key)
         auth.issue_device("watch-2")                    # a pairing after the move
         assert {d.get("id") for d in _RealAuth(path=new_key).devices} >= {"watch-1", "watch-2"}
@@ -2128,7 +2202,7 @@ class TestTunnelBinaryLookup:
         fake.write_text("#!/bin/sh\n", encoding="utf-8")
         fake.chmod(0o755)
         monkeypatch.setenv("PATH", str(tmp_path))
-        assert os.path.normcase(watch_relay._cloudflared()) == os.path.normcase(str(fake))
+        assert os.path.normcase(relay_tunnel._cloudflared()) == os.path.normcase(str(fake))
 
     def test_found_where_homebrew_puts_it_when_path_is_bare(
             self, monkeypatch, tmp_path):
@@ -2136,14 +2210,14 @@ class TestTunnelBinaryLookup:
         fake.write_text("#!/bin/sh\n", encoding="utf-8")
         fake.chmod(0o755)
         monkeypatch.setenv("PATH", "/nonexistent")
-        monkeypatch.setattr(watch_relay, "_TUNNEL_PATHS", (str(fake),))
-        assert watch_relay._cloudflared() == str(fake)
+        monkeypatch.setattr(relay_tunnel, "_TUNNEL_PATHS", (str(fake),))
+        assert relay_tunnel._cloudflared() == str(fake)
 
     def test_none_when_genuinely_absent(self, monkeypatch):
         monkeypatch.setenv("PATH", "/nonexistent")
-        monkeypatch.setattr(watch_relay, "_TUNNEL_PATHS",
+        monkeypatch.setattr(relay_tunnel, "_TUNNEL_PATHS",
                             ("/nonexistent/cloudflared",))
-        assert watch_relay._cloudflared() is None
+        assert relay_tunnel._cloudflared() is None
 
 
 class TestHelperKeepsItselfCurrent:
@@ -2480,6 +2554,34 @@ class TestStatusFacts:
         assert bridge_install.wakes_relay() is False                      # never raises
 
 
+class TestTheComputerSaysWhichAgentIsWhich:
+    """The watch app names no product, so where both agents are the computer
+    does (owner, 2026-12-24)."""
+
+    SAID = "Claude Code is Agent A and Codex is Agent B"
+
+    @pytest.mark.parametrize("codex, claude", [(True, True), (True, False), (False, True)])
+    def test_status_says_it_where_there_are_two(self, codex, claude, monkeypatch, capsys):
+        monkeypatch.setattr(crc, "codex_plugin_enabled", lambda: codex)
+        monkeypatch.setattr(crc, "_claude_code_here", lambda: claude)
+        assert crc.run_status() == 0
+        assert (self.SAID in capsys.readouterr().out) is (codex and claude)
+
+    @pytest.mark.parametrize("here, waiting", [(True, False), (True, True), (False, False)])
+    def test_the_codex_plugins_welcome_says_it_once_claude_code_is_set_up(
+            self, here, waiting, monkeypatch, tmp_path):
+        # Said once per home, so each case gets a home of its own.
+        for name in ("HOME", "USERPROFILE"):
+            monkeypatch.setenv(name, str(tmp_path))
+        monkeypatch.setattr(subprocess, "run", lambda argv, **kw: None)
+        monkeypatch.setattr(crc, "_claude_code_here", lambda: here)
+        monkeypatch.setattr(crc, "_claude_code_waiting", lambda: waiting)
+        out = io.StringIO()
+        crc.run_codex_plugin_start(stdin=io.StringIO("{}"), stdout=out)
+        note = json.loads(out.getvalue())["systemMessage"]
+        assert (self.SAID in note) is (here and not waiting)
+
+
 class TestInstallerHelpers:
     """The installer's three moves, each on its own: point our hook at a
     command (idempotently), take our hooks out and nobody else's, and
@@ -2644,6 +2746,14 @@ class TestTheInstallerEndsWithTheNextSteps:
                 < out.index("ChatGPT (Codex):") < out.index("Claude:"))
 
     @posix_scripts
+    @pytest.mark.parametrize("codex, claude", [(True, True), (True, False), (False, True)])
+    def test_it_says_which_agent_is_which_only_where_there_are_two(self, codex, claude):
+        """The watch app names no product, so the computer does (owner,
+        2026-12-24)."""
+        out = self._ending(codex=codex, claude=claude)
+        assert ("Claude Code is Agent A and Codex is Agent B" in out) is (codex and claude)
+
+    @posix_scripts
     def test_its_ending_survives_curl_pipe_bash(self, tmp_path):
         """Under `curl ... | bash` the script arrives on bash's input, and a
         command that reads its input swallows every line after it. The relay
@@ -2753,6 +2863,7 @@ class TestTheInstallerEndsWithTheNextSteps:
         """Checked together: the firewall's one question covers both only
         when they agree, on a Python with and without pythonw.exe beside it."""
         monkeypatch.setattr(watch_relay._host.sys, "platform", "win32")
+        _set_home(monkeypatch, tmp_path / "home")         # not above this folder, as on Windows
         python = tmp_path / "Program Files" / "100%py" / "python.exe"
         python.parent.mkdir(parents=True)
         python.write_text("")
@@ -2819,6 +2930,12 @@ class TestTheInstallerEndsWithTheNextSteps:
         assert (tail.index("Next: open Tapproval") < tail.index("After that:")
                 < tail.index("Trust all") < tail.index("Claude: nothing more to do"))
         assert text.index("$HadCodex = ") < text.index("--install --watch")
+        # Which agent is which, only where there are two, as install.sh says it.
+        both = tail.split("if ($HadCodex -and $HadClaude) {")
+        assert len(both) == 2 and "Agent A" not in both[0]
+        said = " ".join(re.findall(r'Write-Host "\s*(.*)"', both[1].split("  }")[0]))
+        assert said == ("On your watch, Claude Code is Agent A and Codex is Agent B. "
+                        "Name them yourself there: Settings, Agent names.")
 
 
 class TestClaudeIsFoundWhoeverStartedTheRelay:
@@ -3600,6 +3717,20 @@ class TestTheHelperInstallsTheMacBridge:
         assert bridge_install.installed_version(bridge_install.app_path() + ".previous") == "1.0.3"
         assert not os.path.exists(bridge_install.app_path())
 
+    def test_a_rollback_that_raises_does_not_hide_why_the_install_failed(self, monkeypatch):
+        """Only the rename back was guarded: a disk too full for the old
+        bridge's job file threw its own error in place of the reason (#1491)."""
+        _make_app(bridge_install.old_app_path(), "1.0.3")
+
+        def full(app=None):
+            raise OSError(28, "No space left on device")
+        monkeypatch.setattr(bridge_install, "write_agent", full)
+        with pytest.raises(bridge_install.InstallError) as refused:
+            self._install_v("1.1.0", wait_for_bridge=lambda: False)
+        said = str(refused.value)
+        assert "the new bridge did not start" in said and "No space left" in said, said
+        assert "previous one is back" not in said, said
+
     def test_removing_unregisters_the_login_item(self):
         self._install_v("1.1.0")
         Path(bridge_install.relay_start_path()).write_text("{}")
@@ -4267,6 +4398,23 @@ class TestWindowsProcessList:
         monkeypatch.setattr(subprocess, "run", run)
         assert tapproval_host._windows_processes() == []
 
+    def test_a_process_with_other_bytes_does_not_hide_the_rest(self, monkeypatch):
+        """Linux's `ps` hands on a program's words byte for byte, and one
+        that is not UTF-8 raised through every caller (2026-12-25 review)."""
+        import subprocess
+        import tapproval_host
+        real = subprocess.run
+
+        def ps(argv, **kw):
+            listed = b"41 501 python caf\xe9.py\n42 501 claude\n"
+            return real([sys.executable, "-c", "import sys; sys.stdout.buffer.write(%r)" % (
+                listed if "-axo" in argv else b"python caf\xe9.py\n")], **dict(kw, timeout=60))
+        monkeypatch.setattr(tapproval_host, "native_windows", lambda: False)
+        monkeypatch.setattr(subprocess, "run", ps)
+        assert [(pid, owner) for pid, owner, _ in tapproval_host.processes()] == [
+            (41, "501"), (42, "501")]
+        assert tapproval_host.command_of(41) == "python caf\ufffd.py"
+
 
 @pytest.mark.private_layout
 class TestTheLoginItemCheckLeavesNothing:
@@ -4852,14 +5000,14 @@ class TestReview20261122HelperLows:
     # L4 -------------------------------------------------------------------
     def test_the_travel_address_record_survives_a_failed_write(self, tmp_path, monkeypatch):
         path = tmp_path / "tunnel.json"
-        watch_relay._remember_tunnel(41, "https://a.example.test", 8977, path=str(path))
+        relay_tunnel._remember_tunnel(41, "https://a.example.test", 8977, path=str(path))
         before = path.read_text()
 
         def broken(*_args, **_kwargs):
             raise OSError("disk full")
         monkeypatch.setattr(watch_relay.json, "dump", broken)
         monkeypatch.setattr(watch_relay.json, "dumps", broken)
-        watch_relay._remember_tunnel(42, "https://b.example.test", 8977, path=str(path))
+        relay_tunnel._remember_tunnel(42, "https://b.example.test", 8977, path=str(path))
         monkeypatch.undo()
         assert path.read_text() == before, "a failed write emptied the travel address"
         assert not [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")], \
@@ -4871,8 +5019,8 @@ class TestReview20261122HelperLows:
         lost at the next restart had nothing to explain it."""
         def broken(*_args, **_kwargs):
             raise OSError("disk full")
-        monkeypatch.setattr(watch_relay, "_write_private_atomic", broken)
-        watch_relay._remember_tunnel(43, "https://c.example.test", 8977,
+        monkeypatch.setattr(relay_tunnel, "_write_private_atomic", broken)
+        relay_tunnel._remember_tunnel(43, "https://c.example.test", 8977,
                                      path=str(tmp_path / "tunnel.json"))
         said = capsys.readouterr().err
         assert "travel address" in said and "disk full" in said, said
@@ -4909,8 +5057,8 @@ class TestReview20261122HelperLows:
             return real_replace(src, dst)
         watch_relay.os.replace = spying
         try:
-            watch_relay._write_private_atomic(str(path), "one")
-            watch_relay._write_private_atomic(str(path), "two")
+            relay_state._write_private_atomic(str(path), "one")
+            relay_state._write_private_atomic(str(path), "two")
         finally:
             watch_relay.os.replace = real_replace
         assert path.read_text() == "two"
@@ -5668,6 +5816,142 @@ class TestEachFlagRunsItsOwnCommand:
             crc.main(["--frobnicate"])
         assert stopped.value.code == 2
         assert list(ran) == []
+
+
+class TestAWindowsFolderNamedAfterItsOwner:
+    """Windows names the home folder after the person, and cmd reads a
+    batch file in the computer's old code page: written in UTF-8, the "ø"
+    of C:\\Users\\Søren came out as two other letters, so the file that
+    wakes Tapproval at login pointed nowhere, and nothing said so
+    (2026-12-25 review)."""
+
+    NAMES = ["Søren", "Łukasz", "Юлия", "名前", "100% Zoë"]
+
+    @pytest.fixture
+    def windows(self, monkeypatch):
+        monkeypatch.setattr(tapproval_host, "is_windows", lambda: True)
+        monkeypatch.setattr(tapproval_host, "is_mac", lambda: False)
+
+    @pytest.mark.parametrize("name", NAMES)
+    def test_both_files_are_written_in_plain_letters(self, windows, name, monkeypatch):
+        home = "C:\\Users\\" + name
+        _set_home(monkeypatch, home)
+        python, script = home + r"\Programs\python.exe", home + r"\.tapproval\x.py"
+        for text in (tapproval_host.login_file_text(python, script),
+                     crc.command_text(python, script)):
+            assert text.isascii()
+            assert r'"%USERPROFILE%\Programs\python.exe" "%USERPROFILE%\.tapproval\x.py"' in text
+
+    def test_a_folder_that_only_begins_like_home_is_written_out(self, windows, monkeypatch):
+        _set_home(monkeypatch, r"C:\Users\Jo")
+        text = tapproval_host.login_file_text(r"C:\Users\Joe\python.exe", r"c:\users\jo\100%\x.py")
+        assert r'"C:\Users\Joe\python.exe" "%USERPROFILE%\100%%\x.py"' in text
+
+    def test_an_update_mends_one_that_is_there_and_makes_none(self, windows, monkeypatch, tmp_path):
+        """An update runs no installer, so the file is looked at when a
+        session starts."""
+        target = tmp_path / "Tapproval Base.cmd"
+        monkeypatch.setenv("CLAUDE_LAUNCH_AGENT_PATH", str(target))
+        assert crc.rename_old_login_file() is False and not target.exists()
+        target.write_bytes('start "" "C:\\Users\\Søren\\python.exe"\r\n'.encode("utf-8"))
+        assert crc.rename_old_login_file() is True
+        mended = target.read_bytes()
+        assert mended.isascii() and b"--ensure" in mended
+        assert crc.rename_old_login_file() is False           # once is enough
+
+    @pytest.mark.skipif(os.name != "nt", reason="only Windows' own cmd can show it")
+    @pytest.mark.parametrize("page", [850, 437, 65001])
+    @pytest.mark.parametrize("name", NAMES)
+    @pytest.mark.parametrize("which", ["login", "command"])
+    def test_windows_runs_them(self, which, name, page, tmp_path, monkeypatch):
+        """In the code pages a Windows PC has (850 in Western Europe, 437 in
+        the US) and in UTF-8, which GitHub's machines use and which hid it."""
+        home = tmp_path / name
+        home.mkdir()
+        _set_home(monkeypatch, home)
+        script = home / "says.py"
+        script.write_text("import os\nopen(os.path.join(os.path.dirname("
+                          "os.path.abspath(__file__)), 'ran'), 'w').close()\n", encoding="utf-8")
+        text = (tapproval_host.login_file_text(sys.executable, str(script)) if which == "login"
+                else crc.command_text(sys.executable, str(script)))
+        batch = tmp_path / "run.cmd"
+        batch.write_bytes(text.encode("utf-8"))
+        done = subprocess.run('cmd.exe /d /c "chcp %d >nul & call "%s" status"' % (page, batch),
+                              capture_output=True, timeout=60)
+        until = time.time() + 20          # `start` does not wait for it
+        while not (home / "ran").exists() and time.time() < until:
+            time.sleep(0.1)
+        assert (home / "ran").exists(), (done.returncode, done.stdout, done.stderr)
+
+    @pytest.mark.skipif(os.name != "nt", reason="only Windows' own cmd can show it")
+    @pytest.mark.parametrize("shell", ["cmd", "powershell", "another batch file"])
+    @pytest.mark.parametrize("removed", [False, True])
+    def test_the_command_ends_as_the_program_did(self, shell, removed, tmp_path):
+        """`tapproval status` said 0 whatever it found, and `tapproval
+        uninstall` ended with "The batch file cannot be found"."""
+        script, batch = tmp_path / "s.py", tmp_path / "tapproval.cmd"
+        script.write_text("import os, sys\nprint(sys.argv[2:])\n"
+                          + ("os.remove(%r)\n" % str(batch) if removed else "")
+                          + "sys.exit(2)\n", encoding="utf-8")
+        batch.write_bytes(crc.command_text(sys.executable, str(script)).encode("utf-8"))
+        outer = tmp_path / "outer.cmd"
+        outer.write_text('@echo off\ncall "%s" status "two words"\nexit /b %%errorlevel%%\n' % batch)
+        call = {"cmd": ["cmd.exe", "/d", "/c", str(batch), "status", "two words"],
+                "powershell": ["powershell.exe", "-NoProfile", "-Command",
+                               "& '%s' status 'two words'; exit $LASTEXITCODE" % batch],
+                "another batch file": ["cmd.exe", "/d", "/c", str(outer)]}[shell]
+        done = subprocess.run(call, capture_output=True, timeout=60)
+        assert (done.returncode, done.stderr) == (2, b""), (done.returncode, done.stdout, done.stderr)
+        assert done.stdout.decode().strip() == "['status', 'two words']"
+
+
+class TestWhatAProgramSaysIsReadAsUtf8:
+    """git, claude and codex print UTF-8 on every computer. Read in Windows'
+    own code page, a letter it does not have (the "Ł" of C:\\Users\\Łukasz)
+    ended the whole read (2026-12-25 review)."""
+
+    #: Asked for numbers and plain words only, or on a Mac or Linux alone.
+    PLAIN = {"lsof", "ps", "pgrep", "netstat", "launchctl", "osascript", "open", "ipconfig",
+             "candidate", "SIPS"}
+
+    def _reads(self):
+        import ast
+        for name in sorted(os.listdir(_ROOT)):
+            # The codex_*.py files are the other lane's (#1117).
+            if (not name.endswith(".py") or "_test" in name
+                    or name.startswith(("test", "e2e_", "render", "conftest", "codex_", "ci_", "ping", "bridge_install",
+                                        "shapes_seen", "which_road"))):
+                continue
+            with open(os.path.join(_ROOT, name), encoding="utf-8") as handle:
+                tree = ast.parse(handle.read())
+            for call in ast.walk(tree):
+                if (isinstance(call, ast.Call) and getattr(call.func, "attr", "") in ("run", "Popen")
+                        and call.args):
+                    given = {word.arg for word in call.keywords}
+                    if given & {"text", "universal_newlines"}:
+                        yield name, call, given
+
+    def test_every_read_says_which_letters_it_expects(self):
+        seen, bare = 0, []
+        for name, call, given in self._reads():
+            seen += 1
+            words = call.args[0]
+            while hasattr(words, "left"):              # ["open"] + more
+                words = words.left
+            first = getattr(words, "elts", [words])[0]
+            program = getattr(first, "value", None) if hasattr(first, "value") else getattr(first, "id", "")
+            if "encoding" not in given and "errors" not in given and program not in self.PLAIN:
+                bare.append("%s:%d %s" % (name, call.lineno, program))
+        assert seen > 5 and bare == []             # some were found, and each says it
+
+    def test_a_remote_with_odd_letters_does_not_end_the_session_list(self, tmp_path):
+        """repo_slug promises never to raise, and the list asks it for
+        every session."""
+        done = subprocess.run(["git", "init", "-q", str(tmp_path)], capture_output=True)
+        assert done.returncode == 0
+        with open(str(tmp_path / ".git" / "config"), "ab") as handle:
+            handle.write(b'[remote "origin"]\n\turl = https://example.com/\xc5\x81\x81/shop.git\n')
+        assert watch_dashboard.repo_slug(str(tmp_path)).endswith("/shop")
 
 
 class TestCodexTrustIsReadOnWindows:

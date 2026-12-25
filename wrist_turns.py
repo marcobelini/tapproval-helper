@@ -2,7 +2,7 @@
 
 Two features ask the same question (owner, 2026-12-10): did the answer to
 what I sent from the watch arrive? With Tapproval open, one light tap
-(#722 D); with it closed, one "Claude finished" notification (#1009). Both
+(#722 D); with it closed, one "Your agent finished" notification (#1009). Both
 are answered here, once, by the side that can read the transcript, and
 travel in /pending: the open watch reads it on its card poll, and the Mac
 bridge mirrors it into iCloud, where the closed watch is told.
@@ -153,13 +153,18 @@ def _read(agent, session_id):
                                        lambda: _claude_title(session_id, found[2]))
 
 
+#: iOS shows this itself on a closed watch, as an alert from the App Store
+#: app, which may name no other company's product (guideline 4.1).
+#: The session's own name stands under it and says which one it was.
+HEADING = "Your agent finished"
+
+
 def _event(agent, session_id, stamp, title):
-    who = "Codex" if agent == "codex" else "Claude"
     return {
         "id": "done-%s-%d" % (session_id[:12], int(stamp * 1000)),
         "agent": agent,
         "session_id": session_id,
-        "heading": who + " finished",
+        "heading": HEADING,
         "title": " ".join(str(title or "").split())[:60],
         "at": int(stamp),
     }

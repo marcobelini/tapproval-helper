@@ -16,12 +16,12 @@ class TestRelayBonjour:
         computer was (2026-12-17). Same facts, said by the relay."""
         said = []
         monkeypatch.setattr(watch_relay.shutil, "which", lambda _: None)
-        monkeypatch.setattr(watch_relay, "lan_ips", lambda: ["192.168.1.9"])
-        monkeypatch.setattr(watch_relay, "_computer_name", lambda: "Test PC")
+        monkeypatch.setattr(relay_network, "lan_ips", lambda: ["192.168.1.9"])
+        monkeypatch.setattr(relay_network, "_computer_name", lambda: "Test PC")
         monkeypatch.setattr(watch_relay._host, "Announcer",
                             lambda *a: said.append(a) or "an announcer")
-        assert watch_relay.advertise(8977, {"ip": "192.168.1.9", "port": "8977"}) == "an announcer"
-        assert said == [("Tapproval on Test PC", watch_relay.BONJOUR_TYPE, 8977,
+        assert relay_network.advertise(8977, {"ip": "192.168.1.9", "port": "8977"}) == "an announcer"
+        assert said == [("Tapproval on Test PC", relay_network.BONJOUR_TYPE, 8977,
                          ["ip=192.168.1.9", "port=8977"], "192.168.1.9", "Test PC")]
 
     def test_advertise_survives_spawn_failure(self, monkeypatch):
@@ -29,7 +29,7 @@ class TestRelayBonjour:
         def boom(*a, **k):
             raise OSError("nope")
         monkeypatch.setattr(watch_relay.subprocess, "Popen", boom)
-        assert watch_relay.advertise(8977) is None
+        assert relay_network.advertise(8977) is None
 
 
 class TestTheRelaysOwnAnnouncement:
@@ -66,6 +66,24 @@ class TestTheRelaysOwnAnnouncement:
 
         def close(self):
             self.closed = True
+
+    def test_a_giant_packet_from_a_stranger_does_not_end_it(self, made):
+        """Windows raises "message too long" for a packet over the size asked
+        for, where a Mac cuts it short: one from anybody on the Wi-Fi ended
+        the announcement (2026-12-25 review)."""
+        one, wire = made(quiet=False)
+        giant = [65507]                       # the most UDP carries
+
+        def recvfrom(size):
+            if giant:
+                if size < giant.pop():
+                    raise OSError(10040, "message too long")
+                return b"\0" * 65507, ("192.168.1.66", 5353)
+            time.sleep(0.005)
+            raise socket.timeout()
+        wire.recvfrom = recvfrom
+        time.sleep(0.2)
+        assert not giant and one.poll() is None
 
     @pytest.fixture
     def made(self, monkeypatch):
@@ -233,6 +251,45 @@ class TestWatchSeenAttribution:
         server.shutdown()
         server.server_close()
 
+    def test_this_computers_own_check_ins_are_logged_once_an_hour(self, fresh_auth, capsys):
+        # 28,000 of the owner's 40,000 lines (2026-12-25): the log held under
+        # four days, so what went wrong on the wrist was often gone.
+        server, _ = watch_relay.serve(port=0, auth=fresh_auth)
+        _serve(server)
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        watch_relay.LIMITS.reset()
+        try:
+            capsys.readouterr()
+            for _ in range(3):
+                assert relay_call(base + "/tunnel", token=fresh_auth.bootstrap)[0] == 200
+                assert relay_call(base + "/health")[0] == 200
+                assert relay_call(base + "/pending", token=fresh_auth.bootstrap)[0] == 200
+            # A refusal says something every time.
+            for _ in range(2):
+                assert relay_call(base + "/tunnel", token="wrong")[0] == 403
+        finally:
+            server.shutdown()
+            server.server_close()
+            watch_relay.LIMITS.reset()
+        lines = capsys.readouterr().err.splitlines()
+
+        def logged(route, status):
+            return sum('"GET %s ' % route in line and " %d " % status in line for line in lines)
+        assert logged("/tunnel", 200) == 1, lines
+        assert logged("/health", 200) == 1, lines
+        assert logged("/pending", 200) == 3, lines
+        assert logged("/tunnel", 403) == 2, lines
+
+    def test_a_check_in_from_anywhere_else_is_always_logged(self, monkeypatch, capsys):
+        handler = object.__new__(watch_relay.RelayHandler)
+        handler.command, handler.path = "GET", "/health"
+        handler.request_version, handler.client_address = "HTTP/1.1", ("192.0.2.7", 5)
+        handler.requestline = "GET /health HTTP/1.1"
+        monkeypatch.setattr(watch_relay.RelayHandler, "_is_local_process", lambda self: False)
+        for _ in range(3):
+            handler.log_request(200)
+        assert capsys.readouterr().err.count("GET /health") == 3
+
 
 class TestBonjourTXTAddresses:
     """The relay publishes every address it has in the Bonjour TXT record,
@@ -240,15 +297,15 @@ class TestBonjourTXTAddresses:
     that silently fails on real hardware."""
 
     def test_txt_carries_port_always(self):
-        txt = watch_relay.advertise_txt(8977)
+        txt = relay_network.advertise_txt(8977)
         assert txt["port"] == "8977"
 
     def test_txt_never_carries_the_tunnel(self, monkeypatch):
         """The tunnel URL embeds the travel secret; a TXT record would
         hand it to every device on the network. Never broadcast."""
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL",
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL",
                             "https://x.trycloudflare.com/t/tok")
-        txt = watch_relay.advertise_txt(8977)
+        txt = relay_network.advertise_txt(8977)
         assert "tunnel" not in txt
         assert "tok" not in json.dumps(txt)
 
@@ -258,8 +315,8 @@ class TestBonjourTXTAddresses:
         monkeypatch.setattr(watch_relay.subprocess, "run",
                             lambda *a, **k: FakeRun())
         monkeypatch.setattr(watch_relay.shutil, "which", lambda _: "/usr/sbin/ipconfig")
-        assert watch_relay.lan_ips() == [] or all(
-            not ip.startswith("100.") for ip in watch_relay.lan_ips())
+        assert relay_network.lan_ips() == [] or all(
+            not ip.startswith("100.") for ip in relay_network.lan_ips())
 
 
 class TestEachRequestOnAConnectionStandsAlone:
@@ -1421,7 +1478,8 @@ class TestTwoRelaysOnePort:
                 said.append(" ".join(str(word) for word in words))
             else:
                 print(*words, **how)
-        monkeypatch.setattr(watch_relay, "print", heard, raising=False)
+        for module in (watch_relay, relay_state):       # a condition prints there
+            monkeypatch.setattr(module, "print", heard, raising=False)
         assert watch_relay._port_taken(port) == 0
         assert len(said) == 1 and "another relay already serves" in said[0], said
         assert "port" not in [c["key"] for c in watch_relay.conditions()]
@@ -1910,7 +1968,7 @@ class TestRelayRoutes:
         assert [t["text"] for t in body["turns"]] == ["r%d" % n for n in range(16, 30)]
 
     def test_the_tunnel_route_hands_over_the_away_addresses(self, relay, monkeypatch):
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", "https://t.example")
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", "https://t.example")
         base, _, auth = relay
         status, body = self._call(base + "/tunnel", token=auth.bootstrap)
         assert status == 200 and body["url"] == "https://t.example"
@@ -1931,7 +1989,7 @@ class TestRelayRoutes:
         """--status reads the travel address from /tunnel; since S2 that
         takes the key file, so the command signs with it."""
         base, _, auth = relay
-        monkeypatch.setattr(watch_relay, "TUNNEL_URL", "https://t.example")
+        monkeypatch.setattr(relay_tunnel, "TUNNEL_URL", "https://t.example")
         key_file = tmp_path / "auth.json"
         key_file.write_text(json.dumps({"bootstrap": auth.bootstrap}))
         monkeypatch.setattr(crc, "AUTH_FILE", str(key_file))
@@ -2428,6 +2486,15 @@ class TestTheRelayServerItself:
             assert "Traceback" in self._handle(OSError(code, os.strerror(code)))
         assert seen == [errno.EMFILE, errno.ENOSPC]
 
+    def test_an_encrypted_hang_up_is_not_called_a_program_fault(self, monkeypatch, capsys):
+        # An SSL error's number is SSL's own: 8, the other end gone, was
+        # looked up among the system's and logged as ENOEXEC (2026-12-25).
+        import ssl
+        monkeypatch.setattr(watch_relay, "_HANG_UPS", {"count": 0, "last": "", "since": None})
+        gone = ssl.SSLEOFError(ssl.SSL_ERROR_EOF, "EOF occurred in violation of protocol")
+        watch_relay._note_hang_up(gone, now=1000.0)
+        assert "(last: SSLEOFError)" in capsys.readouterr().err
+
     def test_hang_ups_are_counted_once_an_hour(self, monkeypatch):
         import contextlib
         import errno
@@ -2811,7 +2878,7 @@ class TestTheRelayLosesNothingWhenAWriteFails:
             raise fault
         monkeypatch.setattr(watch_relay.os, "replace", replace)
         with pytest.raises(type(fault)):
-            watch_relay._write_private_atomic(str(path), "new")
+            relay_state._write_private_atomic(str(path), "new")
         assert path.read_text(encoding="utf-8") == "old"
         assert sorted(p.name for p in own.iterdir()) == ["keys.json"]
 
@@ -2910,6 +2977,23 @@ class TestTheRelayLosesNothingWhenAWriteFails:
         assert after == {"projects": {"/elsewhere": {"x": 1},
                                       folder: {"hasTrustDialogAccepted": True}},
                          "other": 1}
+
+    def test_a_linked_config_is_written_where_it_lives(self, tmp_path):
+        """2026-12-25 review: a ~/.claude.json linked from a dotfiles folder
+        became a plain file, and the one it named never changed again. The
+        installer had the same fault in settings.json."""
+        config, folder = self._config(tmp_path, {})
+        link = tmp_path / "home" / ".claude.json"
+        link.parent.mkdir()
+        try:
+            os.symlink(str(config), str(link))
+        except (OSError, NotImplementedError):
+            pytest.skip("this host makes no links without rights")
+        assert watch_relay.trust_folder(folder, str(link)) is True
+        assert os.path.islink(str(link)), "the link stays a link"
+        trusted = json.loads(config.read_text(encoding="utf-8"))["projects"]
+        assert trusted == {folder: {"hasTrustDialogAccepted": True}}
+        assert [p.name for p in link.parent.iterdir()] == [".claude.json"], "no temporary left"
 
     # Stop from the wrist, when the reply will not end or cannot be reached.
 
@@ -3119,3 +3203,79 @@ class TestTheAnnouncerWatchdogBacksOff:
     def test_nothing_left_to_watch_ends_the_loop(self, monkeypatch, end):
         slept, followed = self._run(monkeypatch, [end])
         assert slept == [5.0] and followed == []
+
+
+class TestTheCardQueueUnderLoad:
+    """#476 item 6. Dozens of cards at once, answered, retracted and expiring
+    while watches poll. Each card must end exactly once, and the hook must be
+    told what the wrist was told: no answer lost, doubled or given to
+    another card."""
+
+    CARDS = 48
+
+    @pytest.mark.parametrize("seed", [1, 2, 3, 4, 5])
+    def test_no_card_is_lost_doubled_or_answered_twice(self, seed):
+        import random
+        rng = random.Random(seed)
+        queue = watch_relay.CardQueue()
+        ids = ["%012x" % (seed * 1000 + n) for n in range(self.CARDS)]
+        plan = {card_id: rng.choice(["allow", "deny", "answer", "withdraw", "expire"])
+                for card_id in ids}
+        ended, accepted, problems = {}, {card_id: [] for card_id in ids}, []
+        noted = threading.Lock()
+        done = threading.Event()
+
+        def hook(card_id):
+            wait = 0.4 if plan[card_id] == "expire" else 30
+            result = queue.submit({"session_id": card_id, "tool": "Bash", "tier": "HIGH",
+                                   "title": "t", "post_id": card_id}, wait=wait)
+            with noted:
+                ended.setdefault(card_id, []).append(result)
+
+        def poll():
+            while not done.is_set():
+                seen = [card["id"] for card in queue.pending(from_watch=True)]
+                if len(seen) != len(set(seen)):
+                    problems.append("a card listed twice")
+                time.sleep(0.001)
+
+        def tap(order, decisions):
+            """One watch: taps each card once, as soon as it is up."""
+            for card_id in order:
+                _wait_until(lambda card_id=card_id: card_id in queue._seen, what="the card")
+                if plan[card_id] == "withdraw":
+                    queue.withdraw(card_id)
+                elif plan[card_id] != "expire":
+                    decision = decisions.get(card_id, plan[card_id])
+                    words = "words for %s" % card_id if decision == "answer" else None
+                    if queue.decide(card_id, decision, words):
+                        with noted:
+                            accepted[card_id].append((decision, words))
+
+        # Two watches in different orders, the second one often disagreeing.
+        orders = [rng.sample(ids, len(ids)) for _ in range(2)]
+        other = {card_id: rng.choice(["allow", "deny"]) for card_id in ids}
+        hooks = [threading.Thread(target=hook, args=(card_id,), daemon=True) for card_id in ids]
+        pollers = [threading.Thread(target=poll, daemon=True) for _ in range(3)]
+        taps = [threading.Thread(target=tap, args=(orders[0], {}), daemon=True),
+                threading.Thread(target=tap, args=(orders[1], other), daemon=True)]
+        for thread in pollers + hooks + taps:
+            thread.start()
+        for thread in hooks + taps:
+            thread.join(30)
+        done.set()
+        assert not any(thread.is_alive() for thread in hooks + taps), "something never ended"
+        assert not problems, problems[0]
+        assert queue.pending() == [] and queue._decisions == {}
+        for card_id in ids:
+            assert len(ended.get(card_id, [])) == 1, card_id
+            got_id, decision, words = ended[card_id][0]
+            assert got_id == card_id
+            if plan[card_id] in ("withdraw", "expire"):
+                assert (decision, words) == ("none", None), plan[card_id]
+                assert accepted[card_id] == []
+                assert queue.left_because(card_id) == (
+                    "expired" if plan[card_id] == "expire" else "answered-elsewhere")
+            else:
+                assert accepted[card_id] == [(decision, words)], "one answer, and the hook got it"
+                assert queue.left_because(card_id) == "answered-here"

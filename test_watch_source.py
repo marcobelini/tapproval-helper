@@ -84,18 +84,18 @@ class TestAlertBuckets:
         thread.join(timeout=5)
 
     @pytest.mark.parametrize("card,project", [
-        ({"tier": "MEDIUM"}, "Claude Code"),
-        ({"tier": "MEDIUM", "project": ""}, "Claude Code"),
-        ({"tier": "MEDIUM", "project": "  "}, "Claude Code"),
-        ({"tier": "MEDIUM", "project": None}, "Claude Code"),
-        ({"tier": "MEDIUM", "agent": "codex"}, "Codex"),
+        ({"tier": "MEDIUM"}, "Your agent"),
+        ({"tier": "MEDIUM", "project": ""}, "Your agent"),
+        ({"tier": "MEDIUM", "project": "  "}, "Your agent"),
+        ({"tier": "MEDIUM", "project": None}, "Your agent"),
+        ({"tier": "MEDIUM", "agent": "codex"}, "Your agent"),
         ({"tier": "MEDIUM", "project": "acme"}, "acme"),
         # Ted's review, 2026-12-13: the name is an alert title now.
         ({"tier": "MEDIUM", "project": "acme\nplatform\t x"}, "acme platform x"),
         ({"tier": "MEDIUM", "project": "acme\x07\x1b[31m"}, "acme[31m"),
         ({"tier": "MEDIUM", "project": "a" * 80}, "a" * 39 + "…"),
-        ({"tier": "MEDIUM", "project": "\x07"}, "Claude Code"),
-        ({"tier": "MEDIUM", "agent": "claude"}, "Claude Code"),
+        ({"tier": "MEDIUM", "project": "\x07"}, "Your agent"),
+        ({"tier": "MEDIUM", "agent": "claude"}, "Your agent"),
         ({"tier": "MEDIUM", "agent": "someday-agent"}, "An agent"),
         ({"tier": "MEDIUM", "agent": ["codex"]}, "An agent"),
     ])
@@ -111,6 +111,21 @@ class TestAlertBuckets:
         assert queued["project"] == project
         queue.decide(queued["id"], "deny")
         thread.join(timeout=5)
+
+    def test_what_ios_shows_by_itself_names_no_other_company(self):
+        """A closed watch's alert is drawn by iOS from these fields, under
+        the App Store app's name, so the app cannot say them otherwise.
+        The App Store allows no other company's product there (guideline
+        4.1)."""
+        import wrist_turns
+        cards = crc.question_cards({"tier": "LOW"}, {})
+        said = [cards[0]["headline"], crc._plan_card({"plan": ""}, Risk.LOW, 200, 200)["headline"],
+                wrist_turns._event("codex", "s", 1.0, "t")["heading"],
+                wrist_turns._event(None, "s", 1.0, "t")["heading"]]
+        said += [watch_relay.asker_name({"agent": agent}) for agent in (None, "claude", "codex", "new")]
+        assert said[:3] == ["Your agent has a question", "Your agent has a plan", "Your agent finished"]
+        for words in said:
+            assert not re.search("claude|codex|anthropic|openai", words, re.IGNORECASE), words
 
     def test_the_route_is_the_bridge_only_while_it_polls(self, monkeypatch):
         queue = watch_relay.CardQueue()
@@ -222,6 +237,8 @@ class TestTextFollowsTheTextSize:
             'Text("Privacy policy")',
             'Text(TextSize.names[index])',          # a choice in the Text size list
             'Image(systemName: "checkmark")',       # the choice ticked
+            'Text("Back to A and B")',              # Agent names' way back
+            'Text(named ? "Done" : "Skip")',        # and the end of "Which is which?"
             'Text("Prompts and replies look like this.")',  # the sample: sized by the choice
                                             # being shown, which the app's own
                                             # setting does not redraw in time
@@ -244,6 +261,9 @@ class TestTextFollowsTheTextSize:
             'Image(systemName: "chevron.right")',   # a row's arrow; the Use and Model rows
             '.font(.system(size: 15))',             # the field you tap to type in
             '"chevron.up" : "chevron.down"',        # More models' fold mark
+            '.font(.system(size: 15, weight: .semibold))',  # an agent to start with
+            'Text(relay.lastWork(of:',              # and what it worked on last
+            'Text("Name your agents")',             # the way to name them
         },
         # The Unlock screen's buttons already follow the text size; its
         # reading lines do too (design item 7, owner, 2026-11-25).
@@ -956,17 +976,17 @@ class TestEveryWordReads:
         surface = self._colour("wtSurface")
         option = self._over(self.WHITE, 0.10, surface)
         amber = self._over(self.WHITE, 0.10, self._colour("wtAmberFill"))
-        coral_text = self._colour("claudeCoralText")
+        accent_text = self._colour("wtAccentText")
         red = (1.0, 0.271, 0.227)                       # the system red the Undo bar is tinted with
         undo_bar = self._over(red, 0.22, self._over(self.WHITE, 0.12, self.BLACK))
         low = self._colour("wtLow")
         pairs = {
-            "Recommended on an option in the thread": (coral_text, option),
-            "a quiet action on the amber card": (coral_text, amber),
+            "Recommended on an option in the thread": (accent_text, option),
+            "a quiet action on the amber card": (accent_text, amber),
             "Undo on its bar": (self._colour("wtRedText"), undo_bar),
             "LOW on its own tint": (low, self._over(low, 0.25, self.BLACK)),
-            "a numeral on its coral disc in the thread":
-                (self.WHITE, self._over(self._colour("claudeCoral"), 0.24, option)),
+            "a numeral on its violet disc in the thread":
+                (self.WHITE, self._over(self._colour("wtAccent"), 0.24, option)),
         }
         for what, (ink, ground) in pairs.items():
             got = _wcag_ratio(ink, ground)
@@ -983,7 +1003,7 @@ class TestEveryWordReads:
     def test_no_word_is_faded_on_a_coloured_fill(self):
         settings, reply = self._source("SettingsScreens.swift"), self._source("ReplySheet.swift")
         price = settings[settings.index("wholePrice(product)), once"):][:200]
-        assert ".opacity(" not in price, "the price line is faded on coral again"
+        assert ".opacity(" not in price, "the price line is faded on the accent again"
         archive = reply[reply.index('Text("Here and on your computer")'):][:200]
         assert ".opacity(" not in archive.split("}")[0], "the Archive row's subtitle is faded again"
         assert 'button("Archive", fill: .wtDeny' in self._source("ArchiveSessionView.swift"), "the Archive button left Deny's red"
@@ -1240,7 +1260,7 @@ class TestBonjourCandidatesAreReplaced:
 
 
 class TestTheAgentMarkIsReadable:
-    """The CC/CX mark under each session's tile (owner, 2026-10-31). At a fixed
+    """The agent's mark under each session's tile (owner, 2026-10-31). At a fixed
     7 pt in the secondary grey it was the one label in the row that ignored
     the wearer's text size, and on a watch set to large text it all but
     vanished. It follows `.scaled`, like the rest of the row, in a grey
@@ -1252,7 +1272,7 @@ class TestTheAgentMarkIsReadable:
             pytest.skip("no watch app in this layout")
         with open(path, encoding="utf-8") as handle:
             source = handle.read()
-        block = re.search(r'Text\((?:" · " \+ )?AgentMark\.letters\(session\.agent\)\)(.*?)'
+        block = re.search(r'AgentLetters\(agent: session\.agent\)(.*?)'
                           r"\.accessibilityIdentifier\(\"agentMark\"\)", source, re.S)
         assert block, "the agent mark is not where this test looks for it"
         return block.group(1)
@@ -1402,3 +1422,130 @@ class TestADeclinedArchiveCanBeAskedAgain:
         self._answered(monkeypatch, "deny", session_id="")
         assert watch_dashboard.archive_asked("arch1decline-and-the-rest-of-its-id") is True
         assert watch_dashboard.archive_asked("another-session") is True
+
+
+def _swift_strings(source):
+    """Every string literal in a Swift file as (line, text), with the code
+    inside `\\(…)` read as code: a name in there is a literal of its own."""
+    found = []
+
+    def code(i, end, depth_close):
+        depth = 0
+        while i < end:
+            if source.startswith("//", i):
+                stop = source.find("\n", i)
+                i = end if stop < 0 else stop
+            elif source.startswith("/*", i):
+                i = source.index("*/", i) + 2
+            elif source[i] in '#"' and re.match(r'#*"', source[i:i + 8]):
+                i = string(i, end)
+            else:
+                if source[i] == "(":
+                    depth += 1
+                elif source[i] == ")":
+                    if depth_close and depth == 0:
+                        return i + 1
+                    depth -= 1
+                i += 1
+        return i
+
+    def string(i, end):
+        line = source.count("\n", 0, i) + 1
+        hashes, quote = re.match(r'(#*)("""|")', source[i:i + 12]).groups()
+        close, escape = quote + hashes, "\\" + hashes
+        i += len(hashes) + len(quote)
+        text = ""
+        while not source.startswith(close, i):
+            if source.startswith(escape + "(", i):
+                i = code(i + len(escape) + 1, end, True)
+                text += "…"
+            elif source.startswith(escape, i):
+                i += len(escape) + 1
+            else:
+                text += source[i]
+                i += 1
+        found.append((line, text))
+        return i + len(close)
+
+    code(0, len(source), False)
+    return found
+
+
+@pytest.mark.private_layout
+class TestNoOtherCompanysNameInTheApp:
+    """The App Store's guideline 4.1: the app may not carry
+    another company's product names, marks or look. What a person can read
+    in it is held here; the listing is held in WatchApp/asc."""
+
+    NAMES = re.compile(r"claude|codex|chatgpt|anthropic|openai|\bopus\b|\bsonnet\b|\bhaiku\b"
+                       r"|\bgpt|\bC[CX]\b", re.IGNORECASE)
+    #: What a helper on the computer sends, matched to the letter and then
+    #: said in other words. Never shown. Nothing a person reads goes here.
+    WIRE = {
+        "open it in the Claude app", "Codex chats are unavailable", "codex refused",
+        "claude not on PATH", "codex signed out", "Codex session",
+        "Codex wrist messages use words, not Claude Code commands",
+        # AgentMark: the names it takes out of the helper's sentences.
+        "Claude Code or Codex", "the Claude app", "Codex Desktop", "Claude Code", "Claude", "Codex",
+        "Claude has a question", "Claude has a plan", "Codex needs your approval",
+    }
+
+    def _shown(self, source):
+        """The literals that name a product and are not a key (`codex`,
+        `-demoCodex`, a sign-in address: one word, no capital first)."""
+        return [(line, text) for line, text in _swift_strings(source)
+                if self.NAMES.search(text) and text not in self.WIRE
+                and not re.fullmatch(r"-?[a-z][^\s…]*", text)]
+
+    def test_nothing_the_app_can_show_names_one(self):
+        root = Path(__file__).parent / "WatchApp"
+        files = [path for folder in ("Tapproval", "Shared", "TapprovalWidgets", "Container")
+                 for path in sorted((root / folder).rglob("*.swift"))]
+        assert len(files) > 30, "the app's source is not where this looks"
+        named = ["%s:%d %r" % (path.name, line, text[:80]) for path in files
+                 for line, text in self._shown(path.read_text(encoding="utf-8"))]
+        assert named == [], "the App Store app says another company's name"
+
+    def test_the_wire_words_are_only_ever_matched(self):
+        """The list above is not a way round the test: outside AgentMark a
+        wire sentence stands after `case`, `==` or in a constructor's
+        comparison, never in a Text or a return."""
+        root = Path(__file__).parent / "WatchApp" / "Tapproval"
+        for path in sorted(root.glob("*.swift")):
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if any('"%s"' % word in line for word in self.WIRE):
+                    assert not re.search(r'(Text|Label|return|title:|name:)\s*\(?\s*"(%s)"'
+                                         % "|".join(map(re.escape, self.WIRE)), line), (path.name, number)
+
+    def test_the_apps_settings_file_names_none(self):
+        root = Path(__file__).parent / "WatchApp"
+        for path in sorted(root.glob("*/Info.plist")) + sorted(root.glob("*/*.storekit")):
+            text = path.read_text(encoding="utf-8").replace("app.tapproval.unlock.codex", "")
+            assert not self.NAMES.search(text), path
+
+    def test_the_texts_the_app_carries_name_none(self):
+        """The privacy policy is read inside the app (Settings → How it
+        works), and it named the agents until 2026-12-24. Every file Xcode
+        copies into an app is either read here or holds no words."""
+        root = Path(__file__).parent
+        project = (root / "WatchApp" / "Tapproval.xcodeproj" / "project.pbxproj").read_text(encoding="utf-8")
+        carried = {name for name in re.findall(r"/\* (\S+) in Resources \*/", project)
+                   if not name.endswith((".xcassets", ".storekit"))}
+        assert carried == {"PRIVACY.md"}, "a new file goes into the app: read it for names here"
+        assert not self.NAMES.findall((root / "PRIVACY.md").read_text(encoding="utf-8"))
+
+    def test_the_guard_can_fail(self):
+        for planted in ('Text("Unlock Codex")', 'let a = "Works with Claude Code"',
+                        'Text("Ask \\(on ? "Claude" + name : "it")!")'.replace('"Claude" +', '"Claude is" +'),
+                        'Text("CX unlocked")', 'let m = "Opus 5"', 'return """\n  Sign in to ChatGPT\n  """'):
+            assert self._shown(planted), planted
+        for fine in ('case "codex":', '"-demoCodex"', '// Text("Codex")', 'Text("\\(agent == "codex" ? "2" : "1")")',
+                     '"https://auth.openai.com/codex/device"', 'Text("Account")'):
+            assert not self._shown(fine), fine
+
+    def test_the_colour_is_our_own(self):
+        """The warm orange the app wore until 3.0.12 read as another
+        company's. Violet since, the same as the owner's other app."""
+        root = Path(__file__).parent / "WatchApp"
+        for path in sorted(root.rglob("*.swift")):
+            assert "coral" not in path.read_text(encoding="utf-8").lower(), path.name

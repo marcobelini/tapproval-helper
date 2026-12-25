@@ -76,77 +76,46 @@ from collections import OrderedDict, deque
 from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import relay_network
+import relay_tunnel
 import tapproval_host as _host
 import tapproval_wire as wire
 import wrist_turns
+from relay_network import _Advertiser, _computer_name, tailscale_url
+from relay_state import (
+    _CONDITIONS,  # noqa: F401  (Codex's tests read it here)
+    _HOME_PATHS,
+    CRASH_ROW_SECONDS,
+    LEGACY_HOME,
+    LOOSE_FILES,
+    TAPPROVAL_DIR,
+    _home_path,
+    _log,
+    _loose_file,
+    _private_log,
+    clear_condition,
+    conditions,
+    note_condition,
+    one_log_line,
+)
+from relay_tunnel import (
+    _TUNNEL_ASKED,
+    TUNNEL_BACKOFF,
+    TUNNEL_PORT,
+    _own_tunnel_files,
+    _pid_alive,
+    _rotate_tunnel_prefix,
+    start_tunnel,
+    watch_tunnel,
+)
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8977          # also referenced by the classifier's --watch/--status
-TUNNEL_PORT = 8978
 # The encrypted listener for the watch on the home network and the tailnet
 # (#645 S4, the owner's decision of 2026-10-23). The plain one on
 # DEFAULT_PORT stays for loopback, and for watches from before 2.1 until
 # the owner closes that door.
 TLS_PORT = 8979
-# The helper's own files live in ~/.tapproval/data and ~/.tapproval/logs,
-# beside its code. Until 1.1.60 they lay loose in the home folder as
-# ~/.tapproval-*; the relay moves each one once (move_loose_files), and
-# until it has, every reader and writer uses the file where it is.
-# ClaudeRiskClassifier.py and crash_report.py spell the same rule out
-# again, because each must stand alone.
-TAPPROVAL_DIR = os.path.expanduser("~/.tapproval")
-LEGACY_HOME = os.path.expanduser("~")
-
-
-def home_file(folder, name, legacy):
-    """Where one of the helper's files is: ~/.tapproval/<folder>/<name>,
-    unless only the old loose file ~/<legacy> exists yet."""
-    return wire.home_file(folder, name, legacy, TAPPROVAL_DIR, LEGACY_HOME)
-
-
-# Every file the helper once left loose in the home folder: (folder, name,
-# the old loose name). The key, the away address and the logs are the ones
-# that matter; the pid file and the update stamp only tidy up.
-LOOSE_FILES = (
-    ("data", "auth.json", ".tapproval-auth.json"),
-    ("data", "tunnel.json", ".tapproval-tunnel.json"),
-    ("data", "relay.pid", ".tapproval-relay.pid"),
-    ("data", "last-update", ".tapproval-last-update"),
-    ("data", "crashes.jsonl", ".tapproval-crashes.jsonl"),
-    ("logs", "relay.log", ".tapproval-relay.log"),
-    ("logs", "tunnel.log", ".tapproval-tunnel.log"),
-    ("logs", "say.log", ".tapproval-say.log"),
-)
-
-# The paths this module holds, by global name: (its file in LOOSE_FILES,
-# the environment variable that may choose it instead). Read at import and
-# again by _use_moved_files once the files have moved, so the two can
-# never disagree about where a file is.
-_HOME_PATHS = {
-    "AUTH_FILE": ("auth.json", None),
-    "PID_FILE": ("relay.pid", "TAPPROVAL_PID_FILE"),
-    "RELAY_LOG": ("relay.log", None),
-    "SAY_LOG": ("say.log", None),
-    "_UPDATE_STAMP": ("last-update", "TAPPROVAL_UPDATE_STAMP"),
-    "TUNNEL_STATE": ("tunnel.json", "TAPPROVAL_TUNNEL_STATE"),
-    "TUNNEL_LOG": ("tunnel.log", None),
-}
-
-
-def _loose_file(name):
-    """home_file() for one of LOOSE_FILES, by its name."""
-    for folder, file_name, legacy in LOOSE_FILES:
-        if file_name == name:
-            return home_file(folder, file_name, legacy)
-    raise KeyError(name)
-
-
-def _home_path(global_name):
-    """Where the file a global names is now. A variable's choice wins."""
-    name, variable = _HOME_PATHS[global_name]
-    return (variable and os.environ.get(variable)) or _loose_file(name)
-
-
 # The key file: every paired device's key, mode 0600. The Mac bridge
 # reads it too, which is why it moves only once the bridge can find it
 # (_bridge_reads_data_dir).
@@ -321,7 +290,7 @@ def helper_provenance(here=None):
         try:
             done = subprocess.run(
                 ["git", "-C", root, "log", "-1", "--format=%h %cI"],
-                capture_output=True, text=True, timeout=20)
+                capture_output=True, timeout=20, **_host.UTF8)
             parts = done.stdout.split()
             if done.returncode == 0 and len(parts) == 2:
                 short, date = (short or parts[0]), parts[1]
@@ -353,116 +322,6 @@ VALID_DECISIONS = ("allow", "deny", "answer", "always", "dont_ask")
 # What a card id looks like: twelve lowercase hex digits, the relay's own
 # or the hook's (#795).
 CARD_ID = re.compile(r"^[0-9a-f]{12}\Z")       # \Z, never $: $ lets a newline follow
-
-
-def one_log_line(text):
-    """``text`` with every character a log reader takes for a line end, or
-    cannot show, written as its escape. A request line is logged before
-    anyone has proved anything, and a carriage return in it began a new,
-    time-stamped line saying whatever the sender liked: "accepted allow",
-    in the log the owner's checks read (2026-12-20 review)."""
-    return "".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii")
-                   for ch in str(text))
-
-# The Bonjour service type the watch app browses for.
-BONJOUR_TYPE = "_wristtriage._tcp"
-
-
-# --------------------------------------------------------------------------
-# Conditions: what is quietly wrong right now
-# --------------------------------------------------------------------------
-#
-# Several things degrade this relay without breaking it — Bonjour not
-# advertising, the off-Wi-Fi tunnel missing, the helper not importable. Each
-# was reported by one line on stderr, which lands in a log file on a Mac
-# nobody is looking at. That is the same as not reporting it, and it is what
-# issue #38 is about: the whole presentation of the failure is nothing
-# happening.
-#
-# A condition recorded here rides /health to the watch, which is the only
-# screen the user actually looks at. The relay sends the sentence and not
-# only a key, so a condition invented by a newer relay still reads correctly
-# on a watch app that has never heard of it.
-#
-# Each also carries a tone, so the watch can draw it as what it is:
-#   "needs_you" — only the person can fix it, and the sentence says how.
-#                 The default, and where anything unrecognised lands.
-#   "in_hand"   — news: the relay is already dealing with it and nothing is
-#                 asked of the person. Used sparingly, and only at the sites
-#                 TestConditionsCarryATone lists, so a condition that needs
-#                 somebody is never drawn as one that does not.
-
-CONDITION_TONES = ("needs_you", "in_hand")
-
-_CONDITIONS = {}
-_CONDITIONS_LOCK = threading.Lock()
-# When a condition noted with `expires_in` leaves on its own. A key not
-# here stays until it is cleared.
-_CONDITION_EXPIRES = {}
-CRASH_ROW_SECONDS = 3600     # a crashed request's row, after the last one
-
-
-def note_condition(key, detail, tone="needs_you", expires_in=None, repair=None):
-    """Record something degraded, and say it on stderr the first time.
-
-    Re-noting the same detail is silent: a warning that repeats on every
-    retry teaches the reader to skip warnings. A tone nobody defined is
-    read as needs_you: fail toward the person's attention.
-
-    ``expires_in``: seconds after which the condition leaves by itself,
-    for a problem that is over once it happened (a request that crashed).
-    It never shortens one that stays until cleared: that one is kept as it
-    was.
-
-    ``repair``: the sentence for a watch that has a Repair button, set only
-    where ``/repair`` can put this right. A watch without the button shows
-    ``detail``, which says what to do without it.
-    """
-    if tone not in CONDITION_TONES:
-        tone = "needs_you"
-    with _CONDITIONS_LOCK:
-        _drop_expired_conditions()
-        before = _CONDITIONS.get(key)
-        if expires_in is not None and before is not None and key not in _CONDITION_EXPIRES:
-            return
-        if expires_in is None:
-            _CONDITION_EXPIRES.pop(key, None)
-        else:
-            _CONDITION_EXPIRES[key] = time.time() + expires_in
-        repeated = before is not None and before[0] == detail
-        # Since when: the first time this key was noted and not yet
-        # cleared. A sentence that changes meanwhile keeps the time, so
-        # the wrist can say how long a problem has stood (2026-11-19: a
-        # Codex warning stood six hours and read as if it were new).
-        since = before[2] if before is not None else time.time()
-        _CONDITIONS[key] = (detail, tone, since, repair)
-    if not repeated:
-        print("relay: %s" % detail, file=sys.stderr)
-
-
-def clear_condition(key):
-    """Withdraw a condition that has since resolved. Never raises."""
-    with _CONDITIONS_LOCK:
-        _CONDITIONS.pop(key, None)
-        _CONDITION_EXPIRES.pop(key, None)
-
-
-def _drop_expired_conditions():
-    """Under _CONDITIONS_LOCK: let go of what has run its time."""
-    now = time.time()
-    for key, deadline in list(_CONDITION_EXPIRES.items()):
-        if now >= deadline:
-            _CONDITION_EXPIRES.pop(key, None)
-            _CONDITIONS.pop(key, None)
-
-
-def conditions():
-    """Everything currently wrong, key order, for /health and the tests."""
-    with _CONDITIONS_LOCK:
-        _drop_expired_conditions()
-        return [dict({"key": key, "detail": detail, "tone": tone, "since": int(since)},
-                     **({"repair": repair} if repair else {}))
-                for key, (detail, tone, since, repair) in sorted(_CONDITIONS.items())]
 
 
 # The admin routes that only say something about this relay, or take it
@@ -557,125 +416,6 @@ def check_helper_is_visible():
     return True
 
 
-def lan_ips():
-    """This machine's LAN addresses (never the tailnet). Never raises."""
-    import socket
-    # `ipconfig getifaddr` is the Mac's: Windows has an ipconfig too, which
-    # prints its usage, and that text was published as the address.
-    for iface in ("en0", "en1", "en2", "en3") if _host.is_mac() else ():
-        try:
-            out = subprocess.run(["ipconfig", "getifaddr", iface],
-                                 capture_output=True, text=True, timeout=2)
-            ip = (out.stdout or "").strip() if getattr(out, "returncode", 0) == 0 else ""
-            if ip and not ip.startswith("100."):
-                return [ip]
-        except (OSError, subprocess.SubprocessError):
-            pass
-    # No named interface answered: the address the default route uses.
-    try:
-        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        probe.connect(("8.8.8.8", 80))
-        ip = probe.getsockname()[0]
-        probe.close()
-        if ip and not ip.startswith("100."):
-            return [ip]
-    except OSError:
-        pass
-    return []
-
-
-def advertise_txt(port):
-    """The addresses to publish in the Bonjour TXT record.
-
-    The watch reads these straight from the browse result, so it never has
-    to resolve the service — resolution is exactly the step that fails on
-    real hardware, and the tailnet address here also sidesteps local-network
-    permission entirely.
-    """
-    txt = {}
-    ips = lan_ips()
-    if ips:
-        txt["ip"] = ips[0]
-    ts = tailscale_url(port)
-    if ts:
-        txt["ts"] = ts
-    # The tunnel URL is deliberately NOT broadcast: its path carries the
-    # travel secret, and a TXT record hands it to every device on the
-    # network — hostile café Wi-Fi included. The watch learns it over an
-    # authenticated LAN fetch (/tunnel) or through the owner's own
-    # iCloud instead.
-    txt["port"] = str(port)
-    if TLS_INFO:
-        # The port only. The fingerprint is never taken from a broadcast:
-        # anyone on the network can answer Bonjour.
-        txt["tls"] = str(TLS_INFO["port"])
-    return txt
-
-
-def _computer_name():
-    """This computer's own short name, as the watch says it ("Office Mac
-    mini"): the host name's first label, dashes as spaces. Empty when the
-    host has none."""
-    import socket
-    return socket.gethostname().split(".")[0].replace("-", " ")
-
-
-def _machine_name():
-    host = _computer_name()
-    return ("Tapproval on %s" % host) if host else "Tapproval"
-
-
-def advertise(port, txt=None):
-    """Advertise the relay over Bonjour so the watch app finds it by itself.
-
-    macOS ships ``dns-sd`` and some Linux systems ``avahi-publish``: the
-    system's own tool. Where there is neither (Windows, a fresh Ubuntu)
-    the relay does it itself (tapproval_host.Announcer). Returns the child
-    process or the announcer, which poll and terminate alike, or None when
-    the network port cannot be had; the relay still works then via the
-    tunnel or a manual address. Never raises.
-    """
-    name = _machine_name()
-    # ``txt`` lets the caller reuse a record it already built; each build
-    # probes the interfaces with a subprocess per candidate address.
-    pairs = ["%s=%s" % (key, value)
-             for key, value in (txt or advertise_txt(port)).items()]
-    if shutil.which("dns-sd"):
-        command = ["dns-sd", "-R", name, BONJOUR_TYPE, ".", str(port)] + pairs
-    elif shutil.which("avahi-publish"):
-        command = ["avahi-publish", "-s", name, BONJOUR_TYPE, str(port)] + pairs
-    else:
-        # Windows has neither tool, and Ubuntu's desktop only Avahi's
-        # listening half: the relay announces itself (2026-12-17).
-        try:
-            return _host.Announcer(name, BONJOUR_TYPE, port, pairs,
-                                   (lan_ips() or [""])[0], _computer_name())
-        except OSError as error:
-            # This once returned None in complete silence: "your watch
-            # cannot find this computer by itself" was reported nowhere.
-            note_condition(
-                "bonjour",
-                "This computer could not announce itself on the network (%s), "
-                "so the watch cannot find it by itself. Enter its address by "
-                "hand." % error)
-            return None
-    try:
-        process = subprocess.Popen(
-            command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except OSError as error:
-        note_condition(
-            "bonjour",
-            "This computer could not announce itself on the network (%s), "
-            "so the watch cannot find it by itself. Enter its address by "
-            "hand." % error)
-        return None
-    # No clear_condition here: a process that exec'd is not an announcer
-    # that works. Whoever started it decides when the condition is
-    # withdrawn — at startup, immediately; on a restart, once the
-    # replacement has lived a tick (see _Advertiser.check_once).
-    return process
-
-
 def _sayable(text):
     """The wearer's words as one line a program can be handed: runs of
     space made one, and the characters no command line or file can carry
@@ -707,21 +447,6 @@ def _spawn_detached(command, log_path, cwd=None):
     except (OSError, ValueError) as error:      # ValueError: an argument no process can take
         return str(error)
     return ""
-
-
-def _private_log(path):
-    """Make a log this user's alone (0600), creating it so if it is not
-    there yet. say.log holds Claude's replies to the wrist and relay.log
-    the cards' headlines; both were readable by every account on the Mac
-    (#1414). Only the file: a log may lie loose in the home folder, whose
-    mode is not ours to change. Never raises."""
-    try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        os.close(descriptor)
-        os.chmod(path, 0o600)
-        _host.restrict_to_owner(path)
-    except OSError:
-        pass
 
 
 def _loopback_json(path, data=None, timeout=5, port=None, headers=None):
@@ -1295,7 +1020,7 @@ _CANNOT_RUN_SIGNING = ("cannot exec", "cannot run", "no such file", "not found",
 
 def _git(here, *args, timeout=30):
     return subprocess.run(["git", "-C", here, *args], capture_output=True,
-                          text=True, timeout=timeout)
+                          timeout=timeout, **_host.UTF8)
 
 
 def _git_can_verify(here):
@@ -1719,11 +1444,11 @@ def _plain_pull(here):
     # promise is "never raises", and narrow excepts made it false once.
     try:
         before = subprocess.run(["git", "-C", here, "rev-parse", "HEAD"],
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, timeout=10, **_host.UTF8)
         pull = subprocess.run(["git", "-C", here, "pull", "--ff-only", "--quiet"],
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, timeout=60, **_host.UTF8)
         after = subprocess.run(["git", "-C", here, "rev-parse", "HEAD"],
-                               capture_output=True, text=True, timeout=10)
+                               capture_output=True, timeout=10, **_host.UTF8)
         moved = (before.returncode == 0 and after.returncode == 0
                  and before.stdout.strip() != after.stdout.strip())
         stuck = _pull_is_stuck(pull.returncode, pull.stderr)
@@ -1792,6 +1517,85 @@ def ensure_running(updated=False):
         return _ensure_running(updated=updated)
 
 
+def _make_way(running, updated):
+    """What --ensure does about the relay that answered: ``None`` once an
+    older one has been stopped and its place is free, else the exit status to
+    leave with, because the relay that is there keeps serving."""
+    version = running.get("version") or 0
+    # A deferred update has to be tried again, or it is not deferred —
+    # it is cancelled. `updated` is true only in the one invocation
+    # whose pull moved the checkout; if a card was waiting just then,
+    # the replacement was put off, and every later start arrived with
+    # `updated` false, matched the protocol version, and said "already
+    # running". Found on the owner's Mac on 2026-09-21: the checkout at
+    # 1.1.9, the relay serving 1.1.8 for three days, and its own
+    # condition on the wrist promising to be replaced "the next time
+    # Claude Code starts" through dozens of starts.
+    #
+    # So ask the question directly: is the relay that is serving the
+    # code that is installed? Both sides say which commit they are;
+    # when both are known and they differ, the code moved, whoever
+    # moved it and whenever.
+    if not updated and _serving_older_code(running):
+        updated = True
+    # A plugin install has no commit to compare: Claude Code updates it
+    # in a new folder and starts sessions from there, while the relay
+    # started earlier kept serving the old code until the computer
+    # restarted (2026-10-23). Its version says so. Unreadable on either
+    # side is no reason to replace a working relay.
+    ours, theirs = _version_tuple(HELPER_VERSION), _version_tuple(running.get("helper"))
+    if not updated and ours and theirs and theirs < ours:
+        updated = True
+    # A relay started before an update is running the old code even
+    # when its protocol version matches, so a fresh pull must replace
+    # it — subject to the same "not while a card is waiting" rule.
+    if version >= RELAY_VERSION and not updated:
+        if running.get("paired_ever") is False:
+            _admin_call("/admin/pair-relight")   # another half hour
+        print("relay: already running", file=sys.stderr)
+        return 0
+    # An older relay is serving. Without this the machine keeps running
+    # yesterday's rules forever — an update that never arrives is not an
+    # update. But a relay holding a card is holding someone's approval:
+    # replace it only when nothing is waiting.
+    if not running.get("pending"):
+        # That look can be twenty seconds old (PORT_TAKEN_WAIT), and a
+        # card posted since died with the relay. Look again just
+        # before stopping it; the hook re-posts a card cut off in what
+        # little window remains.
+        running = _probe_relay() or running
+    if "pending" not in running:
+        # An unsigned answer (the key file unreadable) never carries the
+        # card count, and its absence read as "nothing waiting": an
+        # update could stop a relay holding someone's approval (#1371).
+        # Not knowing is no permission.
+        print("relay: update deferred — cannot see whether a card is waiting "
+              "(the key file could not be read)", file=sys.stderr)
+        return 0
+    if running.get("pending"):
+        print("relay: update deferred — a card is waiting", file=sys.stderr)
+        # Say it where it can be seen: the running relay records the
+        # condition and the watch shows it. A relay old enough not to
+        # know the route answers 404 and nothing is recorded — which
+        # is exactly the relay this is about, the first time. From the
+        # next version on it is visible.
+        if _admin_call("/admin/update-deferred", timeout=2) is None:
+            print("relay: (the running relay could not record that — "
+                  "it predates the route)", file=sys.stderr)
+        return 0
+    print("relay: replacing an older relay (v%s -> v%d)"
+          % (version or "?", RELAY_VERSION), file=sys.stderr)
+    if not _stop_relay():
+        # Starting a second relay on a held port produces a corpse
+        # and a log line nobody reads. Say the true thing instead.
+        print("relay: could not stop the relay on port %d (pid %s); "
+              "not starting a second one. The old one keeps serving. "
+              "See %s" % (DEFAULT_PORT, _relay_pid() or "?", RELAY_LOG),
+              file=sys.stderr)
+        return 1
+    return None
+
+
 def _ensure_running(updated=False):
     """Start the relay in the background unless one is already up.
 
@@ -1818,78 +1622,9 @@ def _ensure_running(updated=False):
         # silent.
         running = _probe_relay(timeout=PORT_TAKEN_WAIT)
     if running is not None:
-        version = running.get("version") or 0
-        # A deferred update has to be tried again, or it is not deferred —
-        # it is cancelled. `updated` is true only in the one invocation
-        # whose pull moved the checkout; if a card was waiting just then,
-        # the replacement was put off, and every later start arrived with
-        # `updated` false, matched the protocol version, and said "already
-        # running". Found on the owner's Mac on 2026-09-21: the checkout at
-        # 1.1.9, the relay serving 1.1.8 for three days, and its own
-        # condition on the wrist promising to be replaced "the next time
-        # Claude Code starts" through dozens of starts.
-        #
-        # So ask the question directly: is the relay that is serving the
-        # code that is installed? Both sides say which commit they are;
-        # when both are known and they differ, the code moved, whoever
-        # moved it and whenever.
-        if not updated and _serving_older_code(running):
-            updated = True
-        # A plugin install has no commit to compare: Claude Code updates it
-        # in a new folder and starts sessions from there, while the relay
-        # started earlier kept serving the old code until the computer
-        # restarted (2026-10-23). Its version says so. Unreadable on either
-        # side is no reason to replace a working relay.
-        ours, theirs = _version_tuple(HELPER_VERSION), _version_tuple(running.get("helper"))
-        if not updated and ours and theirs and theirs < ours:
-            updated = True
-        # A relay started before an update is running the old code even
-        # when its protocol version matches, so a fresh pull must replace
-        # it — subject to the same "not while a card is waiting" rule.
-        if version >= RELAY_VERSION and not updated:
-            if running.get("paired_ever") is False:
-                _admin_call("/admin/pair-relight")   # another half hour
-            print("relay: already running", file=sys.stderr)
-            return 0
-        # An older relay is serving. Without this the machine keeps running
-        # yesterday's rules forever — an update that never arrives is not an
-        # update. But a relay holding a card is holding someone's approval:
-        # replace it only when nothing is waiting.
-        if not running.get("pending"):
-            # That look can be twenty seconds old (PORT_TAKEN_WAIT), and a
-            # card posted since died with the relay. Look again just
-            # before stopping it; the hook re-posts a card cut off in what
-            # little window remains.
-            running = _probe_relay() or running
-        if "pending" not in running:
-            # An unsigned answer (the key file unreadable) never carries the
-            # card count, and its absence read as "nothing waiting": an
-            # update could stop a relay holding someone's approval (#1371).
-            # Not knowing is no permission.
-            print("relay: update deferred — cannot see whether a card is waiting "
-                  "(the key file could not be read)", file=sys.stderr)
-            return 0
-        if running.get("pending"):
-            print("relay: update deferred — a card is waiting", file=sys.stderr)
-            # Say it where it can be seen: the running relay records the
-            # condition and the watch shows it. A relay old enough not to
-            # know the route answers 404 and nothing is recorded — which
-            # is exactly the relay this is about, the first time. From the
-            # next version on it is visible.
-            if _admin_call("/admin/update-deferred", timeout=2) is None:
-                print("relay: (the running relay could not record that — "
-                      "it predates the route)", file=sys.stderr)
-            return 0
-        print("relay: replacing an older relay (v%s -> v%d)"
-              % (version or "?", RELAY_VERSION), file=sys.stderr)
-        if not _stop_relay():
-            # Starting a second relay on a held port produces a corpse
-            # and a log line nobody reads. Say the true thing instead.
-            print("relay: could not stop the relay on port %d (pid %s); "
-                  "not starting a second one. The old one keeps serving. "
-                  "See %s" % (DEFAULT_PORT, _relay_pid() or "?", RELAY_LOG),
-                  file=sys.stderr)
-            return 1
+        leave = _make_way(running, updated)
+        if leave is not None:
+            return leave
     # /health is not the only witness. On 2026-09-23 a SessionStart asked
     # it, got no answer inside two seconds — the relay was busy asking
     # `claude auth status`, which takes seconds on a cold start — and
@@ -1946,15 +1681,18 @@ def alert_bucket(card):
 
 
 ASKER_NAME_CHARS = 40
-AGENT_NAMES = {None: "Claude Code", "claude": "Claude Code", "codex": "Codex"}
+#: Whose card it is when it names no folder. No product's name: iOS shows
+#: this as the title of an alert from the App Store app, which may carry no
+#: other company's (guideline 4.1).
+KNOWN_AGENTS = (None, "claude", "codex")
+NO_FOLDER = "Your agent"
 
 
 def asker_name(card):
     """Who asks, never blank: the alert on a closed watch is titled
     "tier · project" from the card's plain fields, and a card with no
-    project would leave half of it empty. Codex's cards already fall back
-    to "Codex"; Claude Code's get its name the same way, and an agent this
-    relay does not know is never given another's name. One line of
+    project would leave half of it empty. An agent this relay does not know
+    is never passed off as one it does. One line of
     printable text, capped: it is an alert title (Ted's review,
     2026-12-13)."""
     project = card.get("project")
@@ -1967,40 +1705,7 @@ def asker_name(card):
     agent = card.get("agent")
     if agent is not None and not isinstance(agent, str):
         return "An agent"
-    return AGENT_NAMES.get(agent, "An agent")
-
-
-def _log(line):
-    """A line for the relay log that can never cost a card: with the disk
-    full, the "queued" line raised before the card's cleanup was armed, and
-    left a card on the wrist that took taps nothing acted on (2026-11-21
-    review)."""
-    try:
-        print(line, file=sys.stderr)
-    except (OSError, ValueError):
-        pass
-
-
-def _write_private_atomic(path, text):
-    """Write ``text`` to ``path`` (0600) whole or not at all: a temporary
-    file beside it, flushed, then renamed over. Raises on failure, with the
-    old file intact and no temporary left behind."""
-    # Unique per call and created exclusively: two writers in one relay
-    # must never share, or truncate, each other's half-written file.
-    tmp = "%s.%d.%s.tmp" % (path, os.getpid(), uuid.uuid4().hex[:8])
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        raise
+    return NO_FOLDER if agent in KNOWN_AGENTS else "An agent"
 
 
 class CardQueue:
@@ -2715,7 +2420,7 @@ def _ask_codex_signed_in(runner, stamp, gen=None):
                 absent = True
                 raise LookupError("no codex")
             done = subprocess.run([binary, "login", "status"], capture_output=True,
-                                  text=True, timeout=15)
+                                  timeout=15, **_host.UTF8)
         else:
             done = runner()
         said = " ".join(((done.stdout or "") + " " + (done.stderr or "")).split()).lower()
@@ -2741,7 +2446,7 @@ def _ask_signed_in(runner, stamp, gen=None):
     answer = None
     try:
         run = runner or (lambda: subprocess.run(
-            ["claude", "auth", "status"], capture_output=True, text=True, timeout=15))
+            ["claude", "auth", "status"], capture_output=True, timeout=15, **_host.UTF8))
         done = run()
         # The JSON is the answer, whatever the exit code: signed out, the
         # CLI prints {"loggedIn": false, ...} and exits 1 (seen 2026-10-11,
@@ -4779,7 +4484,9 @@ def trust_folder(path, config=None):
     review). And Claude Code rewrites the file while sessions run, so a
     write that lands meanwhile is read again, never replaced. Never raises.
     """
-    config = config or CLAUDE_CONFIG
+    # Through a link, to the file it names: os.replace() on the link itself
+    # left a dotfiles copy that never changed again.
+    config = os.path.realpath(config or CLAUDE_CONFIG)
     try:
         for _attempt in range(2):
             before = os.stat(config)
@@ -5107,11 +4814,16 @@ def forget_session_models():
 
 
 def all_session_models(wait=SESSION_MODELS_WAIT):
-    """Both lists, asked for together so one wait covers both."""
+    """Both lists, asked for together so one wait covers both.
+
+    ``installed`` is the check a start itself makes first: with one program
+    on the computer there is nothing to choose, and the wrist asks nothing
+    (owner, 2026-12-24)."""
     deadline = time.monotonic() + wait
     for agent in _SESSION_MODEL_READERS:
         session_models(agent, wait=0)
-    return {agent: session_models(agent, wait=max(0.0, deadline - time.monotonic()))
+    return {agent: dict(session_models(agent, wait=max(0.0, deadline - time.monotonic())),
+                        installed=bool(_session_model_program(agent)))
             for agent in _SESSION_MODEL_READERS}
 
 
@@ -5223,7 +4935,7 @@ def start_session(path, text, projects_dir=None, platform=None, agent=None,
             return "new sessions need %s's own installer on Windows" % (
                 "Codex" if codex else "Claude Code")
     chosen = ["--model", model] if model is not None else []
-    # Named here, so its "Claude finished" can be told without guessing
+    # Named here, so its "Your agent finished" can be told without guessing
     # which new transcript is this one (#1009, 2026-12-11).
     named = str(uuid.uuid4())
     words = ([program, "--settings", BRIEF_REPLY_SETTINGS, "--session-id", named]
@@ -6244,7 +5956,21 @@ class RelayHandler(BaseHTTPRequestHandler):
             split = urlsplit(getattr(self, "path", ""))
             if split.path == "/pending" and "source=bridge" in split.query:
                 return
+        if code == 200 and self._a_check_in_already_logged():
+            return
         super().log_request(code, size)
+
+    # What this computer's own bridge and hooks ask all day long. Seven of
+    # ten lines in the owner's log, which so held under four days
+    # (2026-12-25): once an hour still says they are alive.
+    _CHECK_INS = frozenset(("GET /health", "GET /tunnel", "GET /pair",
+                            "POST /heartbeat", "POST /bridge-status"))
+
+    def _a_check_in_already_logged(self):
+        from urllib.parse import urlsplit
+        asked = "%s %s" % (self.command, urlsplit(self.path).path)
+        return (asked in self._CHECK_INS and self._is_local_process()
+                and not LIMITS.allow("log", asked, 1, 60 * 60)[0])
 
     def log_message(self, fmt, *args):  # quiet: diagnostics only on stderr
         line = self._TUNNEL_SECRET_IN_LOG.sub("/t/…", fmt % args)
@@ -6305,7 +6031,10 @@ class RelayHandler(BaseHTTPRequestHandler):
         return not allowed
 
     def _send_json(self, payload, status=200, headers=None):
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        # "replace": half an emoji, which a program that cuts text by UTF-16
+        # leaves behind, has no UTF-8, and one in one session's title took
+        # the whole list with it (2026-12-25 review).
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8", "replace")
         self._send_body(status, "application/json; charset=utf-8", body, headers)
 
     def _send_body(self, status, media, body, headers=None):
@@ -6856,7 +6585,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                              "helper": HELPER_VERSION,
                              "helper_commit": (_PROVENANCE or (None, None))[0],
                              "helper_date": (_PROVENANCE or (None, None))[1],
-                             "tls": dict(TLS_INFO) if TLS_INFO else None,
+                             "tls": dict(relay_network.TLS_INFO) if relay_network.TLS_INFO else None,
                              # Opens sealed bodies: an away watch learns it
                              # here, on any road, proven like the rest.
                              "seal": 1,
@@ -7037,12 +6766,12 @@ class RelayHandler(BaseHTTPRequestHandler):
         # encrypted one, and `http://100.x:<tls port>` was what the
         # watch kept, masked only by its pin (2026-10-25 review).
         plain_port = getattr(self.server, "plain_port", None) or self.server.server_address[1]
-        answer = {"url": TUNNEL_URL,
+        answer = {"url": relay_tunnel.TUNNEL_URL,
                   "tailscale": tailscale_url(plain_port)}
-        if TLS_INFO:
+        if relay_network.TLS_INFO:
             # Inside a proven answer: the one way a watch learns which
             # certificate is this computer's (#645 S4).
-            answer["tls"] = dict(TLS_INFO)
+            answer["tls"] = dict(relay_network.TLS_INFO)
         # This helper opens sealed bodies: a 2.1 watch seals the travel
         # road only after hearing so, so an older helper is never sent one.
         answer["seal"] = 1
@@ -7528,43 +7257,6 @@ class RelayHandler(BaseHTTPRequestHandler):
         self._send_json({"ok": True})
 
 
-# The tunnel listener's handler class, so a rotation can change the secret
-# path in place instead of restarting cloudflared (whose hostname is stable).
-_TUNNEL_HANDLER = None
-
-
-def _live_tunnel_secret(fallback):
-    """The secret path the tunnel listener answers now. A rotation changes
-    it in place, so a copy taken at start goes stale (2026-09-30 review)."""
-    return getattr(_TUNNEL_HANDLER, "required_token", None) or fallback
-
-
-# Held while the tunnel's secret and the address that carries it change
-# together. The announce thread used to write the address with the secret
-# it was started with: a rotation during its wait found no address yet to
-# rewrite, and the address handed out afterwards carried a secret the
-# listener no longer answered (2026-10-14 tech-debt audit).
-_TUNNEL_URL_LOCK = threading.RLock()
-
-
-def _publish_tunnel_url(base, fallback):
-    """Set TUNNEL_URL to ``base`` plus the secret the listener answers now."""
-    global TUNNEL_URL
-    with _TUNNEL_URL_LOCK:
-        TUNNEL_URL = "%s/t/%s" % (base, _live_tunnel_secret(fallback))
-
-
-def _rotate_tunnel_prefix(secret):
-    """Point the live tunnel listener at the new secret path."""
-    global TUNNEL_URL
-    with _TUNNEL_URL_LOCK:
-        if _TUNNEL_HANDLER is not None:
-            _TUNNEL_HANDLER.required_token = secret
-        if TUNNEL_URL:
-            base = TUNNEL_URL.split("/t/")[0]
-            TUNNEL_URL = "%s/t/%s" % (base, secret)
-
-
 def serve(host=DEFAULT_HOST, port=DEFAULT_PORT, queue=None, token=None,
           auth=None, allow_simulator=False):
     """Build a server (does not block). Caller runs serve_forever().
@@ -7739,7 +7431,9 @@ _HANG_UPS_LOCK = threading.Lock()
 def _note_hang_up(error, now=None):
     now = time.time() if now is None else now
     code = getattr(error, "errno", None)
-    name = errno.errorcode.get(code) if code else None
+    # An SSL error's number is SSL's own, not the system's.
+    ours = code and not type(error).__name__.startswith("SSL")
+    name = errno.errorcode.get(code) if ours else None
     with _HANG_UPS_LOCK:
         _HANG_UPS["count"] += 1
         _HANG_UPS["last"] = name or type(error).__name__
@@ -7955,7 +7649,7 @@ def ensure_tls_identity(folder=None, openssl=None, runner=None):
     folder = folder or tls_dir()
     cert = os.path.join(folder, "tls-cert.pem")
     key = os.path.join(folder, "tls-key.pem")
-    if os.path.exists(cert) and os.path.exists(key):
+    if os.path.exists(cert) and os.path.exists(key) and not _broken_identity(cert, key):
         clear_condition("no_tls")
         return cert, key
     tool = openssl or (OPENSSL if os.path.exists(OPENSSL) else shutil.which("openssl"))
@@ -7992,6 +7686,24 @@ def ensure_tls_identity(folder=None, openssl=None, runner=None):
     return cert, key
 
 
+def _broken_identity(cert, key):
+    """Are the two files there but no certificate and key? A computer
+    switched off while they were written left them empty; they were then
+    kept for good, the Wi-Fi unencrypted and a busy port blamed for it
+    (2026-12-25 review). No watch can have pinned such a certificate, so a
+    new one costs nothing. A file that only will not open is not broken."""
+    import ssl
+    try:
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)
+    except ssl.SSLError as error:
+        print("relay: the certificate could not be read (%s); making a new one"
+              % error, file=sys.stderr)
+        return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 def tls_fingerprint(cert_path):
     """SHA-256 of the certificate (DER), lowercase hex: what a watch pins.
     None when there is no readable certificate."""
@@ -8003,51 +7715,6 @@ def tls_fingerprint(cert_path):
     except (OSError, ValueError, TypeError):
         return None
     return hashlib.sha256(der).hexdigest()
-
-
-# Set once the encrypted listener is up: {"port", "sha256"}, served only
-# inside answers the relay proves (/tunnel, a credentialed /health).
-TLS_INFO = None
-
-
-_TAILSCALE_CACHE = {}
-# A miss expires: the relay runs for weeks, and Tailscale started an hour
-# after it would otherwise never be discovered.
-_TAILSCALE_MISS_TTL = 600
-
-
-def tailscale_url(port):
-    """This machine's Tailscale address, if Tailscale is up.
-
-    Cached: the tailnet address is stable for the life of the process, and
-    this used to spawn a subprocess on every request.
-
-    A watch whose phone runs Tailscale reaches the Mac reliably here — often
-    more reliably than the LAN, since the VPN can hide local addresses. The
-    watch learns it automatically (served at /tunnel alongside the public
-    URL). Never raises.
-    """
-    cached = _TAILSCALE_CACHE.get(port)
-    if cached is not None:
-        value, found_at = cached
-        # A hit is stable for the life of the process; a miss expires, so
-        # Tailscale brought up later is still found.
-        if value or time.time() - found_at < _TAILSCALE_MISS_TTL:
-            return value
-    _TAILSCALE_CACHE[port] = (None, time.time())
-    for candidate in ("tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"):
-        if shutil.which(candidate) or os.path.exists(candidate):
-            try:
-                out = subprocess.run([candidate, "ip", "-4"],
-                                     capture_output=True, text=True, timeout=3)
-                ip = out.stdout.strip().splitlines()[0].strip() if out.stdout else ""
-                if ip.startswith("100."):
-                    url = "http://%s:%d" % (ip, port)
-                    _TAILSCALE_CACHE[port] = (url, time.time())
-                    return url
-            except (OSError, subprocess.SubprocessError, IndexError):
-                pass
-    return None
 
 
 class Auth:
@@ -8105,13 +7772,24 @@ class Auth:
 
     # ---- persistence -------------------------------------------------
 
+    # How long a file that is there but will not open is asked for again.
+    LOAD_TRIES, LOAD_PAUSE = 5, 0.3
+
     def _load(self):
         data = None
-        try:
-            with open(self.path, encoding="utf-8") as handle:
-                data = json.load(handle)
-        except (OSError, ValueError):
-            data = None
+        for left in reversed(range(self.LOAD_TRIES)):
+            try:
+                with open(self.path, encoding="utf-8") as handle:
+                    data = json.load(handle)
+                break
+            except (ValueError, FileNotFoundError):
+                break
+            except OSError:
+                # Another program has it for a moment (Windows refuses the
+                # open then) or no handle is free: one such look took every
+                # watch's pairing away for good (2026-12-25 review).
+                if left:
+                    time.sleep(self.LOAD_PAUSE)
         readable = isinstance(data, dict) and data.get("version") == 1
         if readable:
             self.tunnel_secret = str(data.get("tunnel_secret") or "")
@@ -8732,7 +8410,8 @@ def _use_moved_files():
     """After move_loose_files: every path this process holds, where its file
     is now. A path an environment variable chose is kept."""
     for global_name in _HOME_PATHS:
-        globals()[global_name] = _home_path(global_name)
+        home = relay_tunnel if hasattr(relay_tunnel, global_name) else sys.modules[__name__]
+        setattr(home, global_name, _home_path(global_name))
     crash_report = sys.modules.get("crash_report")
     if crash_report is not None:
         crash_report.CRASH_LOG = _loose_file("crashes.jsonl")
@@ -8756,265 +8435,6 @@ def _token_matches(given, expected):
                                    str(expected).encode("utf-8"))
     except (UnicodeError, TypeError):
         return False
-
-
-# The tunnel's public watch URL, once cloudflared reports it. The LAN
-# listener serves it at /tunnel so the watch can learn its away-address
-# automatically while at home — no typing, ever.
-TUNNEL_URL = None
-
-
-# The running tunnel, remembered so the next relay can adopt it: with the
-# iPhone off, a watch reaches its computer only over the internet (Apple,
-# TN3135), so the travel address is the one route it has — and a new random
-# address at every relay restart stranded it until it next met the Mac.
-TUNNEL_STATE = _home_path("TUNNEL_STATE")
-# cloudflared's own log: where the new address is read from, and the first
-# place to look when the away address will not open.
-TUNNEL_LOG = _home_path("TUNNEL_LOG")
-TUNNEL_ANNOUNCE_WAIT = 60      # seconds for cloudflared to name its address
-
-
-def _own_tunnel_files(port):
-    """A relay on a travel port of its own (a test's) keeps the away
-    address it opens in files of its own. On 2026-12-17 one wrote its
-    address over the owner's, in the home folder they shared."""
-    global TUNNEL_STATE, TUNNEL_LOG
-    if port == TUNNEL_PORT:
-        return
-    own = "-%d" % port
-    if not os.environ.get(_HOME_PATHS["TUNNEL_STATE"][1]):
-        TUNNEL_STATE = own.join(os.path.splitext(TUNNEL_STATE))
-    TUNNEL_LOG = own.join(os.path.splitext(TUNNEL_LOG))
-
-
-def _tunnel_pids(port):
-    """Every cloudflared process that forwards to our tunnel port."""
-    if _host.is_windows():
-        # pgrep's pattern is a regular expression; the process list is not.
-        return [pid for pid in _host.pids_running("127.0.0.1:%d" % port)
-                if "cloudflared" in _host.command_of(pid)]
-    return _host.pids_running("cloudflared tunnel.*127.0.0.1:%d" % port)
-
-
-def _reap_stale_tunnels(port, keep=None):
-    """Kill cloudflared processes left over from earlier relay runs, except
-    the one being adopted.
-
-    cloudflared outlives the relay on purpose (so the next one can adopt
-    it); every OTHER one forwarding to our port is an orphan holding a
-    public URL, and goes. Anything targeting our tunnel port is ours by
-    definition. Never raises.
-    """
-    for pid in _tunnel_pids(port):
-        if pid == keep:
-            continue
-        _host.stop(pid)
-
-
-def _pid_alive(pid):
-    return _host.pid_alive(pid)
-
-
-def _remember_tunnel(pid, url, port, path=None):
-    """Write the running tunnel down (0600), for the next relay. Never raises."""
-    path = path or TUNNEL_STATE
-    try:
-        # Whole or not at all: a write cut short left a broken record, and
-        # the next relay opened a new tunnel with a new travel address
-        # (2026-11-21 review).
-        _write_private_atomic(path, json.dumps({"pid": int(pid), "url": url,
-                                                "port": int(port)}))
-        os.chmod(path, 0o600)
-        _host.restrict_to_owner(path)
-    except (OSError, ValueError, TypeError) as exc:
-        # Said, not swallowed: a travel address lost at the next restart
-        # had nothing in the log to explain it (#1371).
-        _log("relay: the travel address could not be saved for the next start: %s" % exc)
-
-
-def _adoptable_tunnel(port):
-    """The remembered tunnel, if it is alive and still ours; else None.
-
-    Ours means: the pid is alive and its command line is cloudflared
-    forwarding to this port — a recycled pid belongs to something else.
-    Whether it still reaches this relay is `_tunnel_answers`' question.
-    """
-    try:
-        with open(TUNNEL_STATE, encoding="utf-8") as handle:
-            saved = json.load(handle)
-        pid, url, saved_port = int(saved["pid"]), str(saved["url"]), int(saved["port"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    if saved_port != port or not url.startswith("https://") or not _pid_alive(pid):
-        return None
-    command = _host.command_of(pid)
-    if "cloudflared" not in command or "127.0.0.1:%d" % port not in command:
-        return None
-    return {"pid": pid, "url": url, "port": port}
-
-
-def _tunnel_answers(url, token):
-    """True when a request through the public URL reaches THIS relay.
-
-    Our tunnel listener answers any request under its secret path in JSON
-    — 401 without a key is still an answer. Cloudflare answers a tunnel
-    with nothing behind it (or no tunnel at all) in HTML: 502, 530. Never
-    raises.
-    """
-    return wire.answers_as_relay("%s/t/%s/health" % (url, token), 10,
-                                 "Tapproval-helper")
-
-
-# The edge needs a moment after a relay handover: cloudflared has been
-# pointing at a dead origin while one relay stopped and the next started, and
-# its first reply can be a 502. One probe at that instant replaced a healthy
-# tunnel on 2026-09-30 and stranded the watch. Give it a few tries.
-TUNNEL_PROBE_GAP = 3            # seconds between tries
-TUNNEL_ADOPT_TRIES = 5          # at relay start: about 15 s of grace
-TUNNEL_WATCH_TRIES = 3          # the watchdog's five-minute check
-
-
-def _tunnel_answers_soon(url, token, tries=1):
-    """`_tunnel_answers`, allowing a few tries for the edge to catch up.
-    True at the first real answer; False only when every try failed."""
-    for attempt in range(max(1, tries)):
-        if attempt:
-            time.sleep(TUNNEL_PROBE_GAP)
-        if _tunnel_answers(url, token):
-            return True
-    return False
-
-
-class _AdoptedTunnel:
-    """A cloudflared this relay did not start: known by its pid alone."""
-
-    def __init__(self, pid):
-        self.pid = pid
-
-
-# launchd hands a process a bare PATH — no /opt/homebrew/bin, no
-# /usr/local/bin. The relay is started by a login item after every reboot,
-# so looking only on PATH found nothing, printed "cloudflared not
-# installed" (which was false), and silently left the travel route off
-# until someone restarted the relay from a shell. Look where Homebrew
-# actually puts it as well.
-_TUNNEL_PATHS = ("/opt/homebrew/bin/cloudflared",      # Apple silicon
-                 "/usr/local/bin/cloudflared",         # Intel
-                 "/opt/local/bin/cloudflared")         # MacPorts
-
-
-def _cloudflared():
-    """The cloudflared binary, or None when it genuinely is not installed."""
-    found = shutil.which("cloudflared")
-    if found:
-        return found
-    for candidate in _TUNNEL_PATHS:
-        if os.access(candidate, os.X_OK):
-            return candidate
-    return None
-
-
-def start_tunnel(port, token):
-    """Expose the token-only listener through a Cloudflare quick tunnel.
-
-    Prints the exact URL to enter on the watch once the tunnel is up.
-    Returns the cloudflared process, or None when cloudflared is missing.
-    The process is registered for cleanup at exit so a relay restart never
-    leaves an orphan tunnel running.
-    """
-    binary = _cloudflared()
-    if not binary:
-        note_condition(
-            "tunnel",
-            "Answering from away is off: cloudflared is not installed on "
-            "this computer. Install it with: %s" % _host.cloudflared_install())
-        return None
-    adopted = _adoptable_tunnel(port)
-    if adopted and _tunnel_answers_soon(adopted["url"], token,
-                                        tries=TUNNEL_ADOPT_TRIES):
-        _publish_tunnel_url(adopted["url"], token)
-        clear_condition("tunnel")
-        _reap_stale_tunnels(port, keep=adopted["pid"])
-        print("relay: tunnel adopted %s — the travel address is unchanged"
-              % adopted["url"], file=sys.stderr)
-        return _AdoptedTunnel(adopted["pid"])
-    reason = ("the last one no longer answered" if adopted
-              else "none to adopt")
-    _reap_stale_tunnels(port)
-    # The files this tunnel uses, fixed now: the thread below outlives this
-    # call, and reading the module's names later found whatever they were
-    # by then. On 2026-10-01 that was a test's fake tunnel (pid 5151,
-    # own-file.trycloudflare.com) written into the real record after the
-    # test had put the names back — on every suite run on that Mac, CI's
-    # included — so each relay restart found nothing to adopt.
-    log_path, state_path = TUNNEL_LOG, TUNNEL_STATE
-    # cloudflared writes to a file of its own, in a session of its own. Its
-    # stderr used to be a pipe into this relay, so the moment the relay
-    # exited — every update, every restart — cloudflared's next log line hit
-    # a closed pipe and killed it (measured 2026-09-30: dead within a
-    # second). No travel address had ever survived a relay restart.
-    try:
-        log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        _host.restrict_to_owner(log_path)       # it names the travel address
-    except OSError:
-        log_fd = subprocess.DEVNULL
-    proc = _host.popen_detached(
-        [binary, "tunnel", "--no-autoupdate",
-         "--url", "http://127.0.0.1:%d" % port],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log_fd)
-    if log_fd is not subprocess.DEVNULL:
-        os.close(log_fd)                # the child has its own copy
-
-    def announce():
-        deadline = time.monotonic() + TUNNEL_ANNOUNCE_WAIT
-        while time.monotonic() < deadline:
-            try:
-                with open(log_path, encoding="utf-8", errors="replace") as handle:
-                    text = handle.read()
-            except OSError:
-                text = ""
-            # Never `api.`: a tunnel that fails names the service it asked
-            # (#522), and that is nobody's address.
-            match = re.search(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", text)
-            if match:
-                # Remembered before announced: whoever reads the address
-                # next (the next relay, a test) finds it already written.
-                _remember_tunnel(proc.pid, match.group(0), port, state_path)
-                if adopted:
-                    # The address the watch knew is gone. Said until the
-                    # watchdog's next healthy check: a watch away from home
-                    # is out of reach until iCloud carries the new one.
-                    note_condition(
-                        "tunnel",
-                        "The away address changed. Your watch learns the new "
-                        "one through iCloud within a minute or two.",
-                        tone="in_hand")
-                else:
-                    clear_condition("tunnel")
-                _publish_tunnel_url(match.group(0), token)
-                print("relay: tunnel new %s (%s)" % (match.group(0), reason),
-                      file=sys.stderr)
-                print("relay: off-Wi-Fi tunnel up — the watch learns this "
-                      "address automatically while on the same Wi-Fi.\n"
-                      "       (manual fallback: %s/t/…)" % match.group(0),
-                      file=sys.stderr)
-                return
-            if proc.poll() is not None:
-                break
-            time.sleep(0.2)
-        # cloudflared exited, or never named a URL: the tunnel died on the
-        # way up. Nothing said so before: the away address never appeared.
-        note_condition(
-            "tunnel",
-            "Answering from away is not working: the connection closed "
-            "before it opened. Answers still work on your own Wi-Fi.",
-            repair="Answering from away is not working. Answers still work "
-                   "on your own Wi-Fi.")
-        print("relay: tunnel did not open — see %s" % log_path, file=sys.stderr)
-
-    threading.Thread(target=announce, daemon=True).start()
-    return proc
 
 
 # The Mac bridge polls /pending?source=bridge every two seconds; it is the
@@ -9153,124 +8573,15 @@ def watch_bridge(queue, sleep=time.sleep, checks=None):
     while checks is None or done < checks:
         sleep(60)
         done += 1
-        check_bridge(queue, started)
-        check_codex_hook()
-
-
-# How often the relay looks at its own tunnel. start_tunnel() checked once,
-# at start; on 2026-09-30 the adopted cloudflared exited some time later and
-# the relay went on handing out a dead travel address — every row on the
-# watch's Connection screen red, in a car, and nothing said why.
-TUNNEL_CHECK_EVERY = 60                 # seconds: is the process alive?
-TUNNEL_PROBE_EVERY = 5                  # every 5th check, ask through Cloudflare
-TUNNEL_BACKOFF = (120, 300, 600)        # after failures, wait longer — no spin
-
-
-def _tunnel_alive(handle):
-    """Our own child by poll(); an adopted one only by its pid."""
-    if handle is None:
-        return False
-    poll = getattr(handle, "poll", None)
-    if poll is not None:
-        return poll() is None
-    return _pid_alive(handle.pid)
-
-
-def _stop_tunnel(handle):
-    """Stop a cloudflared that is running but useless. Never raises."""
-    try:
-        if hasattr(handle, "terminate"):
-            handle.terminate()
-        elif handle is not None and handle.pid:
-            _host.stop(handle.pid)
-    except (OSError, AttributeError):
-        pass
-
-
-# Repair on the watch, under the away address: look now, not in a minute.
-_TUNNEL_ASKED = threading.Event()
-
-
-def _tunnel_pause(seconds):
-    """Wait for the next look at the away address; True when the wearer
-    asked for it."""
-    asked = _TUNNEL_ASKED.wait(seconds)
-    _TUNNEL_ASKED.clear()
-    return asked
-
-
-def _keep_tunnel_record(handle, port):
-    """Write the running tunnel down again when the record is gone or is
-    another Tapproval's: on 2026-12-17 a test relay's address stood in it,
-    so the next restart would have opened a new one and left a watch away
-    from home on the old."""
-    url = (TUNNEL_URL or "").split("/t/")[0]
-    if url and _adoptable_tunnel(port) is None:
-        _remember_tunnel(handle.pid, url, port)
-
-
-def watch_tunnel(handle, port, token, sleep=_tunnel_pause, checks=None):
-    """Keep the travel address alive for as long as the relay runs.
-
-    Every minute: is cloudflared still running? Every fifth minute: does
-    the public address still reach this relay? When either answer is no,
-    stop handing the dead address out, say so on the Connection screen,
-    and open a new tunnel — the bridge mirrors the new address through
-    iCloud, which is how a watch away from home learns it. `checks` bounds
-    the loop for tests; the relay passes None.
-    """
-    global TUNNEL_URL
-    failures = 0
-    done = 0
-    unannounced = 0                     # seconds alive with no address yet
-    while checks is None or done < checks:
-        pause = (TUNNEL_CHECK_EVERY if not failures
-                 else TUNNEL_BACKOFF[min(failures, len(TUNNEL_BACKOFF)) - 1])
-        asked = sleep(pause) is True
-        done += 1
-        if handle is None:
-            # It never opened (no cloudflared when the relay started), so
-            # nothing "stopped": start_tunnel's own sentence stands, and
-            # this only looks again. Before 2026-11-15 nobody did, and the
-            # away route stayed off until the relay next restarted.
-            handle = start_tunnel(port, _live_tunnel_secret(token))
-            failures = failures + 1 if handle is None else 0
-            continue
-        url = TUNNEL_URL
-        if _tunnel_alive(handle):
-            if not url:
-                # Still announcing itself — for a while. One that never
-                # printed its address was waited on for as long as it ran,
-                # and the travel route stayed off (2026-10-05 review).
-                unannounced += pause
-                if unannounced <= TUNNEL_ANNOUNCE_WAIT + TUNNEL_CHECK_EVERY:
-                    continue
-                why = "never announced its address"
-                _stop_tunnel(handle)
-            elif done % TUNNEL_PROBE_EVERY and not asked:
-                failures = 0
-                unannounced = 0
-                continue
-            elif _tunnel_answers_soon(url.split("/t/")[0], _live_tunnel_secret(token),
-                                      tries=TUNNEL_WATCH_TRIES):
-                failures = 0
-                unannounced = 0
-                clear_condition("tunnel")   # a changed-address notice ends here
-                _keep_tunnel_record(handle, port)
-                continue
-            else:
-                why = "no longer answers"
-        else:
-            why = "has exited"
-        failures += 1
-        unannounced = 0
-        TUNNEL_URL = None
-        note_condition(
-            "tunnel",
-            "Answering from away stopped. Reopening it — your watch learns "
-            "the new address through iCloud.", tone="in_hand")
-        print("relay: tunnel %s — reopening" % why, file=sys.stderr)
-        handle = start_tunnel(port, _live_tunnel_secret(token))
+        # Each on its own: the first exception ended this thread for as long
+        # as the relay ran, and a bridge that stopped afterwards was never
+        # said (#1491).
+        for look in (lambda: check_bridge(queue, started), check_codex_hook):
+            try:
+                look()
+            except Exception as error:  # noqa: BLE001 — looked at again in a minute
+                print("relay: the minute's check failed: %s: %s"
+                      % (type(error).__name__, error), file=sys.stderr)
 
 
 # --------------------------------------------------------------------------
@@ -9465,7 +8776,6 @@ def _start_tls(args, queue, auth):
     tests, the isolated relays) has no one to encrypt for. A missing
     openssl or a taken port costs the encryption, never the relay, and is
     said on the Connection screen."""
-    global TLS_INFO
     if args.host in ("127.0.0.1", "localhost", "::1"):
         return False                     # loopback only: nobody to encrypt for
     identity = ensure_tls_identity()
@@ -9482,11 +8792,11 @@ def _start_tls(args, queue, auth):
         print("relay: encrypted port %d unavailable (%s)" % (args.tls_port, error),
               file=sys.stderr)
         return None
-    TLS_INFO = {"port": args.tls_port, "sha256": tls_fingerprint(cert)}
+    relay_network.TLS_INFO = {"port": args.tls_port, "sha256": tls_fingerprint(cert)}
     threading.Thread(target=server.serve_forever, name="tls-listener",
                      daemon=True).start()
     print("relay: encrypted on https://%s:%d (%s…)" % (
-        args.host, args.tls_port, (TLS_INFO["sha256"] or "")[:12]), file=sys.stderr)
+        args.host, args.tls_port, (relay_network.TLS_INFO["sha256"] or "")[:12]), file=sys.stderr)
     return server
 
 
@@ -9500,7 +8810,6 @@ def _start_tunnel(queue, auth, allow_simulator=False, port=TUNNEL_PORT,
     given (the relay passes ``time.sleep``): its usual cause, another
     Tapproval still shutting down, passes by itself, and before 2026-11-15
     the away route then stayed off for the rest of this relay's life."""
-    global _TUNNEL_HANDLER
     tunnel_server, tries = None, 0
     while tunnel_server is None:
         try:
@@ -9530,7 +8839,7 @@ def _start_tunnel(queue, auth, allow_simulator=False, port=TUNNEL_PORT,
         clear_condition("tunnel")
         print("relay: tunnel port %d is free again — opening the away route"
               % port, file=sys.stderr)
-    _TUNNEL_HANDLER = tunnel_server.RequestHandlerClass
+    relay_tunnel._TUNNEL_HANDLER = tunnel_server.RequestHandlerClass
     threading.Thread(target=tunnel_server.serve_forever, daemon=True).start()
     handle = start_tunnel(port, auth.tunnel_secret)
     # Watched whether or not it opened: no handle (no cloudflared) is
@@ -9538,185 +8847,6 @@ def _start_tunnel(queue, auth, allow_simulator=False, port=TUNNEL_PORT,
     threading.Thread(target=watch_tunnel, daemon=True,
                      args=(handle, port, auth.tunnel_secret)).start()
     return handle
-
-
-class _Advertiser:
-    """The Bonjour advertisement, re-published once the tunnel URL exists
-    so the TXT record carries every address the watch might need — and
-    watched afterwards, because a process nobody looks at can die.
-
-    advertise() starts dns-sd with both pipes to DEVNULL and nothing ever
-    polled it. If it exited — an mDNSResponder restart, a stray killall,
-    a crash — the relay carried on believing it was announced, and the
-    watch simply stopped finding the computer with no screen and no log
-    line saying why. #92 made "never started" visible; this is "started
-    and then died". A name conflict is NOT the exit case: measured, two
-    registrations of the same name from one host both stay up.
-
-    The swap in _republish is deliberate and must not read as a death, so
-    the process is only ever replaced under the same lock the watchdog
-    takes: by the time the watchdog looks, it sees the new process.
-    """
-
-    WATCH_SECONDS = 5.0          # how often the watchdog looks
-    ADDRESS_SECONDS = 60.0       # how often it asks whether the address moved
-    WATCH_BACKOFF_MAX = 60.0     # when restarts keep failing, look less often
-    MAX_RESTARTS = 3             # after this many in a row, stop and say so
-
-    def __init__(self, port):
-        self.port = port
-        self._lock = threading.Lock()
-        # Consecutive restarts whose replacement has not yet lived a tick.
-        # Non-zero means "unproven": the condition noted at the death
-        # stands until the next look finds the replacement alive.
-        self._restarts = 0
-        txt = advertise_txt(port)
-        self.txt = txt
-        self.process = advertise(port, txt)
-        if self.process is not None:
-            clear_condition("bonjour")
-            print("relay: advertising as \"Tapproval\" (%s) with %s"
-                  % (BONJOUR_TYPE, txt), file=sys.stderr)
-
-    def republish_when_tunnel_is_up(self):
-        threading.Thread(target=self._republish, daemon=True).start()
-
-    def _republish(self):
-        for _ in range(60):
-            time.sleep(1)
-            if TUNNEL_URL:
-                break
-        if not TUNNEL_URL:
-            return
-        txt = advertise_txt(self.port)
-        with self._lock:
-            if self.process is None:
-                return
-            if txt == self.txt:
-                # The record does not carry the away address any more, so
-                # this usually changed nothing — and re-registering an
-                # identical record can make the watch lose the computer
-                # for a moment (2026-10-05 review).
-                return
-            self.process.terminate()
-            self.txt = txt
-            self.process = advertise(self.port, txt)
-            # A deliberate fresh start: whatever run of unproven restarts
-            # came before does not carry into the give-up count. But if a
-            # condition is standing from one, this new process still has
-            # to live a tick before it is withdrawn — so one, not zero.
-            self._restarts = min(self._restarts, 1)
-            # If advertise() returned None it said why; the watchdog then
-            # finds nothing to watch and ends. No further restarts: the
-            # tool that was there a minute ago is gone, not flapping.
-        print("relay: re-advertised with %s" % txt, file=sys.stderr)
-
-    def watch(self):
-        threading.Thread(target=self._watch, daemon=True).start()
-
-    def _watch(self):
-        pause = self.WATCH_SECONDS
-        since_address = 0.0
-        while True:
-            time.sleep(pause)
-            outcome = self.check_once()
-            if outcome in ("none", "down"):
-                return                  # nothing left to watch, and it has been said
-            since_address += pause
-            if outcome == "fine" and since_address >= self.ADDRESS_SECONDS:
-                since_address = 0.0
-                self.follow_address()
-            # A relay that restarts a dying announcer every five seconds
-            # forever is a fork bomb with good intentions; back off while
-            # it keeps failing, and come straight back once it holds.
-            pause = (min(pause * 2, self.WATCH_BACKOFF_MAX) if outcome == "restarted"
-                     else self.WATCH_SECONDS)
-
-    def check_once(self):
-        """One look at the announcer. Returns what was found, for the
-        watchdog's pacing and for the tests: "none" (nothing to watch —
-        whoever stopped it said why), "fine", "restarted" (it had exited
-        and a replacement is up) or "down" (it had exited and there will
-        be no more restarts; the condition stands).
-
-        A restart is not a recovery. The first cut withdrew the condition
-        the moment advertise() returned a process — which says only that
-        the exec succeeded. A dns-sd that dies fifty milliseconds later
-        would have been noted, cleared and "restarted" every tick, and
-        /health would almost never have caught the condition existing:
-        the #94 failure reproduced one level up. Now the condition is
-        withdrawn only once the replacement is still alive at the NEXT
-        look, and after MAX_RESTARTS in a row the relay stops trying and
-        leaves a sentence that says what is actually true.
-        """
-        with self._lock:
-            if self.process is None:
-                return "none"
-            code = self.process.poll()
-            if code is None:
-                if self._restarts:
-                    self._restarts = 0
-                    clear_condition("bonjour")
-                    print("relay: announcing again after the announcer exited",
-                          file=sys.stderr)
-                return "fine"
-            self._restarts += 1
-            if self._restarts > self.MAX_RESTARTS:
-                note_condition(
-                    "bonjour",
-                    "The network announcement keeps stopping (dns-sd exited %d "
-                    "times in a row, last with code %s), so the watch may not "
-                    "find this computer by itself. Enter its address by hand."
-                    % (self._restarts, code))
-                self.process = None
-                return "down"
-            note_condition(
-                "bonjour",
-                "The network announcement stopped (dns-sd exited with code %s), "
-                "so the watch may no longer find this computer by itself. "
-                "Trying to announce again." % code, tone="in_hand")
-            self.txt = advertise_txt(self.port)
-            self.process = advertise(self.port, self.txt)
-            if self.process is None:
-                return "down"          # advertise() has said why, in its own words
-        return "restarted"
-
-    def follow_address(self):
-        """Announce again when this computer's network address has moved.
-        True when it did. Never raises.
-
-        The record carries the address so the watch need not resolve the
-        service, and the watch takes it as written. It was read when the
-        announcer started and never again, so a laptop carried to another
-        network, or given a new address by the same one, went on
-        announcing the old address for as long as the relay ran: the
-        nearest road quiet, and nothing said (2026-11-15 review). With no
-        address at all (between networks) the record is left as it was."""
-        try:
-            ips = lan_ips()
-            if not ips or ips[0] == self.txt.get("ip"):
-                return False
-            txt = advertise_txt(self.port)
-            with self._lock:
-                if self.process is None or txt == self.txt:
-                    return False
-                self.process.terminate()
-                self.txt = txt
-                self.process = advertise(self.port, txt)
-                # A deliberate fresh start, as in _republish.
-                self._restarts = min(self._restarts, 1)
-            print("relay: this computer's address changed — re-advertised "
-                  "with %s" % txt, file=sys.stderr)
-            return True
-        except Exception as error:      # noqa: BLE001 — a look, never a crash
-            print("relay: could not check this computer's address (%s)"
-                  % error, file=sys.stderr)
-            return False
-
-    def terminate(self):
-        with self._lock:
-            if self.process is not None:
-                self.process.terminate()
 
 
 def _inject_startup_cards(args, queue):

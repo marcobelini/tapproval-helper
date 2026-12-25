@@ -584,6 +584,19 @@ def test_the_list_needs_a_device_and_says_both_programs(monkeypatch):
     assert set(relay.all_session_models(wait=0)) == {'claude', 'codex'}
 
 
+@pytest.mark.parametrize('missing', [None, 'claude', 'codex'])
+def test_the_list_says_which_programs_a_session_can_start_with(monkeypatch, missing):
+    # With one program there is nothing to choose, so the wrist asks nothing
+    # (owner, 2026-12-24). An older watch reads only the lists beside it.
+    _offering(monkeypatch, 'x')
+    monkeypatch.setattr(relay, '_session_model_program',
+                        lambda agent: None if agent == missing else '/bin/' + agent)
+    lists = relay.all_session_models(wait=0)
+    assert {agent: row['installed'] for agent, row in lists.items()} == {
+        'claude': missing != 'claude', 'codex': missing != 'codex'}
+    assert all(row['models'] and 'default' in row for row in lists.values())
+
+
 def test_a_start_after_an_update_is_checked_against_the_new_list(tmp_path, monkeypatch):
     # Review 2026-11-23: the old list answered while the new one was read,
     # so a model the update removed still opened a window.
@@ -633,7 +646,7 @@ def test_asking_leaves_no_pipe_open(monkeypatch):
     assert made[0].stdin.closed and made[0].stdout.closed
 
 
-# "Claude finished" for a session started from the wrist (#1009): the
+# "Your agent finished" for a session started from the wrist (#1009): the
 # relay names a new Claude session itself, so it knows which one to watch,
 # and a Codex chat started on the shared server is watched by its thread.
 

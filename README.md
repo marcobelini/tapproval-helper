@@ -127,6 +127,10 @@ come from. All lead to the same beta.) In a Claude Code session the
 installer already reaches, there is nothing more; with Codex, your user
 trusts the hooks once and sends any message in a new chat.
 
+With both in use, the watch (version 3.0.13 and later) shows Claude Code as
+agent A and Codex as agent B. Settings → Agent names on the watch takes a
+name of your own for each.
+
 ## Price
 
 On the App Store: free for 2 weeks or 100 answers, whichever lasts longer,

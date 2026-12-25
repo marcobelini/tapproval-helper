@@ -57,6 +57,10 @@ UPSTREAM_SHAPES = {
     "channel.private": ("analysis", "A message's private channel: the model's own notes, "
                         "never shown; read since M3, not seen in a rollout here since",
                         "2026-10-27"),
+    "assistant.memory_open": ("<oai-mem-citation>", "Internal memory provenance, hidden by "
+                              "the native chat but present in final message text", "2026-12-24"),
+    "assistant.memory_close": ("</oai-mem-citation>", "End of internal memory provenance",
+                               "2026-12-24"),
     "call.metadata": ("internal_chat_message_metadata_passthrough", "Where an apply_patch "
                       "call keeps its turn_id", "2026-11-29"),
 }
@@ -1015,6 +1019,49 @@ def pictures_in_line(line):
     return []
 
 
+def _without_memory_citations(raw):
+    """Hide Codex's marked provenance before any Watch formatting or images.
+
+    The shared HTML formatter removes tags, not their contents. Passing the
+    native memory envelope through it exposed file references and notes on
+    the Watch although the native chat hides them. Only standalone assistant
+    envelopes are metadata: user text, inline examples, and code stay literal.
+    An unfinished envelope hides its remainder, including fenced content.
+    """
+    opening, closing = shape("assistant.memory_open"), shape("assistant.memory_close")
+    if opening not in raw:
+        return raw
+    openers = tuple(" " * n + opening for n in range(4))
+    visible, hidden, fence = [], False, None
+    for line in raw.splitlines(keepends=True):
+        if hidden:
+            _body, ended, line = line.partition(closing)
+            if not ended:
+                continue
+            hidden = False
+            if not line.strip():
+                continue
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)", line)
+        if fence is not None:
+            if (marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence)
+                    and not marker[2].strip()):
+                fence = None
+            visible.append(line)
+            continue
+        if marker:
+            fence = marker[1]
+            visible.append(line)
+            continue
+        if line.startswith(openers):
+            _body, ended, tail = line.partition(closing)
+            hidden = not ended
+            if ended and tail.strip():
+                visible.append(tail)
+            continue
+        visible.append(line)
+    return "".join(visible)
+
+
 def _fold(state, row, number):
     """Read Codex shapes only; formatting below is shared with Claude."""
     payload = row.get("payload")
@@ -1075,7 +1122,10 @@ def _fold(state, row, number):
     parts = [part["text"] for part in content if isinstance(part, dict)
              and part.get("type") in (shape("part.input"), shape("part.output"))
              and isinstance(part.get("text"), str)]
-    raw = "\n".join(parts).strip()
+    raw = "\n".join(parts)
+    if role == "assistant":
+        raw = _without_memory_citations(raw)
+    raw = raw.strip()
     if role == "user" and raw.startswith((shape("user.environment"), shape("user.agents"))):
         return
     if role == "user":
