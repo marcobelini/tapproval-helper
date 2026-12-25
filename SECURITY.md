@@ -43,9 +43,12 @@ longer. A problem that is not yet fixed is not described in public.
   - On the travel address, every message is sealed with a key only your
     watch and your computer hold, so Cloudflare carries data it cannot
     read.
-  - In iCloud, a card's details and the pairing key sit in encrypted fields
-    locked with your own iCloud Keychain. Only the headline and the risk
-    mark stay readable, because Apple builds the buzz from them.
+  - In iCloud, a card's details, a plan's text and the pairing key sit in
+    CloudKit's encrypted fields. With Apple's Advanced Data Protection on,
+    only your own devices can open them. The headline and the risk mark
+    stay readable, because Apple builds the buzz from them, and so do the
+    project and session names, a question's answer choices, your answer
+    until the computer takes it, and the travel address.
 
   Old watch apps are the exception; see
   [What is known and accepted](#what-is-known-and-accepted).
@@ -129,6 +132,9 @@ a server of ours; there is none.
   downloads no other program.
 - `cloudflared`, only if you installed it yourself. It opens the travel
   address for the days your iPhone is off.
+- Your agents' own programs, `claude` and `codex`, when you ask from the
+  watch: to open a new session, to carry on with one that is closed, or to
+  sign in again.
 
 The other Python files hold shared rules (`tapproval_wire.py`), the
 differences between macOS, Linux and Windows (`tapproval_host.py`), the
@@ -140,7 +146,12 @@ bridge's installer (`bridge_install.py`) and a crash recorder
 - Cards to your watch: the command or file path in question, its risk
   mark, the project folder's name and the question text, encrypted on
   every road as described above.
-- On a Mac, the same card into your own iCloud through the bridge.
+- To the same watch, over the same roads: your session list, the
+  conversation you open, with its pictures, and your day's activity.
+- On a Mac, into your own iCloud through the bridge: the same card, the
+  pairing key and the computer's addresses, so an away watch finds its way
+  back, and a notice with the session's name when an answer to a message
+  from the watch is ready.
 - Nothing else. No telemetry and no analytics. `crash_report.py` keeps
   Tapproval's own crashes on your computer and shows them on the watch. It
   sends nothing without a mail key, and an installed copy has none.
@@ -162,16 +173,28 @@ bridge's installer (`bridge_install.py`) and a crash recorder
 **Reads and writes**
 
 - Reads:
-  - `~/.claude/settings.json`, to know your own permission rules, so the
-    wrist shows only what Claude Code would have asked;
+  - `~/.claude/settings.json` and a project's own `.claude` settings, to
+    know your permission rules, so the wrist shows only what Claude Code
+    would have asked;
   - Claude Code's transcripts under `~/.claude/projects` and
     `~/.claude/sessions`, for the session list and the live thread;
+  - the names of your skills and commands, for the watch's list of them;
+  - the names and git origins of your code folders, for New session;
+  - `~/.claude.json`, to know which folders you already trust;
+  - on a Mac, the Claude app's own record of its sessions, to see that one
+    was archived;
   - `~/.codex`, if Codex is in use.
 - Writes:
   - the audit log;
   - its own files under `~/.tapproval`;
   - the hook entries in Claude Code's settings and in Codex's
     `hooks.json`;
+  - one mark in `~/.claude.json`, when you start a session from the watch in
+    a folder Claude Code has not opened before: that you trust it, which
+    Claude Code would have asked. A folder that brings its own settings or
+    tool servers is never marked; that question waits at the computer;
+  - a project's `.claude/settings.local.json`, only when you choose "don't
+    ask again" (described below);
   - something that wakes it at login: on a Mac the bridge's login item (or,
     where the bridge cannot run, a job in `~/Library/LaunchAgents`); on
     Linux `~/.config/autostart/tapproval-base.desktop`; on Windows
@@ -180,7 +203,9 @@ bridge's installer (`bridge_install.py`) and a crash recorder
     launcher there (`tapproval.cmd` on Windows), never over a `tapproval`
     that is not ours.
 
-Uninstalling removes all of it except the audit log, which stays yours.
+Uninstalling removes all of it except the audit log, which stays yours,
+and the folders you trusted and the questions you said not to ask again,
+which are Claude Code's own settings by then.
 
 ## What counts
 
@@ -245,6 +270,7 @@ Uninstalling removes all of it except the audit log, which stays yours.
     unaffected.
   - In iCloud, with Mac bridge 1.0.2 or later, a card's details, the device
     key and the certificate fingerprint are in CloudKit's encrypted fields.
+    A plan's text also had a readable copy up to bridge 1.1.5.
 
   **What is accepted, for now:** the helper keeps its plain listener and
   plain tunnel bodies for watch apps before 2.1. It also writes readable
