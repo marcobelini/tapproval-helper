@@ -10,7 +10,8 @@ import time
 import pytest
 
 import ClaudeRiskClassifier as classifier
-from codex_approvals import ApprovalSync, LocalWebSocket, MAX_MESSAGE, approval_card, native_consent
+from codex_approvals import (ApprovalSync, LocalWebSocket, MAX_MESSAGE,
+                             approval_card, mcp_input_form, native_consent, user_input_form)
 from watch_relay import CardQueue
 
 
@@ -53,7 +54,8 @@ class Wire:
                 self.incoming.put({"method": "turn/completed", "params": {
                     "threadId": message["params"]["threadId"], "turn": {"id": "turn-1"}}})
         elif message.get("method") == "thread/items/list":
-            result = {"data": [{"item": self.file_item}] if self.file_item else [], "nextCursor": None}
+            result = {"data": [{"item": self.file_item, "turnId": message["params"]["turnId"]}]
+                      if self.file_item else [], "nextCursor": None}
         elif message.get("method") == "thread/read":
             sid = message["params"]["threadId"]
             result = {"thread": {"id": sid, "status": self.statuses.get(sid, {"type": "idle"})}}
@@ -97,6 +99,8 @@ def test_attaches_to_existing_session_without_starting_or_changing_it(sync):
     assert [m.get("method") for m in wire.sent] == [
         "initialize", "initialized", "thread/loaded/list", "thread/resume"]
     assert wire.sent[-1]["params"] == {"threadId": "thread-1", "excludeTurns": True}
+    assert wire.sent[0]["params"]["capabilities"] == {
+        "experimentalApi": True, "mcpServerOpenaiFormElicitation": True}, "typed legacy MCP forms drop valid schema metadata"
     assert adapter.attach("thread-1")
     assert len(wire.sent) == 4
 
@@ -355,9 +359,15 @@ def test_tool_boolean_form_preserves_the_selected_value(sync, mode, label, value
         "confirmed": {"type": "boolean", "title": "Proceed?", "default": True}}, "required": ["confirmed"]}))
     until(lambda: len(cards.pending()) == 1)
     card = cards.pending()[0]
-    assert card["kind"] == "question" and card["options"] == ["Yes", "No", "Decline request"]
+    assert card["kind"] == "handoff" and card["interaction"]["can_decline"]
+    assert card["interaction"]["fields"] == [
+        {"id": "confirmed", "label": "Proceed?", "kind": "boolean", "required": True}]
     assert not any("result" in m for m in wire.sent), "a default must never answer a prompt"
-    assert cards.decide(card["id"], "answer", label)
+    assert not cards.decide(card["id"], "answer", label)
+    if value is None:
+        assert cards.decide(card["id"], "deny")
+    else:
+        assert cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": {"confirmed": value}}))
     until(lambda: any(m.get("id") == "consent" and "result" in m for m in wire.sent))
     expected = {"action": "decline"} if value is None else {"action": "accept", "content": {"confirmed": value}}
     assert next(m["result"] for m in wire.sent if m.get("id") == "consent" and "result" in m) == expected
@@ -369,18 +379,24 @@ def test_tool_enum_labels_map_to_the_native_values(sync):
         "scope": {"type": "string", "enum": ["once", "read"], "enumNames": ["This action", "Read only"]}}}))
     until(lambda: len(cards.pending()) == 1)
     card = cards.pending()[0]
-    assert cards.decide(card["id"], "answer", "Read only")
+    field = card["interaction"]["fields"][0]
+    assert field["options"] == ["once", "read"]
+    assert field["option_details"] == ["This action", "Read only"]
+    assert not cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": {"scope": "Read only"}}))
+    assert cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": {"scope": "read"}}))
     until(lambda: any(m.get("id") == "consent" and "result" in m for m in wire.sent))
     assert next(m["result"] for m in wire.sent if m.get("id") == "consent" and "result" in m) == {
         "action": "accept", "content": {"scope": "read"}}
 
 
 def test_titled_enum_preserves_its_const_values():
-    card, answers = native_consent(consent_request(schema={"type": "object", "properties": {
+    from tapproval_wire import interaction_values
+    card = mcp_input_form(consent_request(schema={"type": "object", "properties": {
         "scope": {"type": "string", "oneOf": [
             {"const": "r", "title": "Read"}, {"const": "w", "title": "Write"}]}}}))
-    assert card["options"] == ["Read", "Write", "Decline request"]
-    assert answers[("answer", "Write")] == {"action": "accept", "content": {"scope": "w"}}
+    field = card["interaction"]["fields"][0]
+    assert field["options"] == ["r", "w"] and field["option_details"] == ["Read", "Write"]
+    assert interaction_values(card["interaction"], json.dumps({"version": 1, "values": {"scope": "w"}})) == {"scope": "w"}
 
 
 def test_device_verification_explains_why_without_disclosing_the_challenge():
@@ -398,9 +414,12 @@ def test_invalid_tool_choice_cannot_send_an_arbitrary_native_value(sync):
     wire.incoming.put(consent_request(schema={"type": "object", "properties": {
         "confirmed": {"type": "boolean"}}}))
     until(lambda: len(cards.pending()) == 1)
-    assert cards.decide(cards.pending()[0]["id"], "answer", "arbitrary input")
-    until(lambda: not cards.pending())
+    card_id = cards.pending()[0]["id"]
+    assert not cards.decide(card_id, "answer", "arbitrary input")
+    assert cards.pending()[0]["id"] == card_id
     assert not any(m.get("id") == "consent" and "result" in m for m in wire.sent)
+    assert cards.decide(card_id, "answer", json.dumps({"version": 1, "values": {"confirmed": False}}))
+    until(lambda: any(m.get("id") == "consent" and "result" in m for m in wire.sent))
 
 
 @pytest.mark.parametrize("schema", [
@@ -560,18 +579,423 @@ def test_lost_tool_answer_is_never_retried(sync):
     assert len(attempted) == 1
 
 
-def test_agent_question_is_not_an_approval_but_mcp_consent_is(sync):
+def test_unrenderable_question_and_mcp_consent_stay_visible_as_handoffs(sync):
     _adapter, wire, cards = sync
     question = request()
     question["method"] = "item/tool/requestUserInput"
     _adapter.handle(question, wire)
-    assert not cards.pending() and not _adapter._pending
+    until(lambda: len(cards.pending()) == 1)
+    assert cards.pending()[0]["kind"] == "handoff"
+    resolved(wire)
+    until(lambda: not cards.pending())
+    question["id"] = 11
     wire.incoming.put({"method": "item/started", "params": {
         "threadId": "thread-1", "item": {"id": "item-1", "type": "mcpToolCall"}}})
     wire.incoming.put(question)
     until(lambda: len(cards.pending()) == 1)
     assert cards.pending()[0]["kind"] == "handoff"
-    resolved(wire)
+    resolved(wire, 11)
+
+
+def input_request(count=1, **question_fields):
+    return {"id": "question-request", "method": "item/tool/requestUserInput",
+            "params": {"threadId": "thread-1", "turnId": "turn-1", "itemId": "input-item",
+                       "isBlocking": True, "questions": [
+                           dict({"id": "scope-%d" % index, "header": "Scope",
+                                 "question": "Which folders?", "options": [
+                                     {"label": "Project", "description": "Project folders only"},
+                                     {"label": "Downloads", "description": "Downloaded files only"}]},
+                                **question_fields) for index in range(count)]}}
+
+
+def input_responses(wire):
+    return [m for m in wire.sent if m.get("id") == "question-request" and "result" in m]
+
+
+def input_answer(**values):
+    return json.dumps({"version": 1, "values": values})
+
+
+def test_ordinary_choices_are_one_reviewable_form_before_any_native_answer(sync):
+    _adapter, wire, cards = sync
+    wire.incoming.put(input_request(2))
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert len(card["interaction"]["fields"]) == 2
+    assert not cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": {"scope-0": "Project"}}))
+    assert not input_responses(wire)
+    assert cards.pending()[0]["id"] == card["id"]
+
+
+def test_question_answers_use_native_ids_and_never_approve_commands(sync):
+    _adapter, wire, cards = sync
+    wire.incoming.put(input_request())
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["kind"] == "handoff"  # Older clients cannot send permission for a form.
+    field = card["interaction"]["fields"][0]
+    assert field["label"] == "Scope\nWhich folders?"
+    assert field["option_details"] == ["Project folders only", "Downloaded files only"]
+    assert not card["can_always"]
+    assert cards.decide(card["id"], "answer", input_answer(**{"scope-0": "Downloads"}))
+    until(lambda: bool(input_responses(wire)))
+    assert input_responses(wire) == [{"id": "question-request", "result": {
+        "answers": {"scope-0": {"answers": ["Downloads"]}}}}]
+
+
+def test_multiple_questions_send_one_complete_response_and_reject_old_page_taps(sync):
+    _adapter, wire, cards = sync
+    wire.incoming.put(input_request(2))
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert len(card["interaction"]["fields"]) == 2
+    assert not cards.decide(card["id"], "answer", input_answer(**{"scope-0": "Project"}))
+    assert not input_responses(wire)
+    assert not cards.decide("previous-question-page", "answer", "Downloads")
+    assert cards.decide(card["id"], "answer", input_answer(**{
+        "scope-0": "Project", "scope-1": "Downloads"}))
+    until(lambda: bool(input_responses(wire)))
+    assert input_responses(wire)[0]["result"] == {"answers": {
+        "scope-0": {"answers": ["Project"]}, "scope-1": {"answers": ["Downloads"]}}}
+
+
+@pytest.mark.parametrize("decision,answer", [("allow", None), ("deny", None),
+                                             ("answer", "not an offered choice"),
+                                             ("answer", "Project\nDownloads"),
+                                             ("answer", input_answer(**{"scope-0": "unknown"})),
+                                             ("answer", input_answer(**{"scope-0": ["Project", "Downloads"]}))])
+def test_invalid_question_response_is_refused_before_acceptance(sync, decision, answer):
+    _adapter, wire, cards = sync
+    wire.incoming.put(input_request())
+    until(lambda: len(cards.pending()) == 1)
+    card_id = cards.pending()[0]["id"]
+    assert not cards.decide(card_id, decision, answer)
+    assert cards.pending()[0]["id"] == card_id
+    assert not input_responses(wire)
+    assert cards.decide(card_id, "answer", input_answer(**{"scope-0": "Project"}))
+    until(lambda: bool(input_responses(wire)))
+
+
+def test_other_answer_has_typed_form_and_returns_exact_written_answer(sync):
+    _adapter, wire, cards = sync
+    wire.incoming.put(input_request(isOther=True))
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["kind"] == "handoff"  # safe on clients without form support
+    assert card["interaction"]["fields"][0]["allow_other"]
+    answer = json.dumps({"version": 1, "values": {"scope-0": "Only archived examples"}})
+    assert cards.decide(card["id"], "answer", answer)
+    until(lambda: bool(input_responses(wire)))
+    assert input_responses(wire)[0]["result"] == {
+        "answers": {"scope-0": {"answers": ["Only archived examples"]}}}
+
+
+def test_typed_native_questions_require_every_answer_before_acceptance(sync):
+    _adapter, wire, cards = sync
+    wire.incoming.put(input_request(2, options=None))
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert len(card["interaction"]["fields"]) == 2
+    assert not cards.decide(card["id"], "allow")
+    partial = json.dumps({"version": 1, "values": {"scope-0": "first"}})
+    assert not cards.decide(card["id"], "answer", partial)
+    assert len(cards.pending()) == 1 and not input_responses(wire)
+    complete = json.dumps({"version": 1, "values": {"scope-0": "first", "scope-1": "second"}})
+    assert cards.decide(card["id"], "answer", complete)
+    until(lambda: bool(input_responses(wire)))
+    assert input_responses(wire)[0]["result"] == {"answers": {
+        "scope-0": {"answers": ["first"]}, "scope-1": {"answers": ["second"]}}}
+
+
+@pytest.mark.parametrize("finish", ["resolved", "completed", "disconnect"])
+def test_partial_questions_are_discarded_on_native_completion_or_disconnect(sync, finish):
+    adapter, wire, cards = sync
+    wire.incoming.put(input_request(2))
+    until(lambda: len(cards.pending()) == 1)
+    first = cards.pending()[0]["id"]
+    assert not cards.decide(first, "answer", input_answer(**{"scope-0": "Project"}))
+    if finish == "resolved":
+        adapter.handle({"method": "serverRequest/resolved", "params": {
+            "threadId": "thread-1", "requestId": "question-request"}}, wire)
+    elif finish == "completed":
+        adapter.handle({"method": "item/completed", "params": {
+            "threadId": "thread-1", "item": {"id": "input-item"}}}, wire)
+    else:
+        adapter.close()
+    assert not cards.pending()
+    assert not adapter._pending
+    assert not input_responses(wire)
+
+
+@pytest.mark.parametrize("fields", [
+    {"options": "invalid"}, {"isSecret": True}, {"isOther": "yes"},
+    {"multiSelect": True}, {"id": ""}, {"question": "x" * 2001},
+    {"options": [{"label": "same"}, {"label": "same"}]},
+    {"options": [{"label": "a", "preview": "unrendered context"}]}, {"question": ""},
+    {"options": [{"label": "a", "description": "x" * 2001}]},
+])
+def test_question_normalizer_does_not_drop_unrenderable_fields(fields):
+    assert user_input_form(input_request(**fields)) is None
+
+
+@pytest.mark.parametrize("changes", [{"futureConsentScope": "all"}, {"isBlocking": "yes"},
+                                     {"autoResolutionMs": -1}, {"autoResolutionMs": False}])
+def test_question_normalizer_refuses_unknown_or_malformed_request_metadata(changes):
+    message = input_request()
+    message["params"].update(changes)
+    assert user_input_form(message) is None
+
+
+def test_question_normalizer_rejects_duplicate_ids_and_preserves_every_option():
+    message = input_request(2)
+    message["params"]["questions"][1]["id"] = "scope-0"
+    assert user_input_form(message) is None
+    options = [{"label": "Choice %d" % i, "description": "Explanation %d" % i} for i in range(12)]
+    normalized = user_input_form(input_request(options=options))
+    assert len(normalized["interaction"]["fields"][0]["options"]) == 12
+
+
+def test_question_form_preserves_multiline_labels_and_options_without_a_legacy_separator():
+    label = "First line\nSecond  line"
+    form = user_input_form(input_request(options=[{"label": label, "description": "Full reason"}]))
+    assert form["interaction"]["fields"][0]["options"] == [label]
+    assert user_input_form(input_request(options=[]))["interaction"]["fields"][0]["kind"] == "text"
+
+
+def test_secret_question_handoff_does_not_copy_its_prompt(sync):
+    _adapter, wire, cards = sync
+    wire.incoming.put(input_request(isSecret=True, question="Private challenge preview"))
+    until(lambda: len(cards.pending()) == 1)
+    assert cards.pending()[0]["kind"] == "handoff"
+    assert "Private challenge preview" not in json.dumps(cards.pending())
+
+
+def test_native_question_resolution_during_page_admission_publishes_nothing(sync, monkeypatch):
+    adapter, wire, cards = sync
+    entered, release, exited = threading.Event(), threading.Event(), threading.Event()
+    original = cards.submit
+
+    def delayed(*args, **kwargs):
+        entered.set()
+        assert release.wait(2)
+        result = original(*args, **kwargs)
+        exited.set()
+        return result
+
+    monkeypatch.setattr(cards, "submit", delayed)
+    wire.incoming.put(input_request())
+    assert entered.wait(2)
+    adapter.handle({"method": "serverRequest/resolved", "params": {
+        "threadId": "thread-1", "requestId": "question-request"}}, wire)
+    release.set()
+    assert exited.wait(2)
+    assert not cards.pending() and not input_responses(wire)
+
+
+def test_answer_elsewhere_while_final_question_checks_ownership_wins(sync):
+    adapter, wire, cards = sync
+
+    def resolved_during_check(_thread):
+        adapter.handle({"method": "serverRequest/resolved", "params": {
+            "threadId": "thread-1", "requestId": "question-request"}}, wire)
+        return True
+
+    adapter.ownership_guard = resolved_during_check
+    wire.incoming.put(input_request())
+    until(lambda: len(cards.pending()) == 1)
+    assert cards.decide(cards.pending()[0]["id"], "answer", input_answer(**{"scope-0": "Project"}))
+    until(lambda: not adapter._pending)
+    assert not input_responses(wire)
+
+
+def test_question_replay_restarts_partial_form_with_stable_ids(sync):
+    adapter, wire, cards = sync
+    message = input_request(2)
+    wire.incoming.put(message)
+    until(lambda: len(cards.pending()) == 1)
+    first = cards.pending()[0]["id"]
+    assert not cards.decide(first, "answer", input_answer(**{"scope-0": "Project"}))
+    adapter.close()
+    assert not cards.pending()
+    replacement = Wire()
+    adapter.connect = lambda: replacement
+    assert adapter.attach("thread-1")
+    replacement.incoming.put(message)
+    until(lambda: len(cards.pending()) == 1)
+    assert cards.pending()[0]["id"] == first
+    assert not cards.decide(first, "answer", input_answer(**{"scope-1": "Project"}))
+    assert not input_responses(replacement)
+    assert cards.decide(first, "answer", input_answer(**{
+        "scope-0": "Downloads", "scope-1": "Project"}))
+    until(lambda: bool(input_responses(replacement)))
+    assert input_responses(replacement)[0]["result"]["answers"]["scope-0"] == {"answers": ["Downloads"]}
+
+
+def test_question_socket_failure_never_retries_an_answer(sync):
+    _adapter, wire, cards = sync
+    original, attempted = wire.send, []
+
+    def failing(message):
+        if message.get("id") == "question-request" and "result" in message:
+            attempted.append(message)
+            raise OSError("connection lost after write")
+        original(message)
+
+    wire.send = failing
+    wire.incoming.put(input_request())
+    until(lambda: len(cards.pending()) == 1)
+    assert cards.decide(cards.pending()[0]["id"], "answer", input_answer(**{"scope-0": "Project"}))
+    until(lambda: wire.closed)
+    assert len(attempted) == 1
+
+
+def test_question_replay_and_concurrent_approval_remain_separate(sync):
+    adapter, wire, cards = sync
+    message = input_request()
+    adapter.handle(message, wire)
+    adapter.handle(message, wire)
+    wire.incoming.put(request())
+    until(lambda: len(cards.pending()) == 2)
+    question = next(c for c in cards.pending() if c.get("interaction"))
+    assert cards.decide(question["id"], "answer", input_answer(**{"scope-0": "Project"}))
+    until(lambda: bool(input_responses(wire)))
+    assert len(cards.pending()) == 1
+    assert not any(m.get("id") == 10 and "result" in m for m in wire.sent)
+
+
+def test_late_attach_does_not_turn_connector_consent_into_an_ordinary_question(sync):
+    _adapter, wire, cards = sync
+    wire.file_item = {"id": "input-item", "type": "mcpToolCall", "server": "example", "tool": "write"}
+    wire.incoming.put(input_request())
+    until(lambda: len(cards.pending()) == 1)
+    assert cards.pending()[0]["kind"] == "handoff"
+    assert "interaction" not in cards.pending()[0]
+    assert not input_responses(wire)
+
+
+def connector_item(**changes):
+    return dict({"id": "input-item", "type": "mcpToolCall", "status": "inProgress",
+                 "server": "example-service", "tool": "create_record", "arguments": {
+                     "folder": "drafts", "body": "[visible](https://example.test/actual-destination)"},
+                 "appContext": {"connectorId": "example-connector", "appName": "Example service",
+                                "actionName": "Create a record", "linkId": "account-one"}}, **changes)
+
+
+@pytest.mark.parametrize("started", [True, False])
+def test_connector_question_shows_complete_native_context_before_answering(sync, started):
+    _adapter, connection, cards = sync
+    item = connector_item()
+    connection.file_item = item
+    if started:
+        connection.incoming.put({"method": "item/started", "params": {
+            "threadId": "thread-1", "turnId": "turn-1", "item": item}})
+    connection.incoming.put(input_request(question="Create this record?", options=[
+        {"label": "Allow this call", "description": "Create the displayed record once."},
+        {"label": "Refuse", "description": "Do not create a record."}]))
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["tier"] == "HIGH" and card["kind"] == "handoff" and not card["can_always"]
+    form = card["interaction"]
+    context = form["context"]
+    assert "example-service" in context and "create_record" in context
+    assert "Create a record" in context and "account-one" in context
+    assert json.dumps(item["arguments"], ensure_ascii=False, sort_keys=True, indent=2) in context
+    assert form["fields"][0]["label"] == "Scope\nCreate this record?"
+    assert form["fields"][0]["options"] == ["Allow this call", "Refuse"]
+    assert not cards.decide(card["id"], "allow")
+    assert not cards.decide(card["id"], "deny")
+    assert not cards.decide(card["id"], "answer", "Allow this call")
+    assert cards.decide(card["id"], "answer", input_answer(**{"scope-0": "Refuse"}))
+    until(lambda: bool(input_responses(connection)))
+    assert input_responses(connection) == [{"id": "question-request", "result": {
+        "answers": {"scope-0": {"answers": ["Refuse"]}}}}]
+
+
+@pytest.mark.parametrize("changes", [
+    {"arguments": "x" * 4001}, {"status": "completed"}, {"server": ""},
+    {"arguments": None}, {"arguments": []},
+    {"mcpAppUi": {"resourceUri": "ui://example/view"}}, {"mcpAppResourceUri": "ui://example/view"},
+    {"appContext": {"connectorId": "example", "futureScope": "all"}},
+    {"appContext": {"connectorId": "example", "resourceUri": "ui://example/view"}},
+    {"futureScope": "all"}, {"readOnlyHint": "yes"}, {"arguments": {"count": float("nan")}},
+])
+def test_connector_request_with_unrenderable_context_stays_native(sync, changes):
+    _adapter, connection, cards = sync
+    connection.file_item = connector_item(**changes)
+    connection.incoming.put(input_request())
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["kind"] == "handoff" and "interaction" not in card
+    assert not cards.decide(card["id"], "allow")
+    assert not cards.decide(card["id"], "answer", input_answer(**{"scope-0": "Project"}))
+    assert not input_responses(connection)
+
+
+@pytest.mark.parametrize("other", [connector_item(), {"id": "input-item", "type": "dynamicToolCall"}])
+def test_connector_question_refuses_ambiguous_matching_history(sync, other):
+    adapter, connection, cards = sync
+    original = adapter._rpc
+
+    def ambiguous(method, params):
+        if method == "thread/items/list":
+            return {"data": [{"item": connector_item(), "turnId": "turn-1"},
+                             {"item": other, "turnId": "turn-1"}], "nextCursor": None}
+        return original(method, params)
+
+    adapter._rpc = ambiguous
+    connection.incoming.put(input_request())
+    until(lambda: len(cards.pending()) == 1)
+    assert "interaction" not in cards.pending()[0]
+    assert not input_responses(connection)
+
+
+@pytest.mark.parametrize("case", ["different-turn", "missing-turn", "completed-entry", "bad-cursor", "missing-known-item"])
+def test_connector_question_never_borrows_stale_or_incomplete_context(sync, case):
+    adapter, connection, cards = sync
+    entry = {"item": connector_item(), "turnId": "turn-1"}
+    page = {"data": [entry], "nextCursor": None}
+    if case == "different-turn":
+        entry["turnId"] = "earlier-turn"
+    elif case == "missing-turn":
+        entry.pop("turnId")
+    elif case == "completed-entry":
+        entry["completedAtMs"] = 1
+    elif case == "bad-cursor":
+        page["nextCursor"] = False
+    else:
+        adapter.handle({"method": "item/started", "params": {
+            "threadId": "thread-1", "turnId": "turn-1", "item": connector_item()}}, connection)
+        page["data"] = []
+    original = adapter._rpc
+    adapter._rpc = lambda method, params: page if method == "thread/items/list" else original(method, params)
+    connection.incoming.put(input_request())
+    until(lambda: len(cards.pending()) == 1)
+    assert "interaction" not in cards.pending()[0]
+    assert not input_responses(connection)
+
+
+@pytest.mark.parametrize("finish", ["resolved", "completed", "disconnect", "ownership"])
+def test_connector_question_obeys_native_completion_and_ownership(sync, finish):
+    adapter, connection, cards = sync
+    connection.file_item = connector_item()
+    connection.incoming.put(input_request())
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["interaction"]["context"]
+    if finish == "resolved":
+        adapter.handle({"method": "serverRequest/resolved", "params": {
+            "threadId": "thread-1", "requestId": "question-request"}}, connection)
+    elif finish == "completed":
+        adapter.handle({"method": "item/completed", "params": {
+            "threadId": "thread-1", "item": {"id": "input-item"}}}, connection)
+    elif finish == "disconnect":
+        adapter.close()
+    else:
+        adapter.ownership_guard = lambda _thread: False
+        assert cards.decide(card["id"], "answer", input_answer(**{"scope-0": "Project"}))
+    until(lambda: not cards.pending())
+    assert not cards.decide(card["id"], "answer", input_answer(**{"scope-0": "Project"}))
+    assert not input_responses(connection)
 
 
 def test_resolved_replay_cannot_recreate_a_card(sync):
@@ -1835,8 +2259,8 @@ def test_a_connected_tools_question_is_what_the_wrist_shows():
     message = consent_request(schema={"type": "object", "properties": {
         "confirmed": {"type": "boolean", "title": "Confirm"}}, "required": ["confirmed"]})
     message["params"]["message"] = "Delete repository acme/prod and all its forks?"
-    card, _answers = native_consent(message)
-    assert card["kind"] == "question"
+    card = mcp_input_form(message)
+    assert card["kind"] == "handoff" and "interaction" in card
     assert "Delete repository acme/prod and all its forks?" in card["headline"]
     assert message["params"]["serverName"] in card["headline"]
 
@@ -1844,8 +2268,8 @@ def test_a_connected_tools_question_is_what_the_wrist_shows():
 def test_a_question_too_long_for_the_wrist_stays_with_codex():
     message = consent_request(schema={"type": "object", "properties": {
         "confirmed": {"type": "boolean", "title": "Confirm"}}, "required": ["confirmed"]})
-    message["params"]["message"] = "Delete " + "x" * (classifier.TEXT_CHARS + 10) + "?"
-    assert native_consent(message) is None
+    message["params"]["message"] = "Delete " + "x" * 1500 + "?"
+    assert mcp_input_form(message) is None and native_consent(message) is None
 
 
 def test_a_reply_cut_short_leaves_the_question_with_codex(monkeypatch):
@@ -2134,3 +2558,197 @@ def test_no_console_window_is_asked_for_only_on_windows(monkeypatch):
     assert host.no_console() == {"creationflags": 0x08000000}
     monkeypatch.setattr(host, "native_windows", lambda: False)
     assert host.no_console() == {}
+
+
+def rich_tool_request():
+    return consent_request(schema={"type": "object", "title": "Review before sharing", "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "count": {"type": "integer", "minimum": 1, "maximum": 5},
+        "confirmed": {"type": "boolean", "default": True},
+        "folders": {"type": "array", "items": {"type": "string", "enum": ["project", "examples"]},
+                    "minItems": 1},
+        "note": {"type": "string"}}, "required": ["name", "count", "confirmed", "folders"]})
+
+
+def test_rich_tool_form_preserves_all_types_and_requires_explicit_answers(sync):
+    _adapter, connection, cards = sync
+    connection.incoming.put(rich_tool_request())
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["kind"] == "handoff" and card["interaction"]["can_decline"]
+    assert "test-tool" in card["headline"] and "Review before sharing" in card["headline"]
+    assert not cards.decide(card["id"], "allow")
+    assert not cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": {"name": "example"}}))
+    values = {"name": "example", "count": 3, "confirmed": False, "folders": ["examples", "project"]}
+    assert cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": values}))
+    until(lambda: any(m.get("id") == "consent" and "result" in m for m in connection.sent))
+    replies = [m["result"] for m in connection.sent if m.get("id") == "consent" and "result" in m]
+    assert replies == [{"action": "accept", "content": values}]
+    assert not cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": values}))
+
+
+def test_rich_tool_form_decline_sends_no_partial_content(sync):
+    _adapter, connection, cards = sync
+    connection.incoming.put(rich_tool_request())
+    until(lambda: len(cards.pending()) == 1)
+    assert cards.decide(cards.pending()[0]["id"], "deny")
+    until(lambda: any(m.get("id") == "consent" and "result" in m for m in connection.sent))
+    assert [m["result"] for m in connection.sent if m.get("id") == "consent" and "result" in m] == [
+        {"action": "decline"}]
+
+
+@pytest.mark.parametrize("finish", ["resolved", "disconnect", "ownership"])
+def test_rich_tool_form_obeys_native_ownership(sync, finish):
+    adapter, connection, cards = sync
+    connection.incoming.put(rich_tool_request())
+    until(lambda: len(cards.pending()) == 1)
+    card_id = cards.pending()[0]["id"]
+    if finish == "resolved":
+        adapter.handle({"method": "serverRequest/resolved", "params": {
+            "threadId": "thread-1", "requestId": "consent"}}, connection)
+    elif finish == "disconnect":
+        adapter.close()
+    else:
+        adapter.ownership_guard = lambda _thread: False
+        assert cards.decide(card_id, "deny")
+    until(lambda: not cards.pending())
+    assert not cards.decide(card_id, "deny")
+    assert not any(m.get("id") == "consent" and "result" in m for m in connection.sent)
+
+
+@pytest.mark.parametrize("field", [
+    {"type": "string", "format": "password"}, {"type": "object"},
+    {"type": "string", "pattern": "[A-Z]+"}, {"type": "boolean", "secretExtension": True},
+])
+def test_unknown_rich_form_constraints_keep_the_native_handoff(sync, field):
+    _adapter, connection, cards = sync
+    request = rich_tool_request()
+    request["params"]["requestedSchema"]["properties"]["extra"] = field
+    connection.incoming.put(request)
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["kind"] == "handoff" and "interaction" not in card
+    assert not cards.decide(card["id"], "deny")
+
+
+def test_rich_tool_form_does_not_collect_credentials_or_truncate_terms():
+    from codex_approvals import mcp_input_form
+    request = rich_tool_request()
+    request["params"]["requestedSchema"]["properties"]["api_key"] = {"type": "string"}
+    assert mcp_input_form(request) is None
+    request = rich_tool_request()
+    request["params"]["message"] = "Terms " * 400
+    assert mcp_input_form(request) is None
+    request = rich_tool_request()
+    request["params"]["mode"] = "url"
+    assert mcp_input_form(request) is None
+
+
+def test_single_tool_field_uses_reviewable_form_with_all_terms(sync):
+    _adapter, connection, cards = sync
+    event = consent_request(schema={"type": "object", "title": "Sharing terms",
+        "description": "The selected folder will be sent to the connected service.",
+        "properties": {"confirmed": {"type": "boolean", "title": "Share this folder?",
+            "description": "Includes files in its subfolders.", "default": True}},
+        "required": ["confirmed"]})
+    connection.incoming.put(event)
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["kind"] == "handoff" and "interaction" in card
+    assert "Sharing terms" in card["headline"]
+    assert "The selected folder will be sent" in card["headline"]
+    field = card["interaction"]["fields"][0]
+    assert field["label"] == "Share this folder?\nIncludes files in its subfolders."
+    assert field["required"] is True and "default" not in field
+    assert not cards.decide(card["id"], "allow")
+    assert not cards.decide(card["id"], "answer", "Yes")
+    assert not any("result" in message for message in connection.sent)
+    assert cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": {"confirmed": False}}))
+    until(lambda: any(message.get("id") == "consent" and "result" in message for message in connection.sent))
+    assert [message["result"] for message in connection.sent if message.get("id") == "consent"] == [
+        {"action": "accept", "content": {"confirmed": False}}]
+
+
+@pytest.mark.parametrize("field", [
+    {"type": "boolean", "default": True},
+    {"type": "string", "enum": ["once", "read"], "default": "once"},
+])
+def test_single_optional_tool_field_can_be_explicitly_omitted(sync, field):
+    _adapter, connection, cards = sync
+    connection.incoming.put(consent_request(schema={"type": "object", "properties": {"choice": field}}))
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["kind"] == "handoff" and "interaction" in card
+    assert card["interaction"]["fields"][0]["required"] is False
+    assert not any("result" in message for message in connection.sent)
+    assert cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": {}}))
+    until(lambda: any(message.get("id") == "consent" and "result" in message for message in connection.sent))
+    assert [message["result"] for message in connection.sent if message.get("id") == "consent"] == [
+        {"action": "accept", "content": {}}]
+
+
+@pytest.mark.parametrize("change", ["duplicate_required", "unknown_constraint", "secret_title", "null_additional"])
+def test_single_tool_field_cannot_bypass_shared_form_validation(sync, change):
+    _adapter, connection, cards = sync
+    schema = {"type": "object", "properties": {"choice": {"type": "boolean"}}, "required": ["choice"]}
+    if change == "duplicate_required":
+        schema["required"].append("choice")
+    elif change == "unknown_constraint":
+        schema["properties"]["choice"]["futureConstraint"] = True
+    elif change == "secret_title":
+        schema["properties"]["choice"]["title"] = "Secret credential"
+    else:
+        schema["additionalProperties"] = None
+    connection.incoming.put(consent_request(schema=schema))
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["kind"] == "handoff" and "interaction" not in card
+    assert not cards.decide(card["id"], "allow")
+    assert not cards.decide(card["id"], "answer", "Yes")
+    assert not cards.decide(card["id"], "deny")
+    assert not any("result" in message for message in connection.sent)
+
+
+def test_device_verification_handoff_preserves_native_purpose_without_challenge():
+    from codex_approvals import handoff_card
+    event = consent_request("openai/userVerification")
+    event["params"].update(serverName="calendar", title="Confirm account ownership",
+                           description="Verify on the device before sharing this calendar.",
+                           challenge="private-device-challenge")
+    event["params"].pop("message", None)
+    card = handoff_card(event)
+    for value in ("calendar", "Confirm account ownership", "Verify on the device before sharing this calendar."):
+        assert value in card["detail"]
+    assert "private-device-challenge" not in json.dumps(card)
+    assert card["kind"] == "handoff" and not card["can_always"]
+
+
+def test_browser_handoff_identifies_the_step_without_exposing_its_private_url():
+    from codex_approvals import handoff_card
+    event = consent_request("url")
+    event["params"].update(serverName="calendar", message="Connect your work calendar",
+                           url="https://example.invalid/connect?token=private-browser-token")
+    card = handoff_card(event)
+    assert card["headline"] == "Browser step required"
+    assert "calendar" in card["detail"] and "Connect your work calendar" in card["detail"]
+    assert "private-browser-token" not in json.dumps(card)
+    assert "example.invalid/connect" not in json.dumps(card)
+    assert "computer or phone" in card["detail"]
+
+
+@pytest.mark.parametrize("mode", ["url", "openai/userVerification"])
+def test_auth_handoff_keeps_its_next_step_with_long_or_malformed_native_copy(mode):
+    from codex_approvals import handoff_card
+    event = consent_request(mode)
+    event["params"].update(serverName="calendar", message="M" * 2200,
+                           title="T" * 2200, description="D" * 2200,
+                           challenge="private-challenge", url="https://example.invalid/private-url")
+    card = handoff_card(event)
+    assert len(card["detail"]) <= 2000
+    assert card["detail"].endswith("on your computer or phone.")
+    assert "Full details are in the session." in card["detail"]
+    assert "private-challenge" not in json.dumps(card) and "private-url" not in json.dumps(card)
+    event["params"].update(serverName={}, message=[], title=True, description=123)
+    card = handoff_card(event)
+    assert card["detail"].endswith("on your computer or phone.")
+    assert "123" not in card["detail"] and "True" not in card["detail"]

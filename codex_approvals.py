@@ -21,6 +21,7 @@ import time
 from collections import OrderedDict
 
 import tapproval_host as _host
+import tapproval_wire as wire
 
 
 MAX_MESSAGE = 2 * 1024 * 1024
@@ -33,6 +34,104 @@ APPROVAL_METHODS = {
     "item/permissions/requestApproval",
     "mcpServer/elicitation/request",
 }
+USER_INPUT_METHOD = "item/tool/requestUserInput"
+
+
+def user_input_form(message):
+    """All native question fields, including Other and typed answers."""
+    params = message.get("params")
+    if (message.get("method") != USER_INPUT_METHOD or not isinstance(params, dict)
+            or set(params) - {"threadId", "turnId", "itemId", "questions", "isBlocking", "autoResolutionMs", "cwd"}
+            or ("isBlocking" in params and type(params["isBlocking"]) is not bool)
+            or (params.get("autoResolutionMs") is not None
+                and (type(params["autoResolutionMs"]) is not int or params["autoResolutionMs"] < 0))
+            or not all(isinstance(params.get(k), str) and params[k]
+                       for k in ("threadId", "turnId", "itemId"))):
+        return None
+    questions = params.get("questions")
+    if not isinstance(questions, list) or not questions:
+        return None
+    fields = []
+    for question in questions:
+        if (not isinstance(question, dict)
+                or set(question) - {"id", "header", "question", "options", "isOther", "isSecret"}
+                or not isinstance(question.get("header", ""), str)
+                or not isinstance(question.get("question"), str) or not question["question"].strip()
+                or any(type(question.get(k, False)) is not bool for k in ("isOther", "isSecret"))
+                or question.get("isSecret", False)):
+            return None
+        label, header = question["question"], question.get("header", "")
+        if header and header != label:
+            label = header + "\n" + label
+        field = {"id": question.get("id"), "label": label,
+                 "kind": "text", "required": True, "min_length": 1,
+                 "max_length": wire.ANSWER_CHARS}
+        options = question.get("options")
+        if options is not None:
+            if not isinstance(options, list):
+                return None
+            if options:
+                if any(not isinstance(option, dict) or set(option) - {"label", "description"}
+                       for option in options):
+                    return None
+                field.update(kind="single", options=[o.get("label") for o in options],
+                             option_details=[o.get("description", "") for o in options],
+                             allow_other=question.get("isOther", False))
+        fields.append(field)
+    schema = wire.interaction_schema(fields)
+    if schema is None:
+        return None
+    return {"agent": "codex", "kind": "handoff", "tier": "MEDIUM", "can_always": False,
+            "session_id": params["threadId"], "project": _project(params),
+            "headline": "Your agent has a question", "interaction": schema,
+            "detail": "Answer the questions on an updated Watch, or continue on your computer or iPhone."}
+
+
+def connector_input_form(message, item):
+    """Native choices with the complete matching tool request, never a guessed grant.
+
+    Tool arguments are literal context, not Markdown or an effects summary.
+    Interactive tool visuals and unknown metadata still require the native UI.
+    """
+    card = user_input_form(message)
+    if card is None or not isinstance(item, dict):
+        return None
+    required = {"id", "type", "status", "server", "tool", "arguments"}
+    optional = {"appContext", "durationMs", "environmentId", "error", "mcpAppResourceUri",
+                "mcpAppUi", "pluginId", "readOnlyHint", "result"}
+    if (not required <= set(item) or set(item) - required - optional
+            or item["id"] != message["params"]["itemId"]
+            or item["type"] != "mcpToolCall" or item["status"] != "inProgress"
+            or not isinstance(item["arguments"], dict)
+            or not all(isinstance(item[k], str) and item[k] for k in ("server", "tool"))
+            or any(item.get(k) is not None for k in ("result", "error", "mcpAppUi", "mcpAppResourceUri"))
+            or any(item.get(k) is not None and not isinstance(item[k], str) for k in ("environmentId", "pluginId"))
+            or (item.get("readOnlyHint") is not None and type(item["readOnlyHint"]) is not bool)
+            or (item.get("durationMs") is not None and (type(item["durationMs"]) is not int or item["durationMs"] < 0))):
+        return None
+    app = item.get("appContext")
+    if app is not None and (not isinstance(app, dict)
+            or set(app) - {"connectorId", "appName", "actionName", "linkId", "resourceUri"}
+            or not isinstance(app.get("connectorId"), str) or not app["connectorId"]
+            or any(value is not None and not isinstance(value, str) for value in app.values())
+            or app.get("resourceUri") is not None):
+        return None
+    try:
+        context = "Server: " + item["server"] + "\nTool: " + item["tool"]
+        if app is not None:
+            context += "\nConnection details:\n" + json.dumps(app, ensure_ascii=False, sort_keys=True, indent=2)
+        for key, label in (("environmentId", "Registration"), ("pluginId", "Plugin")):
+            if item.get(key) is not None:
+                context += "\n" + label + ": " + item[key]
+        context += "\nTool arguments:\n" + json.dumps(item["arguments"], ensure_ascii=False,
+                                                      sort_keys=True, indent=2, allow_nan=False)
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return None
+    form = wire.interaction_schema(card["interaction"]["fields"], context=context)
+    if form is None:
+        return None
+    return dict(card, tier="HIGH", headline="Review connected tool request", interaction=form,
+                detail="Review the complete tool request and its choices on your computer if your Watch cannot show them.")
 
 
 def _status_callback(callback):
@@ -456,14 +555,45 @@ def _permission_summary(profile):
     return text if len(text) <= 1400 else None
 
 
+def mcp_input_form(message):
+    """A complete MCP form; authentication and unknown constraints stay native."""
+    if message.get("method") != "mcpServer/elicitation/request":
+        return None
+    params = message.get("params")
+    if (not isinstance(params, dict)
+            or params.get("mode") not in ("form", "openai/form", "openaiForm")
+            or not all(isinstance(params.get(k), str) and params[k]
+                       for k in ("threadId", "serverName", "message"))):
+        return None
+    requested = params.get("requestedSchema")
+    schema = wire.mcp_form_schema(requested, nullable=params["mode"] == "form")
+    if schema is None:
+        return None
+    context = params["serverName"] + ": " + params["message"]
+    for key in ("title", "description"):
+        annotation = requested.get(key)
+        if annotation is not None:
+            if not isinstance(annotation, str):
+                return None
+            if annotation:
+                context += "\n" + annotation
+    # Question cards show the headline. Never hide/truncate the tool's
+    # request or terms in a detail field that the wearer cannot review.
+    if len(context) > 1500:
+        return None
+    return {"agent": "codex", "kind": "handoff", "tier": "HIGH",
+            "can_always": False, "session_id": params["threadId"],
+            "project": _project(params), "headline": context,
+            "detail": "Review the connected tool's form on your computer if your Watch cannot show it.",
+            "interaction": schema}
+
+
 def native_consent(message):
     """A displayed native scope and its exact, server-side answer payloads.
 
     Response data never travels on the card. No session/persistent grants,
     implicit form defaults, browser tokens or device-verification proofs.
     """
-    import ClaudeRiskClassifier as classifier
-
     method, params = message.get("method"), message.get("params")
     if not isinstance(params, dict) or not isinstance(params.get("threadId"), str):
         return None
@@ -501,51 +631,12 @@ def native_consent(message):
                     return None
                 detail += "\n" + value
         answers = {("deny", None): {"action": "decline"}}
-        if not properties:
-            answers[("allow", None)] = {"action": "accept", "content": {}}
-        elif len(properties) == 1:
-            name, field = next(iter(properties.items()))
-            if not isinstance(name, str) or not name or not isinstance(field, dict):
-                return None
-            labels = values = None
-            if field.get("type") == "boolean" and not set(field) - {"type", "title", "description", "default"}:
-                labels, values = ["Yes", "No"], [True, False]
-            elif field.get("type") == "string" and not set(field) - {"type", "title", "description", "default", "enum", "enumNames"}:
-                values = field.get("enum")
-                labels = field.get("enumNames") or values
-            elif field.get("type") == "string" and not set(field) - {"type", "title", "description", "default", "oneOf"}:
-                options = field.get("oneOf")
-                if isinstance(options, list) and all(isinstance(option, dict)
-                        and set(option) == {"const", "title"} for option in options):
-                    labels = [option["title"] for option in options]
-                    values = [option["const"] for option in options]
-            if (not isinstance(labels, list) or not isinstance(values, list)
-                    or not 1 <= len(labels) == len(values) <= 8
-                    or not all(isinstance(label, str) and label.strip() == label and label
-                               and len(label) <= 160 and "\n" not in label for label in labels)
-                    or len(set(labels)) != len(labels) or "Decline request" in labels
-                    or (field["type"] == "string" and not all(isinstance(v, str) for v in values))):
-                return None
-            title, description = field.get("title") or name, field.get("description") or ""
-            if not isinstance(title, str) or not isinstance(description, str):
-                return None
-            detail += "\n" + name + ": " + title + "\n" + description
-            # A question card shows its headline, never its detail: the
-            # headline is the tool's own question, named by its server, or
-            # the wearer saw only "Approve connected tool?" (owner, 2026-11-21
-            # review). Too long to show whole, it stays with Codex rather
-            # than be answered cut.
-            question = server + ": " + reason
-            if len(question) > classifier.TEXT_CHARS:
-                return None
-            card.update(kind="question", options=labels + ["Decline request"],
-                        question_header=title, headline=question)
-            for index, label in enumerate(labels):
-                value = values[index]
-                answers[("answer", label)] = {"action": "accept", "content": {name: value}}
-            answers[("answer", "Decline request")] = {"action": "decline"}
-        else:
+        # Every nonempty form uses the shared Review/Send path, including
+        # one boolean or enum. Legacy choice cards hid field descriptions,
+        # could not omit an optional value, and bypassed schema validation.
+        if properties:
             return None
+        answers[("allow", None)] = {"action": "accept", "content": {}}
     elif method == "item/permissions/requestApproval":
         summary = _permission_summary(params.get("permissions"))
         if summary is None or not all(isinstance(params.get(k), str) and params[k]
@@ -612,13 +703,39 @@ def handoff_card(message):
     if not detail and isinstance(params.get("serverName"), str):
         detail = params["serverName"]
     if method == "mcpServer/elicitation/request":
-        if params.get("mode") == "openai/userVerification":
-            title = "Device verification required"
-            detail += "\nThis approval needs device authentication on your computer or phone."
-        elif params.get("mode") == "url":
-            detail += "\nComplete the browser step on your computer or phone."
+        mode = params.get("mode")
+        if mode in ("openai/userVerification", "url"):
+            parts = []
+            server = params.get("serverName")
+            if isinstance(server, str) and server:
+                parts.append("Requested by: " + server)
+            for name in (("title", "description", "message") if mode == "openai/userVerification" else ("message",)):
+                value = params.get(name)
+                if isinstance(value, str) and value and value not in parts:
+                    parts.append(value)
+            # Only public display fields, never challenge, URL or metadata.
+            detail = "\n".join(parts)
+            title = "Device verification required" if mode == "openai/userVerification" else "Browser step required"
+            next_step = ("\nThis approval needs device authentication on your computer or phone."
+                         if mode == "openai/userVerification" else
+                         "\nComplete the browser step on your computer or phone.")
+            if len(detail) + len(next_step) > 2000:
+                more = "…\nFull details are in the session."
+                detail = detail[:2000 - len(next_step) - len(more)] + more
+            detail += next_step
         else:
             detail += "\nThis form needs fields the Watch cannot collect yet."
+    elif method == USER_INPUT_METHOD:
+        title = "Your agent has a question"
+        questions = params.get("questions")
+        questions = questions if isinstance(questions, list) else []
+        if any(isinstance(q, dict) and q.get("isSecret") for q in questions):
+            detail = "This question requests private input. Answer on your computer or iPhone."
+        else:
+            preview = [q["question"] for q in questions
+                       if isinstance(q, dict) and isinstance(q.get("question"), str)]
+            detail = "\n\n".join(preview) or "Open the session to answer this question."
+            detail += "\n\nContinue on your computer or iPhone."
     return {"agent": "codex", "kind": "handoff", "tier": "MEDIUM",
             "headline": title, "detail": detail[:2000], "can_always": False,
             "session_id": params["threadId"], "project": _project(params)}
@@ -751,7 +868,10 @@ class ApprovalSync:
                              name="codex-approvals", daemon=True).start()
         self._rpc("initialize", {
             "clientInfo": {"name": "tapproval", "version": "1"},
-            "capabilities": {"experimentalApi": True}})
+            # Opt in to extended MCP forms; the adapter preserves supported
+            # schemas and leaves unsupported fields with the native client.
+            # Standard forms still use the server's typed MCP projection.
+            "capabilities": {"experimentalApi": True, "mcpServerOpenaiFormElicitation": True}})
         sock.send({"method": "initialized"})
         self._ever_connected = True
 
@@ -1150,8 +1270,7 @@ class ApprovalSync:
                 threading.Thread(target=self._release, args=(thread_id, generation),
                                  name="codex-detach", daemon=True).start()
             elif (method in APPROVAL_METHODS or method.endswith("/requestApproval")
-                  or (method == "item/tool/requestUserInput" and
-                      self._items.get((thread_id, params.get("itemId")), {}).get("type") == "mcpToolCall")):
+                  or method == USER_INPUT_METHOD):
                 if (type(request_id) not in (str, int) or not isinstance(thread_id, str)
                         or not thread_id or thread_id not in self._attached):
                     return
@@ -1160,6 +1279,18 @@ class ApprovalSync:
                     return
                 if not params.get("cwd"):
                     message = dict(message, params=dict(params, cwd=self._cwd.get(thread_id)))
+                if method == USER_INPUT_METHOD:
+                    done = threading.Event()
+                    self._pending[key] = (done, params.get("turnId"))
+                    self._request_items[key] = params.get("itemId")
+                    self._trace("received", key, method)
+                    # Remember known consent so a missing history item can
+                    # never downgrade it into an ordinary question.
+                    is_consent = self._items.get((thread_id, params.get("itemId")), {}).get("type") == "mcpToolCall"
+                    threading.Thread(target=self._mirror_questions,
+                                     args=(key, message, done, sock, is_consent),
+                                     name="codex-question", daemon=True).start()
+                    return
                 if (method == "item/fileChange/requestApproval"
                         and all(isinstance(params.get(k), str) and params[k]
                                 for k in ("turnId", "itemId")) and (
@@ -1172,6 +1303,15 @@ class ApprovalSync:
                                      name="codex-file-card", daemon=True).start()
                     return
                 consent = native_consent(message)
+                form = None if consent else mcp_input_form(message)
+                if form is not None:
+                    done = threading.Event()
+                    self._pending[key] = (done, params.get("turnId"))
+                    self._request_items[key] = params.get("itemId")
+                    self._trace("received", key, method)
+                    threading.Thread(target=self._mirror_form, args=(key, form, done, sock, True),
+                                     name="codex-tool-form", daemon=True).start()
+                    return
                 card = consent[0] if consent else approval_card(message, self._items.get((thread_id, params.get("itemId"))))
                 if card is None:
                     card = handoff_card(message)
@@ -1244,6 +1384,86 @@ class ApprovalSync:
                 # Older servers may not support unsubscribe. Closing the
                 # shared socket after its last active turn still detaches all.
                 pass
+
+    def _mirror_questions(self, key, message, done, sock, is_consent=False):
+        """One reviewable form; only a complete answer reaches the native request."""
+        # A late attach can miss item/started for connector consent. Read
+        # its native item before treating a tool's consent as a question.
+        form = user_input_form(message)
+        if form is not None:
+            verified, item = self._question_context(message, done)
+            if not verified or (is_consent and item is None):
+                form = None
+            elif item is not None:
+                form = connector_input_form(message, item)
+        if form is not None:
+            self._mirror_form(key, form, done, sock)
+        else:
+            self._mirror(key, handoff_card(message), done, sock)
+
+    def _question_context(self, message, done):
+        params, cursor = message["params"], None
+        found = None
+        matched = False
+        try:
+            for _ in range(4):
+                if done.is_set():
+                    return False, None
+                page = self._rpc("thread/items/list", {
+                    "threadId": params["threadId"], "turnId": params["turnId"],
+                    "limit": 100, "sortDirection": "desc", "cursor": cursor})
+                entries = page.get("data")
+                if not isinstance(entries, list):
+                    return False, None
+                for entry in entries:
+                    item = entry.get("item") if isinstance(entry, dict) else None
+                    if not isinstance(item, dict) or entry.get("turnId") != params["turnId"]:
+                        return False, None
+                    if item.get("id") == params["itemId"]:
+                        if matched or entry.get("completedAtMs") is not None:
+                            return False, None
+                        matched = True
+                        if item.get("type") == "mcpToolCall":
+                            found = item
+                cursor = page.get("nextCursor")
+                if cursor is None:
+                    return True, found
+                if not isinstance(cursor, str) or not cursor:
+                    return False, None
+        except (OSError, EOFError, ValueError, TypeError, AttributeError):
+            pass
+        return False, None
+
+    def _mirror_form(self, key, raw_card, done, sock, mcp=False):
+        """Preserve the native form response, never synthesize command permission."""
+        try:
+            card = dict(self.card_title(raw_card), post_id=self._card_id(key))
+            _, decision, answer = self.queue.submit(
+                card, float("inf"), resolved_elsewhere=done.is_set, admission_lock=self._lock)
+            if done.is_set():
+                return
+            if decision == "answer":
+                values = wire.interaction_values(card["interaction"], answer)
+                result = ({"action": "accept", "content": values} if mcp else
+                          {"answers": {name: {"answers": [value]} for name, value in values.items()}})
+            elif mcp and decision == "deny" and card["interaction"].get("can_decline"):
+                result = {"action": "decline"}
+            else:
+                return
+            if self.ownership_guard and not self.ownership_guard(key[0]):
+                self._suspend_thread(key[0])
+                return
+            with self._lock:
+                if (not done.is_set() and self._socket is sock
+                        and self._pending.get(key, (None, None))[0] is done):
+                    sock.send({"id": key[1], "result": result})
+                    self._audit_answer(card, decision)
+        except (OSError, EOFError):
+            self.close()
+        except (ValueError, TypeError, RecursionError, OverflowError):
+            # The relay validated this before accepting it. If an older
+            # transport bypassed validation, leave native ownership intact.
+            self._mirror(key, dict(raw_card, interaction=None), done, sock)
 
     def _mirror(self, key, card, done, sock, refusal="decline", native_answers=None):
         try:
