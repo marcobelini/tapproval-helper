@@ -46,7 +46,9 @@ class NativeWire:
         self.incoming.put({'id': message['id'], 'result': result})
 
     def receive(self):
-        message = self.incoming.get(timeout=5)
+        # Silence is not a disconnect. RPC waits have their own deadlines;
+        # close() wakes this reader when the fixture connection actually ends.
+        message = self.incoming.get()
         if message is None:
             raise EOFError()
         return message
