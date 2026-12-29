@@ -1532,15 +1532,20 @@ class TestTwoRelaysOnePort:
         the bridge and the watch at home meanwhile (2026-10-21)."""
         served_while_starting = []
         release, tunnel_finished = threading.Event(), threading.Event()
+        tunnel_started = threading.Event()
 
         def start_tunnel(*a, **k):
+            tunnel_started.set()
             release.wait(3)
             tunnel_finished.set()
 
+        def serve_while_tunnel_starts(self, *a, **k):
+            assert tunnel_started.wait(3), "the isolated tunnel worker never started"
+            served_while_starting.append(not tunnel_finished.is_set())
+
         monkeypatch.setattr(watch_relay, "_start_tunnel", start_tunnel)
         monkeypatch.setattr(watch_relay._RelayServer, "serve_forever",
-                            lambda self, *a, **k:
-                            served_while_starting.append(not tunnel_finished.is_set()))
+                            serve_while_tunnel_starts)
         monkeypatch.setattr(watch_relay, "Auth", lambda: _throwaway_auth(tmp_path))
         monkeypatch.setattr(watch_relay, "ensure_claude_on_path", lambda: None)
         monkeypatch.setattr(watch_relay, "helper_provenance", lambda: None)
@@ -1553,11 +1558,18 @@ class TestTwoRelaysOnePort:
                                      "--no-bonjour", "--tunnel"]) == 0
         finally:
             release.set()
+            assert tunnel_finished.wait(3), "the isolated tunnel worker did not finish"
         assert served_while_starting == [True], "the relay waited for its tunnel to start"
 
     def test_bonjour_is_not_kept_waiting_by_the_tunnel(self, monkeypatch):
         import argparse
         release, advertised, stopped = threading.Event(), threading.Event(), []
+        tunnel_started, tunnel_finished = threading.Event(), threading.Event()
+
+        def start_tunnel(*a, **k):
+            tunnel_started.set()
+            release.wait(5)
+            tunnel_finished.set()
 
         class Advertiser:
             def __init__(self, port):
@@ -1572,17 +1584,19 @@ class TestTwoRelaysOnePort:
             def terminate(self):
                 stopped.append(True)
 
-        monkeypatch.setattr(watch_relay, "_start_tunnel", lambda *a, **k: release.wait(5))
+        monkeypatch.setattr(watch_relay, "_start_tunnel", start_tunnel)
         monkeypatch.setattr(watch_relay, "_Advertiser", Advertiser)
         args = argparse.Namespace(tunnel=True, no_bonjour=False, port=1,
                                   allow_simulator=False)
         try:
             stop = watch_relay._start_slow_parts(args, None, None)
+            assert tunnel_started.wait(3), "the isolated tunnel worker never started"
             assert advertised.wait(2), "Bonjour waited for the tunnel"
             stop()
             assert stopped == [True], "stopping the relay ends the advertiser"
         finally:
             release.set()
+            assert tunnel_finished.wait(3), "the isolated tunnel worker did not finish"
 
     def test_and_as_a_real_process_it_writes_no_crash_record(self, relay, tmp_path):
         """The same race end to end, in the process the crash reporter
