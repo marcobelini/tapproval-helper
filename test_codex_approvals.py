@@ -6,11 +6,14 @@ import json
 import queue
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 import ClaudeRiskClassifier as classifier
-from codex_approvals import ApprovalSync, LocalWebSocket, MAX_MESSAGE, approval_card, native_consent
+import codex_approvals as approvals
+from codex_approvals import (ApprovalSync, LocalWebSocket, MAX_MESSAGE,
+                             approval_card, mcp_input_form, native_consent, user_input_form)
 from watch_relay import CardQueue
 
 
@@ -53,7 +56,8 @@ class Wire:
                 self.incoming.put({"method": "turn/completed", "params": {
                     "threadId": message["params"]["threadId"], "turn": {"id": "turn-1"}}})
         elif message.get("method") == "thread/items/list":
-            result = {"data": [{"item": self.file_item}] if self.file_item else [], "nextCursor": None}
+            result = {"data": [{"item": self.file_item, "turnId": message["params"]["turnId"]}]
+                      if self.file_item else [], "nextCursor": None}
         elif message.get("method") == "thread/read":
             sid = message["params"]["threadId"]
             result = {"thread": {"id": sid, "status": self.statuses.get(sid, {"type": "idle"})}}
@@ -74,6 +78,629 @@ class Wire:
         self.incoming.put(None)
 
 
+def async_item(identity="async-item"):
+    return {"type": "agentMessage", "id": identity, "delivery": "async", "phase": "final_answer",
+            "text": "Which colour?\n- Red\n- Blue\n\nWhich shape?\n- Circle\n- Square",
+            "questions": [{"title": "Which colour?", "options": ["Red", "Blue"]},
+                          {"title": "Which shape?", "options": ["Circle", "Square"]}],
+            "memoryCitation": None, "moderation": None, "startedAtMs": 1, "completedAtMs": 2}
+
+
+class AsyncWire(Wire):
+    def __init__(self):
+        super().__init__()
+        self.history = []
+        self.turn = {"id": "turn-1", "status": "inProgress"}
+        self.reply_echo = True
+        self.reply_ack = True
+        self.pages = None
+
+    def event(self, item, method="item/completed", sid="thread-1", turn="turn-1"):
+        self.history = [entry for entry in self.history if entry["item"]["id"] != item["id"]]
+        self.history.append({"item": item, "turnId": turn})
+        self.incoming.put({"method": method, "params": {"threadId": sid, "turnId": turn, "item": item}})
+
+    def send(self, message):
+        method, params = message.get("method"), message.get("params", {})
+        if method == "thread/items/list" and "turnId" not in params:
+            result = (self.pages.get(params.get("cursor")) if self.pages is not None else
+                      {"data": list(reversed(self.history)), "nextCursor": None})
+        elif method == "thread/turns/list":
+            result = {"data": [self.turn], "nextCursor": None}
+        elif method in ("turn/start", "turn/steer"):
+            if self.reply_echo:
+                item = {"type": "userMessage", "id": "reply-" + str(len(self.history)),
+                        "clientId": params["clientUserMessageId"],
+                        "content": [dict(params["input"][0], text_elements=[])]}
+                self.event(item)
+            result = {"turnId": self.turn["id"]} if method == "turn/steer" else {"turn": {"id": "new-turn"}}
+            if not self.reply_ack:
+                self.sent.append(message)
+                return
+        else:
+            return super().send(message)
+        self.sent.append(message)
+        self.incoming.put({"id": message["id"], "result": result})
+
+
+@pytest.fixture
+def async_sync(tmp_path, monkeypatch):
+    receipts = []
+    monkeypatch.setattr(classifier, "write_audit", lambda receipt, *_args: receipts.append(receipt))
+    native, cards = AsyncWire(), CardQueue()
+    cards.PROBE_SECONDS = .005
+    adapter = ApprovalSync(cards, connect=lambda: native, keep_open=True,
+                           async_attempt_path=tmp_path / "attempts.sqlite")
+    adapter.ANSWER_SECONDS = .1
+    assert adapter.attach("thread-1")
+    yield adapter, native, cards, receipts
+    adapter.stop()
+    until(lambda: not cards.pending() and not adapter._async_refreshing)
+
+
+def async_answer(cards):
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card.get("interaction")
+    values = {field["id"]: {"question_0": "Blue", "question_1": "Square"}[field["id"]]
+              for field in card["interaction"]["fields"]}
+    assert cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": values}))
+    return card
+
+
+class TestAsyncQuestionForms:
+    @pytest.mark.parametrize("remaining", [None, {1}])
+    def test_native_null_file_environment_preserves_complete_question(self, remaining):
+        item = async_item()
+        expected = approvals.async_question_form("thread-1", item, remaining)
+        item["fileEnvironment"] = None  # Native CLI 0.180's absent file location.
+        assert approvals.async_question_form("thread-1", item, remaining) == expected
+
+    @pytest.mark.parametrize("environment", [{}, {"cwd": "/synthetic"}, "local", False, []])
+    def test_unverified_file_environment_keeps_question_native(self, environment):
+        item = dict(async_item(), fileEnvironment=environment)
+        assert approvals.async_question_form("thread-1", item) is None
+
+    def test_null_file_environment_does_not_allow_unknown_metadata(self):
+        item = dict(async_item(), fileEnvironment=None, unknown=None)
+        assert approvals.async_question_form("thread-1", item) is None
+
+    def test_exact_native_envelope_round_trip_and_free_text(self):
+        item = async_item()
+        form = approvals.async_question_form("thread-1", item)
+        assert all(field["allow_other"] for field in form["interaction"]["fields"])
+        answer = json.dumps({"version": 1, "values": {"question_0": "Purple 🟣", "question_1": "Square"}})
+        text = approvals.async_question_reply(item, form, answer)
+        assert approvals.async_question_replies({"type": "userMessage", "content": [{"type": "text", "text": text}]}) == [
+            ("async-item", 0, "Which colour?", "Purple 🟣"), ("async-item", 1, "Which shape?", "Square")]
+        assert "tapproval-watch-message" not in text
+
+    def test_partial_form_retains_original_indices_and_extra_context(self):
+        item = async_item()
+        item["text"] = "Read these terms before answering."
+        form = approvals.async_question_form("thread-1", item, {1})
+        assert form["interaction"]["context"] == item["text"]
+        assert [f["id"] for f in form["interaction"]["fields"]] == ["question_1"]
+        text = approvals.async_question_reply(item, form, json.dumps({"version": 1, "values": {"question_1": "Square"}}))
+        assert approvals.async_question_replies({"type": "userMessage", "content": [{"type": "text", "text": text}]}) == [
+            ("async-item", 1, "Which shape?", "Square")]
+
+    @pytest.mark.parametrize("options", [None, []])
+    def test_native_free_text_has_no_default(self, options):
+        item = async_item()
+        item["questions"] = [{"title": "Name this", "options": options}]
+        item["text"] = "Name this"
+        field = approvals.async_question_form("thread-1", item)["interaction"]["fields"][0]
+        assert field["kind"] == "text" and field["required"] and "default" not in field
+
+    @pytest.mark.parametrize("change", [
+        {"questions": []}, {"questions": [{"title": "", "options": ["a"]}]},
+        {"questions": [{"title": "x", "options": ["a", "a"]}]},
+        {"questions": [{"title": "x", "options": "abc"}]},
+        {"questions": [{"title": "x", "options": [1]}]},
+        {"questions": [{"title": "x", "isSecret": True}]},
+        {"questions": [{"title": "x", "options": ["a"], "constraint": "unknown"}]},
+        {"questions": [{"title": "x"}] * 33}, {"text": "x" * 4001},
+        {"memoryCitation": {"secret": "internal"}}, {"moderation": {"status": "blocked"}},
+        {"phase": "analysis"}, {"startedAtMs": True}, {"completedAtMs": -1},
+        {"unknown": True}, {"delivery": "sync"}, {"id": ""}, {"type": "userMessage"},
+    ])
+    def test_unknown_or_incomplete_shape_is_not_an_answerable_subset(self, change):
+        assert approvals.async_question_form("thread-1", dict(async_item(), **change), {1}) is None
+
+    @pytest.mark.parametrize("mutation", ["assistant", "prefix", "attachment", "duplicate", "wrong-id", "boolean-index", "unknown"])
+    def test_invalid_reply_cannot_resolve_any_field(self, mutation):
+        item = async_item()
+        text = approvals.async_question_reply(item, approvals.async_question_form("thread-1", item),
+               json.dumps({"version": 1, "values": {"question_0": "Blue", "question_1": "Square"}}))
+        native = {"type": "userMessage", "content": [{"type": "text", "text": text}]}
+        if mutation == "assistant":
+            native["type"] = "agentMessage"
+        elif mutation == "prefix":
+            native["content"][0]["text"] = "Quoted: " + text
+        elif mutation == "attachment":
+            native["content"].append({"type": "image", "url": "fake"})
+        else:
+            if mutation == "duplicate":
+                text = text.replace('"answer":"Blue"', '"answer":"Blue","answer":"Red"')
+            elif mutation == "wrong-id":
+                text = text.replace("request_user_input_async", "request_user_input")
+            elif mutation == "boolean-index":
+                text = text.replace(',0]"', ',true]"')
+            else:
+                text = text.replace('"answer":"Blue"', '"answer":"Blue","extra":true')
+            native["content"][0]["text"] = text
+        assert approvals.async_question_replies(native) == []
+
+
+class TestAsyncHistoryPaging:
+    @staticmethod
+    def reader(rpc):
+        # Exercise only the native history reader: no socket, queue or answer writer.
+        adapter = ApprovalSync.__new__(ApprovalSync)
+        adapter._lock = threading.RLock()
+        adapter._async_recent = {}
+        adapter._async_echoes = {}
+        adapter._rpc = rpc
+        return adapter
+
+    @staticmethod
+    def entry(item, turn="turn-1"):
+        return {"item": item, "turnId": turn}
+
+    def test_large_chat_keeps_complete_questions_and_answers_with_small_wire_pages(self):
+        current, previous = async_item("current"), async_item("previous")
+        text = approvals.async_question_reply(previous, approvals.async_question_form("thread-1", previous),
+            json.dumps({"version": 1, "values": {"question_0": "Blue", "question_1": "Square"}}))
+        entries = [self.entry({"type": "commandExecution", "id": "tool-%d" % index,
+                              "aggregatedOutput": "x" * 200000 if index < 30 else ""})
+                   for index in range(18000)]
+        entries[0] = self.entry(current)
+        entries[80] = self.entry({"type": "userMessage", "id": "reply",
+                                  "content": [{"type": "text", "text": text}]})
+        entries[-1] = self.entry(previous, "older-turn")
+        calls = []
+
+        def native_page(method, params, timeout):
+            assert method == "thread/items/list" and timeout <= 3
+            offset = int(params["cursor"] or 0)
+            end = min(offset + params["limit"], len(entries))
+            page = {"data": entries[offset:end], "nextCursor": str(end) if end < len(entries) else None}
+            # Reproduce the native failure, including a 25-item page's unfortunate alignment.
+            if len(json.dumps(page).encode()) > MAX_MESSAGE:
+                raise ValueError("oversized WebSocket message")
+            calls.append(params)
+            return page
+
+        questions, replies = self.reader(native_page)._async_history("thread-1")
+        assert questions == {"current": ("turn-1", current), "previous": ("older-turn", previous)}
+        assert replies == {("previous", 0, "Which colour?"), ("previous", 1, "Which shape?")}
+        assert len(calls) > 64 and calls[-1]["cursor"] == "17990"
+        assert all(call["deferImages"] is True for call in calls)
+
+    def test_deferred_image_history_keeps_question_and_exact_reply(self):
+        item = async_item()
+        text = approvals.async_question_reply(item, approvals.async_question_form("thread-1", item),
+            json.dumps({"version": 1, "values": {"question_0": "Blue", "question_1": "Square"}}))
+
+        def native_page(_method, params, timeout):
+            if not params.get("deferImages"):
+                raise ValueError("oversized WebSocket message")
+            return {"data": [self.entry({"type": "userMessage", "id": "picture",
+                                "content": [{"type": "image", "imageRef": "deferred"}]}),
+                             self.entry({"type": "userMessage", "id": "reply",
+                                "content": [{"type": "text", "text": text}]}), self.entry(item)],
+                    "nextCursor": None}
+
+        questions, replies = self.reader(native_page)._async_history("thread-1")
+        assert questions["async-item"][1] == item
+        assert len(replies) == 2
+
+    @pytest.mark.parametrize("kind", ["question", "reply"])
+    def test_retained_question_or_reply_budget_refuses_instead_of_returning_a_subset(self, kind):
+        item = async_item()
+        if kind == "reply":
+            text = approvals.async_question_reply(item, approvals.async_question_form("thread-1", item),
+                json.dumps({"version": 1, "values": {"question_0": "Blue", "question_1": "Square"}}))
+            item = {"type": "userMessage", "id": "reply", "content": [{"type": "text", "text": text}]}
+        adapter = self.reader(lambda *_args, **_kwargs: {"data": [self.entry(item)], "nextCursor": None})
+        adapter.HISTORY_RETAINED_BYTES = 10
+        with pytest.raises(ValueError, match="too large"):
+            adapter._async_history("thread-1")
+
+    @pytest.mark.parametrize("invalid", ["oversized-page", "long-id", "long-turn", "long-cursor"])
+    def test_history_metadata_is_bounded(self, invalid):
+        page = {"data": [self.entry(async_item())], "nextCursor": None}
+        if invalid == "oversized-page":
+            page["data"] = [self.entry(async_item(str(index))) for index in range(11)]
+        elif invalid == "long-id":
+            page["data"][0]["item"]["id"] = "x" * 257
+        elif invalid == "long-turn":
+            page["data"][0]["turnId"] = "x" * 257
+        else:
+            page["nextCursor"] = "x" * 4097
+        with pytest.raises(ValueError):
+            self.reader(lambda *_args, **_kwargs: page)._async_history("thread-1")
+
+    def test_exhausted_page_budget_does_not_return_recent_unanswered_question(self):
+        calls = []
+
+        def endless(_method, params, timeout):
+            calls.append(params)
+            return {"data": [self.entry(async_item(str(len(calls))))], "nextCursor": str(len(calls))}
+
+        adapter = self.reader(endless)
+        adapter.HISTORY_MAX_PAGES = 2
+        with pytest.raises(ValueError, match="too long"):
+            adapter._async_history("thread-1")
+        assert len(calls) == 2
+
+
+class TestAsyncAnswerAttempts:
+    def test_group_claim_is_atomic_and_survives_restart_without_plain_text(self, tmp_path):
+        path = tmp_path / "attempts.sqlite"
+        journal = approvals.AsyncAnswerAttempts(path)
+        keys = journal.keys("private-thread", "private-question", {0, 1})
+        assert journal.claim(keys[:1])
+        assert not journal.claim(list(reversed(keys)))
+        assert not journal.claimed(keys[1:])  # New second key rolled back too.
+        assert approvals.AsyncAnswerAttempts(path).claimed(keys)
+        assert b"private-thread" not in path.read_bytes() and b"private-question" not in path.read_bytes()
+
+    @pytest.mark.parametrize("separate_instances", [False, True])
+    def test_concurrent_claim_has_exactly_one_winner(self, tmp_path, separate_instances):
+        path, winners = tmp_path / "attempts.sqlite", []
+        journal = approvals.AsyncAnswerAttempts(path)
+        keys = journal.keys("thread", "item", {0, 1})
+        barrier = threading.Barrier(8)
+        errors = []
+
+        def compete():
+            contender = approvals.AsyncAnswerAttempts(path) if separate_instances else journal
+            try:
+                barrier.wait(timeout=5)
+                winners.append(contender.claim(keys))
+            except Exception as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=compete) for _ in range(8)]
+        for worker in threads:
+            worker.start()
+        for worker in threads:
+            worker.join(2)
+        assert not errors and not any(worker.is_alive() for worker in threads)
+        assert winners.count(True) == 1 and winners.count(False) == 7
+
+
+class TestAsyncQuestionDelivery:
+    @pytest.mark.parametrize("status,route", [("inProgress", "turn/steer"), ("completed", "turn/start")])
+    def test_native_null_file_environment_question_can_be_answered(self, async_sync, status, route):
+        adapter, native, cards, receipts = async_sync
+        native.turn["status"] = status
+        native.event(dict(async_item(), fileEnvironment=None))
+        card = async_answer(cards)
+        until(lambda: len(receipts) == 1)
+        until(lambda: not cards.pending())
+        writes = [m for m in native.sent if m.get("method") in ("turn/start", "turn/steer")]
+        assert len(writes) == 1 and writes[0]["method"] == route
+        text = writes[0]["params"]["input"][0]["text"]
+        assert approvals.async_question_replies({"type": "userMessage", "content": [{"type": "text", "text": text}]}) == [
+            ("async-item", 0, "Which colour?", "Blue"), ("async-item", 1, "Which shape?", "Square")]
+        assert not [m for m in native.sent if "result" in m]
+        assert not cards.decide(card["id"], "answer", "Blue")
+        assert adapter._async_attempts.claimed(adapter._async_attempts.keys("thread-1", "async-item", {0, 1}))
+
+    @pytest.mark.parametrize("status,route", [("inProgress", "turn/steer"), ("completed", "turn/start")])
+    def test_native_answer_active_and_idle_without_settings_changes(self, async_sync, status, route):
+        adapter, native, cards, receipts = async_sync
+        native.turn["status"] = status
+        native.event(async_item())
+        card = async_answer(cards)
+        until(lambda: len(receipts) == 1)
+        until(lambda: not cards.pending())
+        writes = [m for m in native.sent if m.get("method") in ("turn/steer", "turn/start")]
+        assert len(writes) == 1 and writes[0]["method"] == route
+        assert set(writes[0]["params"]) == {"threadId", "clientUserMessageId", "input"} | (
+            {"expectedTurnId"} if route == "turn/steer" else set())
+        assert not [m for m in native.sent if "result" in m]
+        assert not cards.decide(card["id"], "answer", "Blue")
+        assert "Blue" not in json.dumps(receipts)
+        assert adapter._async_attempts.claimed(adapter._async_attempts.keys("thread-1", "async-item", {0, 1}))
+
+    def test_item_and_source_turn_completion_do_not_answer_the_question(self, async_sync):
+        adapter, native, cards, _ = async_sync
+        native.event(async_item())
+        until(lambda: len(cards.pending()) == 1)
+        card = cards.pending()[0]
+        native.incoming.put({"method": "turn/completed", "params": {"threadId": "thread-1", "turn": {"id": "turn-1"}}})
+        until(lambda: native.incoming.empty())
+        assert cards.pending() == [card] and adapter._pending
+
+    def test_partial_answer_elsewhere_replaces_card_and_keeps_original_index(self, async_sync):
+        _adapter, native, cards, receipts = async_sync
+        item = async_item()
+        native.event(item)
+        until(lambda: len(cards.pending()) == 1)
+        old = cards.pending()[0]
+        reply = approvals.async_question_reply(item, approvals.async_question_form("thread-1", item, {0}),
+                                               json.dumps({"version": 1, "values": {"question_0": "Red"}}))
+        native.event({"type": "userMessage", "id": "external", "content": [{"type": "text", "text": reply}]})
+        until(lambda: len(cards.pending()) == 1 and cards.pending()[0]["id"] != old["id"])
+        assert [f["id"] for f in cards.pending()[0]["interaction"]["fields"]] == ["question_1"]
+        assert not cards.decide(old["id"], "answer", json.dumps({"version": 1, "values": {"question_0": "Blue", "question_1": "Square"}}))
+        async_answer(cards)
+        until(lambda: len(receipts) == 1)
+        sent = next(m for m in native.sent if m.get("method") == "turn/steer")
+        assert '"answer":"Blue"' not in sent["params"]["input"][0]["text"]
+
+    @pytest.mark.parametrize("ack,echo", [(False, False), (True, False), (False, True)])
+    def test_uncertain_delivery_never_resends_and_only_native_echo_is_a_receipt(self, async_sync, ack, echo):
+        adapter, native, cards, receipts = async_sync
+        native.reply_ack, native.reply_echo = ack, echo
+        native.event(async_item())
+        async_answer(cards)
+        until(lambda: not adapter._async_echoes, timeout=2)
+        until(lambda: len([m for m in native.sent if m.get("method") == "turn/steer"]) == 1)
+        if echo:
+            until(lambda: len(receipts) == 1 and not cards.pending())
+        else:
+            until(lambda: len(cards.pending()) == 1 and cards.pending()[0].get("interaction") is None)
+            assert "may already have been sent" in cards.pending()[0]["detail"]
+            assert not receipts
+        adapter._refresh_async("thread-1")
+        assert len([m for m in native.sent if m.get("method") == "turn/steer"]) == 1
+
+    def test_no_waiting_flag_needed_for_late_discovery(self, async_sync):
+        adapter, native, cards, _ = async_sync
+        adapter.close()
+        new = AsyncWire()
+        new.history = [{"turnId": "turn-1", "item": async_item()}]
+        adapter.connect = lambda: new
+        adapter.reconcile()
+        until(lambda: len(cards.pending()) == 1)
+        assert cards.pending()[0]["interaction"]
+        assert any(m.get("method") == "thread/resume" for m in new.sent)
+
+    def test_malformed_or_truncated_history_withdraws_instead_of_guessing(self, async_sync):
+        adapter, native, cards, _ = async_sync
+        native.event(async_item())
+        until(lambda: len(cards.pending()) == 1)
+        native.pages = {None: {"data": native.history, "nextCursor": "again"},
+                        "again": {"data": [], "nextCursor": "again"}}
+        adapter._refresh_async("thread-1")
+        assert not cards.pending() and adapter.last_error and adapter._async_errors
+
+    def test_pagination_checks_later_page_for_an_external_answer(self, async_sync):
+        adapter, native, cards, _ = async_sync
+        item = async_item()
+        reply = approvals.async_question_reply(item, approvals.async_question_form("thread-1", item),
+                  json.dumps({"version": 1, "values": {"question_0": "Blue", "question_1": "Square"}}))
+        answer = {"id": "external", "type": "userMessage", "content": [{"type": "text", "text": reply}]}
+        native.pages = {None: {"data": [{"turnId": "turn-2", "item": answer}], "nextCursor": "older"},
+                        "older": {"data": [{"turnId": "turn-1", "item": item}], "nextCursor": None}}
+        adapter._refresh_async("thread-1")
+        assert not cards.pending() and not adapter._async_cards
+
+    def test_ordinary_permission_words_do_not_grant_anything(self, async_sync):
+        _adapter, native, cards, _ = async_sync
+        native.event(async_item())
+        until(lambda: len(cards.pending()) == 1)
+        for decision in ("allow", "deny", "always", "dont_ask"):
+            assert not cards.decide(cards.pending()[0]["id"], decision)
+        assert not [m for m in native.sent if m.get("method") in ("turn/start", "turn/steer") or "result" in m]
+
+    def test_external_answer_during_preflight_prevents_the_native_write(self, async_sync, monkeypatch):
+        adapter, native, cards, receipts = async_sync
+        item = async_item()
+        native.event(item)
+        send = native.send
+        text = approvals.async_question_reply(item, approvals.async_question_form("thread-1", item),
+                  json.dumps({"version": 1, "values": {"question_0": "Red", "question_1": "Circle"}}))
+
+        def intervene(message):
+            if message.get("method") == "thread/turns/list":
+                native.event({"type": "userMessage", "id": "external", "content": [{"type": "text", "text": text}]})
+            send(message)
+
+        monkeypatch.setattr(native, "send", intervene)
+        async_answer(cards)
+        until(lambda: not cards.pending() and not adapter._async_cards)
+        assert not receipts
+        assert not [m for m in native.sent if m.get("method") in ("turn/start", "turn/steer")]
+        assert not adapter._async_attempts.claimed(adapter._async_attempts.keys("thread-1", "async-item", {0, 1}))
+
+    def test_restart_after_uncertain_write_keeps_a_non_answerable_report(self, async_sync):
+        adapter, native, cards, _ = async_sync
+        native.reply_echo = native.reply_ack = False
+        native.event(async_item())
+        async_answer(cards)
+        until(lambda: len(cards.pending()) == 1 and cards.pending()[0].get("interaction") is None)
+        adapter.stop()
+        new = AsyncWire()
+        new.history = list(native.history)
+        restored = ApprovalSync(cards, connect=lambda: new, keep_open=True,
+                                 async_attempt_path=adapter._async_attempts.path)
+        try:
+            restored.reconcile()
+            until(lambda: len(cards.pending()) == 1)
+            report = cards.pending()[0]
+            assert report.get("interaction") is None and "may already" in report["detail"]
+            assert not cards.decide(report["id"], "answer", json.dumps({"version": 1, "values": {"question_0": "Blue", "question_1": "Square"}}))
+            assert not [m for m in new.sent if m.get("method") in ("turn/start", "turn/steer")]
+        finally:
+            restored.stop()
+
+    def test_storage_failure_does_not_send(self, async_sync, monkeypatch):
+        adapter, native, cards, receipts = async_sync
+        native.event(async_item())
+        until(lambda: len(cards.pending()) == 1)
+
+        def unavailable(_keys):
+            raise OSError("fixture disk failure")
+
+        monkeypatch.setattr(adapter._async_attempts, "claim", unavailable)
+        old = async_answer(cards)
+        until(lambda: len(cards.pending()) == 1 and cards.pending()[0]["id"] != old["id"])
+        assert not receipts
+        assert not [m for m in native.sent if m.get("method") in ("turn/start", "turn/steer")]
+
+    def test_thread_closure_withdraws_without_reloading_from_old_history(self, async_sync):
+        adapter, native, cards, _ = async_sync
+        native.event(async_item())
+        until(lambda: len(cards.pending()) == 1)
+        native.loaded = []
+        native.incoming.put({"method": "thread/closed", "params": {"threadId": "thread-1"}})
+        until(lambda: not cards.pending() and "thread-1" not in adapter._attached)
+        adapter._refresh_async("thread-1")
+        assert not cards.pending() and "thread-1" not in adapter._attached
+
+    def test_question_moved_or_changed_invalidates_the_old_draft(self, async_sync):
+        _adapter, native, cards, _ = async_sync
+        item = async_item()
+        native.event(item)
+        until(lambda: len(cards.pending()) == 1)
+        old = cards.pending()[0]
+        changed = async_item()
+        changed["questions"][0]["title"] = "A different question?"
+        native.event(changed)
+        until(lambda: len(cards.pending()) == 1 and cards.pending()[0]["id"] != old["id"])
+        assert cards.pending()[0]["interaction"]["fields"][0]["label"] == "A different question?"
+        assert not cards.decide(old["id"], "answer", json.dumps({"version": 1, "values": {"question_0": "Blue", "question_1": "Square"}}))
+
+    def test_two_question_items_and_numeric_request_id_remain_independent(self, async_sync):
+        adapter, native, cards, _ = async_sync
+        native.event(async_item("first"))
+        until(lambda: len(cards.pending()) == 1)
+        native.event(async_item("second"))
+        until(lambda: len(cards.pending()) == 2)
+        adapter.handle(request(10), native)
+        until(lambda: len(cards.pending()) == 3)
+        resolved(native, 10)
+        until(lambda: len(cards.pending()) == 2)
+        assert {candidate["item"]["id"] for candidate in adapter._async_cards.values()} == {"first", "second"}
+
+    def test_repeated_history_cursor_or_rpc_failure_does_not_clear_other_approvals(self, async_sync):
+        adapter, native, cards, _ = async_sync
+        adapter.handle(request(), native)
+        until(lambda: len(cards.pending()) == 1)
+        permission = cards.pending()[0]
+        native.pages = {None: {"data": [], "nextCursor": "again"}, "again": {"data": [], "nextCursor": "again"}}
+        adapter._refresh_async("thread-1")
+        assert cards.pending() == [permission]
+
+    def test_history_budget_bounds_all_pages_together(self, async_sync, monkeypatch):
+        adapter, native, _cards, _ = async_sync
+        native.pages = {None: {"data": [], "nextCursor": "next"}, "next": {"data": [], "nextCursor": None}}
+        rpc, calls = adapter._rpc, []
+
+        def slow(method, params, **kwargs):
+            calls.append(method)
+            time.sleep(.02)
+            return rpc(method, params, **kwargs)
+
+        adapter.ANSWER_SECONDS = .01
+        monkeypatch.setattr(adapter, "_rpc", slow)
+        with pytest.raises(ValueError, match="too long"):
+            adapter._async_history("thread-1")
+        assert calls == ["thread/items/list"]
+
+    @pytest.mark.parametrize("conflict", ["different-title", "unknown-reply-field"])
+    def test_conflicting_native_reply_never_reopens_an_answerable_form(self, async_sync, conflict):
+        adapter, native, cards, _ = async_sync
+        item = async_item()
+        native.event(item)
+        until(lambda: len(cards.pending()) == 1)
+        text = approvals.async_question_reply(item, approvals.async_question_form("thread-1", item, {0}),
+                                               json.dumps({"version": 1, "values": {"question_0": "Red"}}))
+        text = (text.replace('Which colour?', 'An earlier question?') if conflict == "different-title" else
+                text.replace('"answer":"Red"', '"answer":"Red","future":true'))
+        native.event({"type": "userMessage", "id": "external", "content": [{"type": "text", "text": text}]})
+        adapter._refresh_async("thread-1")
+        until(lambda: not cards.pending() or all(card.get("interaction") is None for card in cards.pending()))
+        assert not [m for m in native.sent if m.get("method") in ("turn/start", "turn/steer")]
+
+    def test_stop_during_history_read_cannot_reattach_the_observer(self, async_sync, monkeypatch):
+        adapter, native, cards, _ = async_sync
+        native.history = [{"turnId": "turn-1", "item": async_item()}]
+        history = adapter._async_history
+        attachments = []
+
+        def stop_after_read(sid):
+            snapshot = history(sid)
+            adapter.stop()
+            return snapshot
+
+        monkeypatch.setattr(adapter, "_async_history", stop_after_read)
+        monkeypatch.setattr(adapter, "attach", lambda sid: attachments.append(sid) or False)
+        adapter._refresh_async("thread-1")
+        assert attachments == []
+        assert cards.pending() == []
+        assert adapter._socket is None
+
+    def test_stopped_observer_cannot_reconnect_on_a_late_attach(self, async_sync, monkeypatch):
+        adapter, _native, cards, _ = async_sync
+        adapter.stop()
+        connections = []
+        def connect():
+            connections.append(True)
+            raise OSError("Unexpected connection after stop")
+
+        monkeypatch.setattr(adapter, "connect", connect)
+        assert adapter.attach("thread-1") is False
+        assert connections == [] and cards.pending() == []
+
+    @pytest.mark.parametrize("title_first", [True, False])
+    @pytest.mark.parametrize("error_code", [-32601, -32602])
+    def test_background_thread_history_failure_is_isolated(self, async_sync, monkeypatch, title_first, error_code):
+        adapter, native, cards, _ = async_sync
+        native.history = [{"turnId": "turn-1", "item": async_item()}]
+        send = native.send
+
+        def title_history_unavailable(message):
+            if (message.get("method") == "thread/items/list"
+                    and message["params"]["threadId"] == "thread-title"):
+                native.sent.append(message)
+                native.incoming.put({"id": message["id"], "error": {
+                    "code": error_code, "message": "thread/items/list is not supported yet"}})
+            else:
+                send(message)
+
+        monkeypatch.setattr(native, "send", title_history_unavailable)
+        for sid in (["thread-title", "thread-1"] if title_first else ["thread-1", "thread-title"]):
+            adapter._refresh_async(sid)
+        until(lambda: len(cards.pending()) == 1)
+        assert cards.pending()[0]["interaction"]["fields"][0]["label"] == "Which colour?"
+        assert "thread-title" not in adapter._async_errors
+        # A known unsupported background thread must not be polled repeatedly.
+        before = len(native.sent)
+        adapter._refresh_async("thread-title")
+        assert len(native.sent) == before
+
+    def test_explicit_old_server_does_not_break_ordinary_approval_recovery(self, async_sync, monkeypatch):
+        adapter, native, cards, _ = async_sync
+        send = native.send
+
+        def old_server(message):
+            if message.get("method") == "thread/items/list":
+                native.sent.append(message)
+                native.incoming.put({"id": message["id"], "error": {"code": -32601, "message": "Method not found"}})
+            else:
+                send(message)
+
+        monkeypatch.setattr(native, "send", old_server)
+        adapter.reconcile()
+        assert adapter.last_error is None
+        history_reads = len([m for m in native.sent if m.get("method") == "thread/items/list"])
+        adapter.reconcile()
+        assert len([m for m in native.sent if m.get("method") == "thread/items/list"]) == history_reads
+        adapter.handle(request(), native)
+        until(lambda: len(cards.pending()) == 1)
+        permission = cards.pending()[0]
+        native.event(async_item())
+        until(lambda: bool(adapter._async_errors))
+        assert cards.pending() == [permission]  # A reported unknown form cannot hide permission.
+
+
 @pytest.fixture
 def sync(monkeypatch):
     # Native watch receipts are durable in production, never in the owner's log here.
@@ -92,11 +719,154 @@ def resolved(wire, request_id=10, thread="thread-1"):
         "threadId": thread, "requestId": request_id}})
 
 
+def human_request(request_id=10):
+    message = request(request_id, command="printf 'fixture only\\n'")
+    message["params"].update(kind="humanCommand", startedAtMs=1,
+                             reason="Review this checkpoint before continuing.")
+    return message
+
+
+def test_human_checkpoint_capability_is_explicit(sync):
+    _adapter, wire, _cards = sync
+    assert wire.sent[0]["params"]["capabilities"].get("requiredHumanApproval") is True
+
+
+@pytest.mark.parametrize("answer,native", [("allow", "accept"), ("deny", "decline")])
+def test_human_checkpoint_needs_one_fresh_answer_without_execution_item(sync, answer, native):
+    _adapter, wire, cards = sync
+    message = human_request()
+    wire.incoming.put(message)
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card.get("human_approval") is True
+    assert card.get("kind") != "handoff"
+    assert card["can_always"] is False
+    assert card["allow_label"] == "Allow once"
+    assert card["alert"] == "stop"
+    assert message["params"]["command"] in card["detail"]
+    assert message["params"]["reason"] in card["detail"]
+    assert message["params"]["cwd"] in card["detail"]
+    assert "does not run" in card["detail"]
+    assert not [entry for entry in wire.sent if "result" in entry]
+    for decision, text in [("always", None), ("dont_ask", None), ("answer", "accept"),
+                           ("dismiss", None), ("allow", "unrelated answer"), ("deny", "edit this")]:
+        assert not cards.decide(card["id"], decision, text)
+        assert cards.pending() == [card]
+    assert cards.decide(card["id"], answer)
+    until(lambda: any("result" in entry for entry in wire.sent))
+    assert [entry for entry in wire.sent if "result" in entry] == [
+        {"id": 10, "result": {"decision": native}}]
+    resolved(wire)
+    until(lambda: not cards.pending())
+    assert not cards.decide(card["id"], answer)
+
+
+@pytest.mark.parametrize("change", [
+    {"command": None}, {"command": " "}, {"cwd": None}, {"cwd": " "},
+    {"reason": []}, {"startedAtMs": True}, {"startedAtMs": -1},
+    {"additionalPermissions": {"network": {"enabled": True}}},
+    {"networkApprovalContext": {"host": "example.invalid", "protocol": "https"}},
+    {"proposedExecpolicyAmendment": ["printf"]},
+    {"proposedNetworkPolicyAmendments": [{"host": "example.invalid", "action": "allow"}]},
+    {"availableDecisions": ["acceptForSession", "cancel"]},
+    {"availableDecisions": ["accept", "acceptForSession", "decline"]},
+    {"availableDecisions": "accept"}, {"availableDecisions": ["accept"]},
+    {"environmentId": "unknown-remote"}, {"environmentId": False}, {"approvalId": []},
+    {"newPermissionScope": "all files"}, {"networkApprovalContext": {}},
+    {"reason": "x" * 2001}, {"command": "x" * 2001},
+])
+def test_human_checkpoint_never_guesses_or_truncates_scope(change):
+    message = human_request()
+    message["params"].update(change)
+    assert native_consent(message) is None
+    assert approval_card(message) is None
+
+
+def test_human_checkpoint_cancel_only_refusal_keeps_turn_semantics(sync):
+    _adapter, wire, cards = sync
+    message = human_request()
+    message["params"]["availableDecisions"] = ["accept", "cancel"]
+    wire.incoming.put(message)
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["deny_label"] == "No, stop this turn"
+    assert cards.decide(card["id"], "deny")
+    until(lambda: any("result" in entry for entry in wire.sent))
+    assert [entry for entry in wire.sent if "result" in entry] == [
+        {"id": 10, "result": {"decision": "cancel"}}]
+    resolved(wire)
+
+
+def test_human_checkpoint_native_resolution_withdraws_without_a_reply(sync):
+    _adapter, wire, cards = sync
+    wire.incoming.put(human_request())
+    until(lambda: len(cards.pending()) == 1)
+    card_id = cards.pending()[0]["id"]
+    resolved(wire)
+    until(lambda: not cards.pending())
+    assert not cards.decide(card_id, "allow")
+    assert not any("result" in entry for entry in wire.sent)
+
+
+def test_human_checkpoint_preserves_critical_risk():
+    message = human_request()
+    message["params"]["command"] = "rm -rf /"
+    card, _answers = native_consent(message)
+    assert card["tier"] == "CRITICAL"
+
+
+def test_human_checkpoints_sharing_an_item_still_need_separate_answers(sync):
+    _adapter, wire, cards = sync
+    wire.incoming.put(human_request(10))
+    until(lambda: len(cards.pending()) == 1)
+    first = cards.pending()[0]
+    wire.incoming.put(human_request(11))
+    until(lambda: len(cards.pending()) == 2)
+    second = next(card for card in cards.pending() if card["id"] != first["id"])
+    assert cards.decide(first["id"], "allow")
+    until(lambda: any("result" in entry for entry in wire.sent))
+    resolved(wire, 10)
+    until(lambda: cards.pending() == [second])
+    assert [entry for entry in wire.sent if "result" in entry] == [
+        {"id": 10, "result": {"decision": "accept"}}]
+    assert cards.decide(second["id"], "deny")
+    until(lambda: len([entry for entry in wire.sent if "result" in entry]) == 2)
+    assert [entry for entry in wire.sent if "result" in entry][-1] == {
+        "id": 11, "result": {"decision": "decline"}}
+    resolved(wire, 11)
+
+
+def test_human_checkpoint_cannot_replay_a_cached_grant(sync):
+    _adapter, wire, cards = sync
+    raw = native_consent(human_request())
+    assert raw is not None
+    card = dict(raw[0], session_id="thread-1", tool="fixture", fingerprint="same", can_always=True)
+    cards._session_allows.add(("thread-1", "fixture", "same"))
+    done, replies = threading.Event(), []
+    worker = threading.Thread(target=lambda: replies.append(cards.submit(
+        card, float("inf"), resolved_elsewhere=done.is_set)), daemon=True)
+    worker.start()
+    try:
+        until(lambda: len(cards.pending()) == 1)
+        pending_card = cards.pending()[0]
+        assert not cards.decide(pending_card["id"], "always")
+        assert not cards.decide(pending_card["id"], "dont_ask")
+        assert cards.decide(pending_card["id"], "deny")
+    finally:
+        done.set()
+        worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert replies[0][1] == "deny"
+
+
 def test_attaches_to_existing_session_without_starting_or_changing_it(sync):
     adapter, wire, _cards = sync
     assert [m.get("method") for m in wire.sent] == [
         "initialize", "initialized", "thread/loaded/list", "thread/resume"]
     assert wire.sent[-1]["params"] == {"threadId": "thread-1", "excludeTurns": True}
+    assert wire.sent[0]["params"]["capabilities"] == {
+        "experimentalApi": True, "mcpServerOpenaiFormElicitation": True,
+        "requiredHumanApproval": True}, "native forms and human checkpoints need explicit capabilities"
     assert adapter.attach("thread-1")
     assert len(wire.sent) == 4
 
@@ -315,6 +1085,86 @@ def test_empty_tool_consent_answers_native_action_once(sync, decision, expected)
     assert [m["result"] for m in wire.sent if m.get("id") == "consent" and "result" in m] == [expected]
 
 
+def native_tool_consent_request():
+    """Native pre-tool consent envelope observed on 2026-12-28; synthetic scope."""
+    message = consent_request()
+    message["params"].update(turnId="turn-1", environmentId=None, _meta={
+        "codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"],
+        "tool_name": "probe", "tool_description": "Synthetic input test; no side effects",
+        "tool_params": {"count": 0, "enabled": False, "target": "synthetic-folder"},
+        "tool_params_display": [{"label": "Target", "value": "synthetic-folder"}],
+    })
+    return message
+
+
+def test_native_tool_consent_preserves_complete_context_without_persistent_grant():
+    message = native_tool_consent_request()
+    before = json.dumps(message, sort_keys=True)
+    card, answers = native_consent(message)
+    assert "probe" in card["detail"]
+    assert "Synthetic input test; no side effects" in card["detail"]
+    assert '"count": 0' in card["detail"] and '"enabled": false' in card["detail"]
+    assert '"target": "synthetic-folder"' in card["detail"]
+    assert '"label": "Target"' in card["detail"]
+    assert card["allow_label"] == "Allow once" and not card["can_always"]
+    assert answers == {("allow", None): {"action": "accept", "content": {}},
+                       ("deny", None): {"action": "decline"}}
+    assert json.dumps(message, sort_keys=True) == before
+
+
+@pytest.mark.parametrize("change", [
+    lambda p: p["_meta"].update(codex_approval_kind="unknown"),
+    lambda p: p["_meta"].update(new_scope="not displayed"),
+    lambda p: p["_meta"].pop("tool_params"),
+    lambda p: p["_meta"].update(tool_params=[]),
+    lambda p: p["_meta"].update(tool_name=""),
+    lambda p: p["_meta"].update(tool_description={"unexpected": True}),
+    lambda p: p["_meta"].update(tool_params_display="not a list"),
+    lambda p: p["_meta"].update(persist=["forever"]),
+    lambda p: p["_meta"].update(tool_params={"invalid": float("nan")}),
+    lambda p: p["_meta"].update(tool_description="x" * 2100),
+    lambda p: p.update(environmentId="remote-fixture"),
+    lambda p: p.pop("turnId"),
+    lambda p: p.update(_meta="unreadable"),
+])
+def test_native_tool_consent_never_omits_unknown_or_unrenderable_scope(change):
+    message = native_tool_consent_request()
+    change(message["params"])
+    assert native_consent(message) is None
+    assert mcp_input_form(message) is None
+
+
+def test_native_tool_consent_does_not_fall_through_to_an_incomplete_form(sync):
+    _adapter, wire, cards = sync
+    message = native_tool_consent_request()
+    message["params"]["requestedSchema"]["properties"] = {"answer": {"type": "string"}}
+    assert native_consent(message) is None
+    assert mcp_input_form(message) is None
+    wire.incoming.put(message)
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["kind"] == "handoff" and not card.get("interaction")
+    for decision, answer in (("allow", None), ("deny", None), ("always", None),
+                             ("answer", '{"version":1,"values":{"answer":"yes"}}')):
+        assert not cards.decide(card["id"], decision, answer)
+    assert not any(m.get("id") == "consent" and "result" in m for m in wire.sent)
+
+
+@pytest.mark.parametrize("decision,expected", [
+    ("allow", {"action": "accept", "content": {}}), ("deny", {"action": "decline"}),
+])
+def test_native_tool_consent_context_reaches_card_and_exact_once_reply(sync, decision, expected):
+    _adapter, wire, cards = sync
+    wire.incoming.put(native_tool_consent_request())
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert "synthetic-folder" in card["detail"]
+    assert not cards.decide(card["id"], "always")
+    assert cards.decide(card["id"], decision)
+    until(lambda: any(m.get("id") == "consent" and "result" in m for m in wire.sent))
+    assert [m["result"] for m in wire.sent if m.get("id") == "consent" and "result" in m] == [expected]
+
+
 @pytest.mark.parametrize("decision,permissions", [("allow", {"network": {"enabled": True}}), ("deny", {})])
 def test_permission_consent_grants_only_the_requested_turn(sync, decision, permissions):
     _adapter, wire, cards = sync
@@ -355,9 +1205,15 @@ def test_tool_boolean_form_preserves_the_selected_value(sync, mode, label, value
         "confirmed": {"type": "boolean", "title": "Proceed?", "default": True}}, "required": ["confirmed"]}))
     until(lambda: len(cards.pending()) == 1)
     card = cards.pending()[0]
-    assert card["kind"] == "question" and card["options"] == ["Yes", "No", "Decline request"]
+    assert card["kind"] == "handoff" and card["interaction"]["can_decline"]
+    assert card["interaction"]["fields"] == [
+        {"id": "confirmed", "label": "Proceed?", "kind": "boolean", "required": True}]
     assert not any("result" in m for m in wire.sent), "a default must never answer a prompt"
-    assert cards.decide(card["id"], "answer", label)
+    assert not cards.decide(card["id"], "answer", label)
+    if value is None:
+        assert cards.decide(card["id"], "deny")
+    else:
+        assert cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": {"confirmed": value}}))
     until(lambda: any(m.get("id") == "consent" and "result" in m for m in wire.sent))
     expected = {"action": "decline"} if value is None else {"action": "accept", "content": {"confirmed": value}}
     assert next(m["result"] for m in wire.sent if m.get("id") == "consent" and "result" in m) == expected
@@ -369,18 +1225,24 @@ def test_tool_enum_labels_map_to_the_native_values(sync):
         "scope": {"type": "string", "enum": ["once", "read"], "enumNames": ["This action", "Read only"]}}}))
     until(lambda: len(cards.pending()) == 1)
     card = cards.pending()[0]
-    assert cards.decide(card["id"], "answer", "Read only")
+    field = card["interaction"]["fields"][0]
+    assert field["options"] == ["once", "read"]
+    assert field["option_details"] == ["This action", "Read only"]
+    assert not cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": {"scope": "Read only"}}))
+    assert cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": {"scope": "read"}}))
     until(lambda: any(m.get("id") == "consent" and "result" in m for m in wire.sent))
     assert next(m["result"] for m in wire.sent if m.get("id") == "consent" and "result" in m) == {
         "action": "accept", "content": {"scope": "read"}}
 
 
 def test_titled_enum_preserves_its_const_values():
-    card, answers = native_consent(consent_request(schema={"type": "object", "properties": {
+    from tapproval_wire import interaction_values
+    card = mcp_input_form(consent_request(schema={"type": "object", "properties": {
         "scope": {"type": "string", "oneOf": [
             {"const": "r", "title": "Read"}, {"const": "w", "title": "Write"}]}}}))
-    assert card["options"] == ["Read", "Write", "Decline request"]
-    assert answers[("answer", "Write")] == {"action": "accept", "content": {"scope": "w"}}
+    field = card["interaction"]["fields"][0]
+    assert field["options"] == ["r", "w"] and field["option_details"] == ["Read", "Write"]
+    assert interaction_values(card["interaction"], json.dumps({"version": 1, "values": {"scope": "w"}})) == {"scope": "w"}
 
 
 def test_device_verification_explains_why_without_disclosing_the_challenge():
@@ -398,9 +1260,12 @@ def test_invalid_tool_choice_cannot_send_an_arbitrary_native_value(sync):
     wire.incoming.put(consent_request(schema={"type": "object", "properties": {
         "confirmed": {"type": "boolean"}}}))
     until(lambda: len(cards.pending()) == 1)
-    assert cards.decide(cards.pending()[0]["id"], "answer", "arbitrary input")
-    until(lambda: not cards.pending())
+    card_id = cards.pending()[0]["id"]
+    assert not cards.decide(card_id, "answer", "arbitrary input")
+    assert cards.pending()[0]["id"] == card_id
     assert not any(m.get("id") == "consent" and "result" in m for m in wire.sent)
+    assert cards.decide(card_id, "answer", json.dumps({"version": 1, "values": {"confirmed": False}}))
+    until(lambda: any(m.get("id") == "consent" and "result" in m for m in wire.sent))
 
 
 @pytest.mark.parametrize("schema", [
@@ -560,18 +1425,423 @@ def test_lost_tool_answer_is_never_retried(sync):
     assert len(attempted) == 1
 
 
-def test_agent_question_is_not_an_approval_but_mcp_consent_is(sync):
+def test_unrenderable_question_and_mcp_consent_stay_visible_as_handoffs(sync):
     _adapter, wire, cards = sync
     question = request()
     question["method"] = "item/tool/requestUserInput"
     _adapter.handle(question, wire)
-    assert not cards.pending() and not _adapter._pending
+    until(lambda: len(cards.pending()) == 1)
+    assert cards.pending()[0]["kind"] == "handoff"
+    resolved(wire)
+    until(lambda: not cards.pending())
+    question["id"] = 11
     wire.incoming.put({"method": "item/started", "params": {
         "threadId": "thread-1", "item": {"id": "item-1", "type": "mcpToolCall"}}})
     wire.incoming.put(question)
     until(lambda: len(cards.pending()) == 1)
     assert cards.pending()[0]["kind"] == "handoff"
-    resolved(wire)
+    resolved(wire, 11)
+
+
+def input_request(count=1, **question_fields):
+    return {"id": "question-request", "method": "item/tool/requestUserInput",
+            "params": {"threadId": "thread-1", "turnId": "turn-1", "itemId": "input-item",
+                       "isBlocking": True, "questions": [
+                           dict({"id": "scope-%d" % index, "header": "Scope",
+                                 "question": "Which folders?", "options": [
+                                     {"label": "Project", "description": "Project folders only"},
+                                     {"label": "Downloads", "description": "Downloaded files only"}]},
+                                **question_fields) for index in range(count)]}}
+
+
+def input_responses(wire):
+    return [m for m in wire.sent if m.get("id") == "question-request" and "result" in m]
+
+
+def input_answer(**values):
+    return json.dumps({"version": 1, "values": values})
+
+
+def test_ordinary_choices_are_one_reviewable_form_before_any_native_answer(sync):
+    _adapter, wire, cards = sync
+    wire.incoming.put(input_request(2))
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert len(card["interaction"]["fields"]) == 2
+    assert not cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": {"scope-0": "Project"}}))
+    assert not input_responses(wire)
+    assert cards.pending()[0]["id"] == card["id"]
+
+
+def test_question_answers_use_native_ids_and_never_approve_commands(sync):
+    _adapter, wire, cards = sync
+    wire.incoming.put(input_request())
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["kind"] == "handoff"  # Older clients cannot send permission for a form.
+    field = card["interaction"]["fields"][0]
+    assert field["label"] == "Scope\nWhich folders?"
+    assert field["option_details"] == ["Project folders only", "Downloaded files only"]
+    assert not card["can_always"]
+    assert cards.decide(card["id"], "answer", input_answer(**{"scope-0": "Downloads"}))
+    until(lambda: bool(input_responses(wire)))
+    assert input_responses(wire) == [{"id": "question-request", "result": {
+        "answers": {"scope-0": {"answers": ["Downloads"]}}}}]
+
+
+def test_multiple_questions_send_one_complete_response_and_reject_old_page_taps(sync):
+    _adapter, wire, cards = sync
+    wire.incoming.put(input_request(2))
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert len(card["interaction"]["fields"]) == 2
+    assert not cards.decide(card["id"], "answer", input_answer(**{"scope-0": "Project"}))
+    assert not input_responses(wire)
+    assert not cards.decide("previous-question-page", "answer", "Downloads")
+    assert cards.decide(card["id"], "answer", input_answer(**{
+        "scope-0": "Project", "scope-1": "Downloads"}))
+    until(lambda: bool(input_responses(wire)))
+    assert input_responses(wire)[0]["result"] == {"answers": {
+        "scope-0": {"answers": ["Project"]}, "scope-1": {"answers": ["Downloads"]}}}
+
+
+@pytest.mark.parametrize("decision,answer", [("allow", None), ("deny", None),
+                                             ("answer", "not an offered choice"),
+                                             ("answer", "Project\nDownloads"),
+                                             ("answer", input_answer(**{"scope-0": "unknown"})),
+                                             ("answer", input_answer(**{"scope-0": ["Project", "Downloads"]}))])
+def test_invalid_question_response_is_refused_before_acceptance(sync, decision, answer):
+    _adapter, wire, cards = sync
+    wire.incoming.put(input_request())
+    until(lambda: len(cards.pending()) == 1)
+    card_id = cards.pending()[0]["id"]
+    assert not cards.decide(card_id, decision, answer)
+    assert cards.pending()[0]["id"] == card_id
+    assert not input_responses(wire)
+    assert cards.decide(card_id, "answer", input_answer(**{"scope-0": "Project"}))
+    until(lambda: bool(input_responses(wire)))
+
+
+def test_other_answer_has_typed_form_and_returns_exact_written_answer(sync):
+    _adapter, wire, cards = sync
+    wire.incoming.put(input_request(isOther=True))
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["kind"] == "handoff"  # safe on clients without form support
+    assert card["interaction"]["fields"][0]["allow_other"]
+    answer = json.dumps({"version": 1, "values": {"scope-0": "Only archived examples"}})
+    assert cards.decide(card["id"], "answer", answer)
+    until(lambda: bool(input_responses(wire)))
+    assert input_responses(wire)[0]["result"] == {
+        "answers": {"scope-0": {"answers": ["Only archived examples"]}}}
+
+
+def test_typed_native_questions_require_every_answer_before_acceptance(sync):
+    _adapter, wire, cards = sync
+    wire.incoming.put(input_request(2, options=None))
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert len(card["interaction"]["fields"]) == 2
+    assert not cards.decide(card["id"], "allow")
+    partial = json.dumps({"version": 1, "values": {"scope-0": "first"}})
+    assert not cards.decide(card["id"], "answer", partial)
+    assert len(cards.pending()) == 1 and not input_responses(wire)
+    complete = json.dumps({"version": 1, "values": {"scope-0": "first", "scope-1": "second"}})
+    assert cards.decide(card["id"], "answer", complete)
+    until(lambda: bool(input_responses(wire)))
+    assert input_responses(wire)[0]["result"] == {"answers": {
+        "scope-0": {"answers": ["first"]}, "scope-1": {"answers": ["second"]}}}
+
+
+@pytest.mark.parametrize("finish", ["resolved", "completed", "disconnect"])
+def test_partial_questions_are_discarded_on_native_completion_or_disconnect(sync, finish):
+    adapter, wire, cards = sync
+    wire.incoming.put(input_request(2))
+    until(lambda: len(cards.pending()) == 1)
+    first = cards.pending()[0]["id"]
+    assert not cards.decide(first, "answer", input_answer(**{"scope-0": "Project"}))
+    if finish == "resolved":
+        adapter.handle({"method": "serverRequest/resolved", "params": {
+            "threadId": "thread-1", "requestId": "question-request"}}, wire)
+    elif finish == "completed":
+        adapter.handle({"method": "item/completed", "params": {
+            "threadId": "thread-1", "item": {"id": "input-item"}}}, wire)
+    else:
+        adapter.close()
+    assert not cards.pending()
+    assert not adapter._pending
+    assert not input_responses(wire)
+
+
+@pytest.mark.parametrize("fields", [
+    {"options": "invalid"}, {"isSecret": True}, {"isOther": "yes"},
+    {"multiSelect": True}, {"id": ""}, {"question": "x" * 2001},
+    {"options": [{"label": "same"}, {"label": "same"}]},
+    {"options": [{"label": "a", "preview": "unrendered context"}]}, {"question": ""},
+    {"options": [{"label": "a", "description": "x" * 2001}]},
+])
+def test_question_normalizer_does_not_drop_unrenderable_fields(fields):
+    assert user_input_form(input_request(**fields)) is None
+
+
+@pytest.mark.parametrize("changes", [{"futureConsentScope": "all"}, {"isBlocking": "yes"},
+                                     {"autoResolutionMs": -1}, {"autoResolutionMs": False}])
+def test_question_normalizer_refuses_unknown_or_malformed_request_metadata(changes):
+    message = input_request()
+    message["params"].update(changes)
+    assert user_input_form(message) is None
+
+
+def test_question_normalizer_rejects_duplicate_ids_and_preserves_every_option():
+    message = input_request(2)
+    message["params"]["questions"][1]["id"] = "scope-0"
+    assert user_input_form(message) is None
+    options = [{"label": "Choice %d" % i, "description": "Explanation %d" % i} for i in range(12)]
+    normalized = user_input_form(input_request(options=options))
+    assert len(normalized["interaction"]["fields"][0]["options"]) == 12
+
+
+def test_question_form_preserves_multiline_labels_and_options_without_a_legacy_separator():
+    label = "First line\nSecond  line"
+    form = user_input_form(input_request(options=[{"label": label, "description": "Full reason"}]))
+    assert form["interaction"]["fields"][0]["options"] == [label]
+    assert user_input_form(input_request(options=[]))["interaction"]["fields"][0]["kind"] == "text"
+
+
+def test_secret_question_handoff_does_not_copy_its_prompt(sync):
+    _adapter, wire, cards = sync
+    wire.incoming.put(input_request(isSecret=True, question="Private challenge preview"))
+    until(lambda: len(cards.pending()) == 1)
+    assert cards.pending()[0]["kind"] == "handoff"
+    assert "Private challenge preview" not in json.dumps(cards.pending())
+
+
+def test_native_question_resolution_during_page_admission_publishes_nothing(sync, monkeypatch):
+    adapter, wire, cards = sync
+    entered, release, exited = threading.Event(), threading.Event(), threading.Event()
+    original = cards.submit
+
+    def delayed(*args, **kwargs):
+        entered.set()
+        assert release.wait(2)
+        result = original(*args, **kwargs)
+        exited.set()
+        return result
+
+    monkeypatch.setattr(cards, "submit", delayed)
+    wire.incoming.put(input_request())
+    assert entered.wait(2)
+    adapter.handle({"method": "serverRequest/resolved", "params": {
+        "threadId": "thread-1", "requestId": "question-request"}}, wire)
+    release.set()
+    assert exited.wait(2)
+    assert not cards.pending() and not input_responses(wire)
+
+
+def test_answer_elsewhere_while_final_question_checks_ownership_wins(sync):
+    adapter, wire, cards = sync
+
+    def resolved_during_check(_thread):
+        adapter.handle({"method": "serverRequest/resolved", "params": {
+            "threadId": "thread-1", "requestId": "question-request"}}, wire)
+        return True
+
+    adapter.ownership_guard = resolved_during_check
+    wire.incoming.put(input_request())
+    until(lambda: len(cards.pending()) == 1)
+    assert cards.decide(cards.pending()[0]["id"], "answer", input_answer(**{"scope-0": "Project"}))
+    until(lambda: not adapter._pending)
+    assert not input_responses(wire)
+
+
+def test_question_replay_restarts_partial_form_with_stable_ids(sync):
+    adapter, wire, cards = sync
+    message = input_request(2)
+    wire.incoming.put(message)
+    until(lambda: len(cards.pending()) == 1)
+    first = cards.pending()[0]["id"]
+    assert not cards.decide(first, "answer", input_answer(**{"scope-0": "Project"}))
+    adapter.close()
+    assert not cards.pending()
+    replacement = Wire()
+    adapter.connect = lambda: replacement
+    assert adapter.attach("thread-1")
+    replacement.incoming.put(message)
+    until(lambda: len(cards.pending()) == 1)
+    assert cards.pending()[0]["id"] == first
+    assert not cards.decide(first, "answer", input_answer(**{"scope-1": "Project"}))
+    assert not input_responses(replacement)
+    assert cards.decide(first, "answer", input_answer(**{
+        "scope-0": "Downloads", "scope-1": "Project"}))
+    until(lambda: bool(input_responses(replacement)))
+    assert input_responses(replacement)[0]["result"]["answers"]["scope-0"] == {"answers": ["Downloads"]}
+
+
+def test_question_socket_failure_never_retries_an_answer(sync):
+    _adapter, wire, cards = sync
+    original, attempted = wire.send, []
+
+    def failing(message):
+        if message.get("id") == "question-request" and "result" in message:
+            attempted.append(message)
+            raise OSError("connection lost after write")
+        original(message)
+
+    wire.send = failing
+    wire.incoming.put(input_request())
+    until(lambda: len(cards.pending()) == 1)
+    assert cards.decide(cards.pending()[0]["id"], "answer", input_answer(**{"scope-0": "Project"}))
+    until(lambda: wire.closed)
+    assert len(attempted) == 1
+
+
+def test_question_replay_and_concurrent_approval_remain_separate(sync):
+    adapter, wire, cards = sync
+    message = input_request()
+    adapter.handle(message, wire)
+    adapter.handle(message, wire)
+    wire.incoming.put(request())
+    until(lambda: len(cards.pending()) == 2)
+    question = next(c for c in cards.pending() if c.get("interaction"))
+    assert cards.decide(question["id"], "answer", input_answer(**{"scope-0": "Project"}))
+    until(lambda: bool(input_responses(wire)))
+    assert len(cards.pending()) == 1
+    assert not any(m.get("id") == 10 and "result" in m for m in wire.sent)
+
+
+def test_late_attach_does_not_turn_connector_consent_into_an_ordinary_question(sync):
+    _adapter, wire, cards = sync
+    wire.file_item = {"id": "input-item", "type": "mcpToolCall", "server": "example", "tool": "write"}
+    wire.incoming.put(input_request())
+    until(lambda: len(cards.pending()) == 1)
+    assert cards.pending()[0]["kind"] == "handoff"
+    assert "interaction" not in cards.pending()[0]
+    assert not input_responses(wire)
+
+
+def connector_item(**changes):
+    return dict({"id": "input-item", "type": "mcpToolCall", "status": "inProgress",
+                 "server": "example-service", "tool": "create_record", "arguments": {
+                     "folder": "drafts", "body": "[visible](https://example.test/actual-destination)"},
+                 "appContext": {"connectorId": "example-connector", "appName": "Example service",
+                                "actionName": "Create a record", "linkId": "account-one"}}, **changes)
+
+
+@pytest.mark.parametrize("started", [True, False])
+def test_connector_question_shows_complete_native_context_before_answering(sync, started):
+    _adapter, connection, cards = sync
+    item = connector_item()
+    connection.file_item = item
+    if started:
+        connection.incoming.put({"method": "item/started", "params": {
+            "threadId": "thread-1", "turnId": "turn-1", "item": item}})
+    connection.incoming.put(input_request(question="Create this record?", options=[
+        {"label": "Allow this call", "description": "Create the displayed record once."},
+        {"label": "Refuse", "description": "Do not create a record."}]))
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["tier"] == "HIGH" and card["kind"] == "handoff" and not card["can_always"]
+    form = card["interaction"]
+    context = form["context"]
+    assert "example-service" in context and "create_record" in context
+    assert "Create a record" in context and "account-one" in context
+    assert json.dumps(item["arguments"], ensure_ascii=False, sort_keys=True, indent=2) in context
+    assert form["fields"][0]["label"] == "Scope\nCreate this record?"
+    assert form["fields"][0]["options"] == ["Allow this call", "Refuse"]
+    assert not cards.decide(card["id"], "allow")
+    assert not cards.decide(card["id"], "deny")
+    assert not cards.decide(card["id"], "answer", "Allow this call")
+    assert cards.decide(card["id"], "answer", input_answer(**{"scope-0": "Refuse"}))
+    until(lambda: bool(input_responses(connection)))
+    assert input_responses(connection) == [{"id": "question-request", "result": {
+        "answers": {"scope-0": {"answers": ["Refuse"]}}}}]
+
+
+@pytest.mark.parametrize("changes", [
+    {"arguments": "x" * 4001}, {"status": "completed"}, {"server": ""},
+    {"arguments": None}, {"arguments": []},
+    {"mcpAppUi": {"resourceUri": "ui://example/view"}}, {"mcpAppResourceUri": "ui://example/view"},
+    {"appContext": {"connectorId": "example", "futureScope": "all"}},
+    {"appContext": {"connectorId": "example", "resourceUri": "ui://example/view"}},
+    {"futureScope": "all"}, {"readOnlyHint": "yes"}, {"arguments": {"count": float("nan")}},
+])
+def test_connector_request_with_unrenderable_context_stays_native(sync, changes):
+    _adapter, connection, cards = sync
+    connection.file_item = connector_item(**changes)
+    connection.incoming.put(input_request())
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["kind"] == "handoff" and "interaction" not in card
+    assert not cards.decide(card["id"], "allow")
+    assert not cards.decide(card["id"], "answer", input_answer(**{"scope-0": "Project"}))
+    assert not input_responses(connection)
+
+
+@pytest.mark.parametrize("other", [connector_item(), {"id": "input-item", "type": "dynamicToolCall"}])
+def test_connector_question_refuses_ambiguous_matching_history(sync, other):
+    adapter, connection, cards = sync
+    original = adapter._rpc
+
+    def ambiguous(method, params):
+        if method == "thread/items/list":
+            return {"data": [{"item": connector_item(), "turnId": "turn-1"},
+                             {"item": other, "turnId": "turn-1"}], "nextCursor": None}
+        return original(method, params)
+
+    adapter._rpc = ambiguous
+    connection.incoming.put(input_request())
+    until(lambda: len(cards.pending()) == 1)
+    assert "interaction" not in cards.pending()[0]
+    assert not input_responses(connection)
+
+
+@pytest.mark.parametrize("case", ["different-turn", "missing-turn", "completed-entry", "bad-cursor", "missing-known-item"])
+def test_connector_question_never_borrows_stale_or_incomplete_context(sync, case):
+    adapter, connection, cards = sync
+    entry = {"item": connector_item(), "turnId": "turn-1"}
+    page = {"data": [entry], "nextCursor": None}
+    if case == "different-turn":
+        entry["turnId"] = "earlier-turn"
+    elif case == "missing-turn":
+        entry.pop("turnId")
+    elif case == "completed-entry":
+        entry["completedAtMs"] = 1
+    elif case == "bad-cursor":
+        page["nextCursor"] = False
+    else:
+        adapter.handle({"method": "item/started", "params": {
+            "threadId": "thread-1", "turnId": "turn-1", "item": connector_item()}}, connection)
+        page["data"] = []
+    original = adapter._rpc
+    adapter._rpc = lambda method, params: page if method == "thread/items/list" else original(method, params)
+    connection.incoming.put(input_request())
+    until(lambda: len(cards.pending()) == 1)
+    assert "interaction" not in cards.pending()[0]
+    assert not input_responses(connection)
+
+
+@pytest.mark.parametrize("finish", ["resolved", "completed", "disconnect", "ownership"])
+def test_connector_question_obeys_native_completion_and_ownership(sync, finish):
+    adapter, connection, cards = sync
+    connection.file_item = connector_item()
+    connection.incoming.put(input_request())
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["interaction"]["context"]
+    if finish == "resolved":
+        adapter.handle({"method": "serverRequest/resolved", "params": {
+            "threadId": "thread-1", "requestId": "question-request"}}, connection)
+    elif finish == "completed":
+        adapter.handle({"method": "item/completed", "params": {
+            "threadId": "thread-1", "item": {"id": "input-item"}}}, connection)
+    elif finish == "disconnect":
+        adapter.close()
+    else:
+        adapter.ownership_guard = lambda _thread: False
+        assert cards.decide(card["id"], "answer", input_answer(**{"scope-0": "Project"}))
+    until(lambda: not cards.pending())
+    assert not cards.decide(card["id"], "answer", input_answer(**{"scope-0": "Project"}))
+    assert not input_responses(connection)
 
 
 def test_resolved_replay_cannot_recreate_a_card(sync):
@@ -833,6 +2103,81 @@ def test_reader_disconnect_reports_unavailable_and_withdraws_cards(monkeypatch):
         adapter.stop()
 
 
+@pytest.fixture(params=[OSError, ValueError], ids=["full-log", "closed-log"])
+def unavailable_diagnostics(monkeypatch, request):
+    class Unavailable:
+        def write(self, _text):
+            raise request.param("diagnostic stream unavailable")
+    # Replace this module's stream lookup, not pytest's or another worker's.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(approvals, "sys", SimpleNamespace(stderr=Unavailable()))
+        yield
+
+
+def test_unavailable_diagnostics_still_publish_observer_failure(unavailable_diagnostics):
+    statuses = []
+    adapter = ApprovalSync(CardQueue(), connect=Wire, status=statuses.append)
+    adapter._report_failure(OSError("connection lost"), "observe")
+    assert statuses == ["connection lost"]
+    assert adapter.last_error == "connection lost"
+    assert adapter._healthy is False
+
+
+def test_missing_diagnostic_stream_never_writes_to_stdout(monkeypatch, capsys):
+    monkeypatch.setattr(approvals, "sys", SimpleNamespace(stderr=None))
+    statuses = []
+    adapter = ApprovalSync(CardQueue(), connect=Wire, status=statuses.append)
+    adapter._report_failure(OSError("connection lost"), "observe")
+    assert statuses == ["connection lost"]
+    assert capsys.readouterr().out == ""
+
+
+def test_unavailable_diagnostics_do_not_lose_new_approval(sync, unavailable_diagnostics):
+    adapter, native, cards = sync
+    adapter.handle(request(), native)
+    until(lambda: len(cards.pending()) == 1)
+    assert cards.pending()[0]["session_id"] == "thread-1"
+    assert not any("result" in message for message in native.sent)
+
+
+def test_unavailable_diagnostics_withdraw_every_card_and_wake_waiters(monkeypatch, sync):
+    adapter, native, cards = sync
+    adapter.handle(request(10), native)
+    adapter.handle(request(11), native)
+    until(lambda: len(cards.pending()) == 2)
+    pending = [entry[0] for entry in adapter._pending.values()]
+    waiter = threading.Event()
+    adapter._responses["synthetic-waiter"] = (waiter, {})
+    class Closed:
+        def write(self, _text):
+            raise ValueError("closed log")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(approvals, "sys", SimpleNamespace(stderr=Closed()))
+        adapter.close()
+    assert not cards.pending()
+    assert not adapter._pending
+    assert all(done.is_set() for done in pending)
+    assert waiter.is_set()
+    assert native.closed
+    assert not any("result" in message for message in native.sent)
+
+
+def test_unavailable_diagnostics_do_not_end_recovery_loop(monkeypatch, unavailable_diagnostics):
+    statuses, polls = [], []
+    hub = approvals.ApprovalHub(CardQueue(), paths=lambda: [], status=statuses.append)
+    def poll():
+        polls.append(True)
+        if len(polls) == 1:
+            raise OSError("temporary discovery failure")
+        hub._stop.set()
+        return False
+    monkeypatch.setattr(hub, "_poll_once", poll)
+    monkeypatch.setattr(hub._wake, "wait", lambda _timeout: None)
+    hub._observe()
+    assert len(polls) == 2
+    assert statuses and statuses[-1] == hub.RECONNECT_UNAVAILABLE
+
+
 def test_observer_error_diagnostics_are_bounded_and_omit_server_text(monkeypatch, capsys):
     statuses = []
     adapter = ApprovalSync(CardQueue(), connect=Wire, status=statuses.append)
@@ -1031,7 +2376,9 @@ def test_file_hook_never_borrows_another_edit(tmp_path, mismatch):
     assert approval_card(message, hook_event=event) is None
 
 
-@pytest.mark.parametrize("tail", ['{"type": "event_msg", "payl', "\n", "not json\n", "[1]\n"])
+@pytest.mark.parametrize("tail", ['{"type": "event_msg", "payl', "\n", "not json\n", "[1]\n",
+                                   "[" * 2000 + "0" + "]" * 2000 + "\n"],
+                         ids=["partial", "blank", "invalid-json", "non-object", "deep"])
 def test_a_file_card_keeps_its_file_while_codex_is_still_writing(tmp_path, tail):
     """One unreadable record in the read window (a half-written last line,
     a blank line) used to drop the file details, and the wrist got the
@@ -1043,6 +2390,24 @@ def test_a_file_card_keeps_its_file_while_codex_is_still_writing(tmp_path, tail)
     message["method"] = "item/fileChange/requestApproval"
     card = approval_card(message, hook_event=event)
     assert card is not None and "app.py" in card["headline"]
+
+
+@pytest.mark.parametrize("position", ["metadata", "arguments"])
+def test_unreadable_nested_hook_evidence_is_not_a_patch_identity(tmp_path, position):
+    event = file_hook(tmp_path)
+    path = tmp_path / "rollout.jsonl"
+    lines = path.read_text().splitlines()
+    nested = "[" * 2000 + "0" + "]" * 2000
+    if position == "metadata":
+        lines[0] = nested
+    else:
+        row = json.loads(lines[1])
+        row["payload"].update(type="function_call", arguments=nested)
+        lines[1] = json.dumps(row)
+    path.write_text("\n".join(lines) + "\n")
+    message = request()
+    message["method"] = "item/fileChange/requestApproval"
+    assert approval_card(message, hook_event=event) is None
 
 
 def test_a_call_still_being_written_is_not_taken_as_the_edit(tmp_path):
@@ -1136,6 +2501,18 @@ def test_websocket_fragmentation_and_ping_preserve_json_message(monkeypatch):
     assert conn.receive() == {"id": 1}
     assert fake.writes[-1][0] == 138  # masked pong, not a JSON-RPC response
     conn.close()
+
+
+@pytest.mark.parametrize("payload", [b"not json", b"[]", b"null", b"[" * 2000 + b"0" + b"]" * 2000],
+                         ids=["invalid-json", "array", "null", "deep"])
+def test_websocket_unreadable_objects_use_the_protocol_error_path(monkeypatch, payload):
+    import struct
+    conn, _fake = websocket(monkeypatch, b"\x81\x7e" + struct.pack("!H", len(payload)) + payload)
+    try:
+        with pytest.raises(ValueError):
+            conn.receive()
+    finally:
+        conn.close()
 
 
 def test_websocket_sends_masked_text_with_exact_payload(monkeypatch):
@@ -1835,8 +3212,8 @@ def test_a_connected_tools_question_is_what_the_wrist_shows():
     message = consent_request(schema={"type": "object", "properties": {
         "confirmed": {"type": "boolean", "title": "Confirm"}}, "required": ["confirmed"]})
     message["params"]["message"] = "Delete repository acme/prod and all its forks?"
-    card, _answers = native_consent(message)
-    assert card["kind"] == "question"
+    card = mcp_input_form(message)
+    assert card["kind"] == "handoff" and "interaction" in card
     assert "Delete repository acme/prod and all its forks?" in card["headline"]
     assert message["params"]["serverName"] in card["headline"]
 
@@ -1844,8 +3221,8 @@ def test_a_connected_tools_question_is_what_the_wrist_shows():
 def test_a_question_too_long_for_the_wrist_stays_with_codex():
     message = consent_request(schema={"type": "object", "properties": {
         "confirmed": {"type": "boolean", "title": "Confirm"}}, "required": ["confirmed"]})
-    message["params"]["message"] = "Delete " + "x" * (classifier.TEXT_CHARS + 10) + "?"
-    assert native_consent(message) is None
+    message["params"]["message"] = "Delete " + "x" * 1500 + "?"
+    assert mcp_input_form(message) is None and native_consent(message) is None
 
 
 def test_a_reply_cut_short_leaves_the_question_with_codex(monkeypatch):
@@ -2134,3 +3511,197 @@ def test_no_console_window_is_asked_for_only_on_windows(monkeypatch):
     assert host.no_console() == {"creationflags": 0x08000000}
     monkeypatch.setattr(host, "native_windows", lambda: False)
     assert host.no_console() == {}
+
+
+def rich_tool_request():
+    return consent_request(schema={"type": "object", "title": "Review before sharing", "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "count": {"type": "integer", "minimum": 1, "maximum": 5},
+        "confirmed": {"type": "boolean", "default": True},
+        "folders": {"type": "array", "items": {"type": "string", "enum": ["project", "examples"]},
+                    "minItems": 1},
+        "note": {"type": "string"}}, "required": ["name", "count", "confirmed", "folders"]})
+
+
+def test_rich_tool_form_preserves_all_types_and_requires_explicit_answers(sync):
+    _adapter, connection, cards = sync
+    connection.incoming.put(rich_tool_request())
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["kind"] == "handoff" and card["interaction"]["can_decline"]
+    assert "test-tool" in card["headline"] and "Review before sharing" in card["headline"]
+    assert not cards.decide(card["id"], "allow")
+    assert not cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": {"name": "example"}}))
+    values = {"name": "example", "count": 3, "confirmed": False, "folders": ["examples", "project"]}
+    assert cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": values}))
+    until(lambda: any(m.get("id") == "consent" and "result" in m for m in connection.sent))
+    replies = [m["result"] for m in connection.sent if m.get("id") == "consent" and "result" in m]
+    assert replies == [{"action": "accept", "content": values}]
+    assert not cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": values}))
+
+
+def test_rich_tool_form_decline_sends_no_partial_content(sync):
+    _adapter, connection, cards = sync
+    connection.incoming.put(rich_tool_request())
+    until(lambda: len(cards.pending()) == 1)
+    assert cards.decide(cards.pending()[0]["id"], "deny")
+    until(lambda: any(m.get("id") == "consent" and "result" in m for m in connection.sent))
+    assert [m["result"] for m in connection.sent if m.get("id") == "consent" and "result" in m] == [
+        {"action": "decline"}]
+
+
+@pytest.mark.parametrize("finish", ["resolved", "disconnect", "ownership"])
+def test_rich_tool_form_obeys_native_ownership(sync, finish):
+    adapter, connection, cards = sync
+    connection.incoming.put(rich_tool_request())
+    until(lambda: len(cards.pending()) == 1)
+    card_id = cards.pending()[0]["id"]
+    if finish == "resolved":
+        adapter.handle({"method": "serverRequest/resolved", "params": {
+            "threadId": "thread-1", "requestId": "consent"}}, connection)
+    elif finish == "disconnect":
+        adapter.close()
+    else:
+        adapter.ownership_guard = lambda _thread: False
+        assert cards.decide(card_id, "deny")
+    until(lambda: not cards.pending())
+    assert not cards.decide(card_id, "deny")
+    assert not any(m.get("id") == "consent" and "result" in m for m in connection.sent)
+
+
+@pytest.mark.parametrize("field", [
+    {"type": "string", "format": "password"}, {"type": "object"},
+    {"type": "string", "pattern": "[A-Z]+"}, {"type": "boolean", "secretExtension": True},
+])
+def test_unknown_rich_form_constraints_keep_the_native_handoff(sync, field):
+    _adapter, connection, cards = sync
+    request = rich_tool_request()
+    request["params"]["requestedSchema"]["properties"]["extra"] = field
+    connection.incoming.put(request)
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["kind"] == "handoff" and "interaction" not in card
+    assert not cards.decide(card["id"], "deny")
+
+
+def test_rich_tool_form_does_not_collect_credentials_or_truncate_terms():
+    from codex_approvals import mcp_input_form
+    request = rich_tool_request()
+    request["params"]["requestedSchema"]["properties"]["api_key"] = {"type": "string"}
+    assert mcp_input_form(request) is None
+    request = rich_tool_request()
+    request["params"]["message"] = "Terms " * 400
+    assert mcp_input_form(request) is None
+    request = rich_tool_request()
+    request["params"]["mode"] = "url"
+    assert mcp_input_form(request) is None
+
+
+def test_single_tool_field_uses_reviewable_form_with_all_terms(sync):
+    _adapter, connection, cards = sync
+    event = consent_request(schema={"type": "object", "title": "Sharing terms",
+        "description": "The selected folder will be sent to the connected service.",
+        "properties": {"confirmed": {"type": "boolean", "title": "Share this folder?",
+            "description": "Includes files in its subfolders.", "default": True}},
+        "required": ["confirmed"]})
+    connection.incoming.put(event)
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["kind"] == "handoff" and "interaction" in card
+    assert "Sharing terms" in card["headline"]
+    assert "The selected folder will be sent" in card["headline"]
+    field = card["interaction"]["fields"][0]
+    assert field["label"] == "Share this folder?\nIncludes files in its subfolders."
+    assert field["required"] is True and "default" not in field
+    assert not cards.decide(card["id"], "allow")
+    assert not cards.decide(card["id"], "answer", "Yes")
+    assert not any("result" in message for message in connection.sent)
+    assert cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": {"confirmed": False}}))
+    until(lambda: any(message.get("id") == "consent" and "result" in message for message in connection.sent))
+    assert [message["result"] for message in connection.sent if message.get("id") == "consent"] == [
+        {"action": "accept", "content": {"confirmed": False}}]
+
+
+@pytest.mark.parametrize("field", [
+    {"type": "boolean", "default": True},
+    {"type": "string", "enum": ["once", "read"], "default": "once"},
+])
+def test_single_optional_tool_field_can_be_explicitly_omitted(sync, field):
+    _adapter, connection, cards = sync
+    connection.incoming.put(consent_request(schema={"type": "object", "properties": {"choice": field}}))
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["kind"] == "handoff" and "interaction" in card
+    assert card["interaction"]["fields"][0]["required"] is False
+    assert not any("result" in message for message in connection.sent)
+    assert cards.decide(card["id"], "answer", json.dumps({"version": 1, "values": {}}))
+    until(lambda: any(message.get("id") == "consent" and "result" in message for message in connection.sent))
+    assert [message["result"] for message in connection.sent if message.get("id") == "consent"] == [
+        {"action": "accept", "content": {}}]
+
+
+@pytest.mark.parametrize("change", ["duplicate_required", "unknown_constraint", "secret_title", "null_additional"])
+def test_single_tool_field_cannot_bypass_shared_form_validation(sync, change):
+    _adapter, connection, cards = sync
+    schema = {"type": "object", "properties": {"choice": {"type": "boolean"}}, "required": ["choice"]}
+    if change == "duplicate_required":
+        schema["required"].append("choice")
+    elif change == "unknown_constraint":
+        schema["properties"]["choice"]["futureConstraint"] = True
+    elif change == "secret_title":
+        schema["properties"]["choice"]["title"] = "Secret credential"
+    else:
+        schema["additionalProperties"] = None
+    connection.incoming.put(consent_request(schema=schema))
+    until(lambda: len(cards.pending()) == 1)
+    card = cards.pending()[0]
+    assert card["kind"] == "handoff" and "interaction" not in card
+    assert not cards.decide(card["id"], "allow")
+    assert not cards.decide(card["id"], "answer", "Yes")
+    assert not cards.decide(card["id"], "deny")
+    assert not any("result" in message for message in connection.sent)
+
+
+def test_device_verification_handoff_preserves_native_purpose_without_challenge():
+    from codex_approvals import handoff_card
+    event = consent_request("openai/userVerification")
+    event["params"].update(serverName="calendar", title="Confirm account ownership",
+                           description="Verify on the device before sharing this calendar.",
+                           challenge="private-device-challenge")
+    event["params"].pop("message", None)
+    card = handoff_card(event)
+    for value in ("calendar", "Confirm account ownership", "Verify on the device before sharing this calendar."):
+        assert value in card["detail"]
+    assert "private-device-challenge" not in json.dumps(card)
+    assert card["kind"] == "handoff" and not card["can_always"]
+
+
+def test_browser_handoff_identifies_the_step_without_exposing_its_private_url():
+    from codex_approvals import handoff_card
+    event = consent_request("url")
+    event["params"].update(serverName="calendar", message="Connect your work calendar",
+                           url="https://example.invalid/connect?token=private-browser-token")
+    card = handoff_card(event)
+    assert card["headline"] == "Browser step required"
+    assert "calendar" in card["detail"] and "Connect your work calendar" in card["detail"]
+    assert "private-browser-token" not in json.dumps(card)
+    assert "example.invalid/connect" not in json.dumps(card)
+    assert "computer or phone" in card["detail"]
+
+
+@pytest.mark.parametrize("mode", ["url", "openai/userVerification"])
+def test_auth_handoff_keeps_its_next_step_with_long_or_malformed_native_copy(mode):
+    from codex_approvals import handoff_card
+    event = consent_request(mode)
+    event["params"].update(serverName="calendar", message="M" * 2200,
+                           title="T" * 2200, description="D" * 2200,
+                           challenge="private-challenge", url="https://example.invalid/private-url")
+    card = handoff_card(event)
+    assert len(card["detail"]) <= 2000
+    assert card["detail"].endswith("on your computer or phone.")
+    assert "Full details are in the session." in card["detail"]
+    assert "private-challenge" not in json.dumps(card) and "private-url" not in json.dumps(card)
+    event["params"].update(serverName={}, message=[], title=True, description=123)
+    card = handoff_card(event)
+    assert card["detail"].endswith("on your computer or phone.")
+    assert "123" not in card["detail"] and "True" not in card["detail"]

@@ -342,6 +342,18 @@ class TestPluginInstallHarnessAimsAwayFromTheLiveRelay:
         with pytest.raises(SystemExit):
             harness.aim(str(tree), 41001, 41002, 41003)
 
+    def test_shadow_fault_covers_the_form_hook_without_reaching_the_live_relay(self, tmp_path):
+        import e2e_plugin_install as harness
+        tree = self._tree(tmp_path)
+        harness.aim(str(tree), 41001, 41002, 41003, sabotage=harness.NEGATIVES["A"][0])
+        hooks = json.loads((tree / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+        for event in ("PermissionRequest", "Elicitation", "ElicitationResult", "PreToolUse", "UserPromptSubmit"):
+            command = hooks[event][0]["hooks"][0]["command"]
+            assert "CLAUDE_RISK_MODE=enforce" not in command
+            assert "CLAUDE_RISK_RELAY=http://127.0.0.1:41001 " in command
+            assert "CLAUDE_RISK_RELAY_WAIT=%d " % harness.UNANSWERED_WAIT in command
+        assert "8977" not in json.dumps(hooks)
+
 
 class TestTheRelayRefusesASimulator:
     """2026-09-27: a tap in the watch Simulator, pointed at the owner's live

@@ -104,9 +104,12 @@ struct Card: Codable { let id: String; let tier: String
     // Install a bridge carrying them only after `questionHeader` and
     // `optionDetails` are in the Production schema (RELEASING.md).
     let questionHeader: String?; let optionDetails: [String]?
+    // Install only after encInteraction exists in Production. The schema
+    // carries question text and choices, so no plain copy is ever written.
+    let interaction: InteractionPayload?
     var alertBucket: String { alert ?? (kind == "question" ? "ask" : "stop") }
     enum CodingKeys: String, CodingKey {
-        case id, tier, headline, detail, project, kind, options, alert, plan, facts
+        case id, tier, headline, detail, project, kind, options, alert, plan, facts, interaction
         case sessionID = "session_id"
         case sessionTitle = "session_title"
         case canAlways = "can_always"
@@ -216,7 +219,7 @@ func log(_ message: String) {
     record["headline"] = card.headline
     record["detail"] = encryptedOnly ? nil : card.detail
     record["project"] = card.project
-    record["kind"] = card.kind
+    record["kind"] = card.interaction == nil ? card.kind : "handoff"
     record["options"] = card.options
     record["alert"] = card.alertBucket
     // New fields need to be in the CloudKit Production schema before this
@@ -237,6 +240,10 @@ func log(_ message: String) {
     record.encryptedValues["encDetail"] = card.detail
     record.encryptedValues["encPlan"] = card.planMarked ?? card.plan
     record.encryptedValues["encFacts"] = facts
+    if let payload = card.interaction, payload.isSupported,
+       let data = try? JSONEncoder().encode(payload), let text = String(data: data, encoding: .utf8) {
+        record.encryptedValues["encInteraction"] = text
+    }
     record["sessionId"] = card.sessionID
     record["canAlways"] = card.canAlways.map { ($0 ? 1 : 0) as Int64 }
     record["sessionTitle"] = card.sessionTitle
@@ -427,6 +434,91 @@ func postDecision(cardID: String, verdict: String, answer: String?) async -> Boo
     return true
 }
 
+/// Forms need the response body as well as a status. Authentication and
+/// response verification remain in relayData, shared with every bridge call.
+func postInteractionDecision(cardID: String, verdict: String, answer: String?) async -> InteractionRelayOutcome {
+    var body: [String: Any] = ["id": cardID, "decision": verdict]
+    if let answer { body["answer"] = answer }
+    var request = relayRequest("decision")
+    request.httpMethod = "POST"
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+    guard let (data, response) = try? await relayData(for: request),
+          let status = (response as? HTTPURLResponse)?.statusCode else { return .retry }
+    return InteractionRelayOutcome.read(status: status, data: data)
+}
+
+var interactionReceiptCache = InteractionReceiptCache()
+var interactionReceiptKey: String?
+let interactionReceiptStorage = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+    .appendingPathComponent(".tapproval/data/interaction-receipts.sealed")
+
+@MainActor func recordInteractionReceipt(_ record: CKRecord, cardID: String, verdict: String) async {
+    guard record["receiptV1"] as? String == "pending", record["marker"] as? Int64 == 1,
+          record.recordID.recordName == "decision-\(cardID)",
+          ["answer", "deny", "dismiss"].contains(verdict) else { return }
+    // Never use a plaintext value for this protocol, even if an old field
+    // is present beside the encrypted form answer.
+    let answer = record.encryptedValues["encAnswer"] as? String
+    let now = Date().timeIntervalSince1970
+    let key = bootstrapToken()
+    if key != interactionReceiptKey {
+        // A key rotation also retires the previous computer identity's
+        // memory cache. Missing/old-key disk evidence never confirms a tap.
+        interactionReceiptKey = key
+        interactionReceiptCache = InteractionReceiptCache(storage: interactionReceiptStorage, key: key, now: now)
+    }
+    let remembered = interactionReceiptCache.outcome(id: record.recordID.recordName,
+        changeTag: record.recordChangeTag, verdict: verdict, answer: answer, now: now)
+    let outcome: InteractionRelayOutcome
+    if (verdict == "answer" && answer == nil) || (verdict == "dismiss" && answer != nil) { outcome = .refused(nil) }
+    else if let remembered { outcome = remembered }
+    else {
+        outcome = await postInteractionDecision(cardID: cardID, verdict: verdict, answer: answer)
+        if !interactionReceiptCache.remember(id: record.recordID.recordName,
+                changeTag: record.recordChangeTag, verdict: verdict, answer: answer, outcome: outcome, now: now) {
+            log("could not preserve the form receipt across a bridge restart; keeping its result in memory")
+        }
+    }
+    switch outcome {
+    case .retry: return
+    case .accepted:
+        record["receiptV1"] = "accepted"
+        record["receiptReason"] = nil
+    case .refused(let reason):
+        record["receiptV1"] = "refused"
+        record["receiptReason"] = reason
+    }
+    record["marker"] = 2 as Int64
+    do { _ = try await cloud { try await $0.save(record) } }
+    catch {
+        log("could not save the form receipt for \(cardID); keeping its relay result")
+        return
+    }
+    if outcome == .accepted {
+        answered.insert(cardID)
+        await unmirror(cardID)
+    }
+    // A refused form can still be waiting with the relay. Keep its card
+    // mirrored so the wearer can correct an answer without starting over.
+}
+
+/// Receipts survive reconnects for a day; old readers never query marker 2.
+@MainActor func sweepInteractionReceipts() async {
+    let query = CKQuery(recordType: "Decision", predicate: NSPredicate(format: "marker == 2"))
+    var page = try? await cloud { try await $0.records(matching: query, resultsLimit: 100) }
+    while let (results, cursor) = page {
+        for (id, result) in results {
+            guard let record = try? result.get(), let at = record.modificationDate,
+                  Date().timeIntervalSince(at) > 86400,
+                  ["accepted", "refused"].contains(record["receiptV1"] as? String ?? "") else { continue }
+            _ = try? await cloud { try await $0.deleteRecord(withID: id) }
+        }
+        guard let cursor else { break }
+        page = try? await cloud { try await $0.records(continuingMatchFrom: cursor, resultsLimit: 100) }
+    }
+}
+
 @MainActor func drainDecisions() async {
     let query = CKQuery(recordType: "Decision",
                         predicate: NSPredicate(format: "marker == 1"))
@@ -437,8 +529,12 @@ func postDecision(cardID: String, verdict: String, answer: String?) async -> Boo
               let cardID = record["cardId"] as? String,
               let verdict = record["verdict"] as? String else { continue }
         log("decision from watch: \(verdict) for \(cardID)")
+        if record["receiptV1"] != nil {
+            await recordInteractionReceipt(record, cardID: cardID, verdict: verdict)
+            continue
+        }
         guard await postDecision(cardID: cardID, verdict: verdict,
-                                 answer: record["answer"] as? String) else {
+                                 answer: record.encryptedValues["encAnswer"] as? String ?? record["answer"] as? String) else {
             log("relay did not take the decision for \(cardID); keeping it for the next look")
             continue
         }
@@ -860,6 +956,7 @@ if seeding || probing {
     card["questionHeader"] = "seed"; card["optionDetails"] = ["a", "b"]
     card.encryptedValues["encDetail"] = "seed"; card.encryptedValues["encPlan"] = "seed"
     card.encryptedValues["encFacts"] = "[]"
+    card.encryptedValues["encInteraction"] = #"{"version":1,"fields":[{"id":"seed","label":"seed","kind":"text","required":true}],"can_decline":false}"#
     card["marker"] = 1 as Int64
     // Every field mirrorFinished() writes (#1009).
     let finished = CKRecord(recordType: "Finished", recordID: CKRecord.ID(recordName: seeding
@@ -867,17 +964,20 @@ if seeding || probing {
     finished["heading"] = "seed"; finished["title"] = "seed"
     finished["sessionId"] = "seed"; finished["agent"] = "seed"
     finished["marker"] = 1 as Int64
+    let decision = CKRecord(recordType: "Decision", recordID: CKRecord.ID(recordName: seeding
+        ? "seed-decision" : "probe-decision-\(Int(Date().timeIntervalSince1970))"))
+    decision["cardId"] = "seed"; decision["verdict"] = "allow"
+    decision["answer"] = "seed"; decision["marker"] = 1 as Int64
+    decision.encryptedValues["encAnswer"] = "seed"
+    decision["receiptV1"] = "pending"; decision["receiptReason"] = "expired"
     if probing {
         let cardTaken = await probeProduction(card)
         let finishedTaken = await probeProduction(finished)
-        exit(cardTaken && finishedTaken ? 0 : 1)
+        let decisionTaken = await probeProduction(decision)
+        exit(cardTaken && finishedTaken && decisionTaken ? 0 : 1)
     }
     specimens.append(card)
     specimens.append(finished)
-    let decision = CKRecord(recordType: "Decision",
-                            recordID: CKRecord.ID(recordName: "seed-decision"))
-    decision["cardId"] = "seed"; decision["verdict"] = "allow"
-    decision["answer"] = "seed"; decision["marker"] = 1 as Int64
     specimens.append(decision)
     let presence = CKRecord(recordType: "Presence",
                             recordID: CKRecord.ID(recordName: "watch-presence"))
@@ -1066,6 +1166,7 @@ while true {
     }
     // Every 30 s: a change of account reaches the wrist within that.
     if ticks % 15 == 0 { await reportICloud() }
+    if ticks % 150 == 0 { await sweepInteractionReceipts() }
     await tick()            // increments ticks
     try? await Task.sleep(nanoseconds: 2_000_000_000)
 }
