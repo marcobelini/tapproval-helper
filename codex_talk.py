@@ -44,6 +44,13 @@ def _receipt_id(receipt, kind):
     return identity if isinstance(identity, str) and identity.strip() else None
 
 
+def _turn_request(thread_id, cwd, text):
+    """The same wrist input and permission limits on every turn-start path."""
+    return {"threadId": thread_id, "input": [{"type": "text", "text": text}],
+            "sandboxPolicy": dict(POLICY), "approvalPolicy": "on-request",
+            "approvalsReviewer": "user", "runtimeWorkspaceRoots": [cwd]}
+
+
 def message(text, brief=True):
     if text == "/recap":
         text = RECAP
@@ -181,14 +188,16 @@ def interrupt_codex_turn(thread_id):
                               timeout=ARCHIVE_TIMEOUT)
             turns = page.get("data") if isinstance(page, dict) else None
             turn = turns[0] if isinstance(turns, list) and turns else None
-            if not isinstance(turn, dict) or turn.get("status") != "inProgress" or not turn.get("id"):
+            turn_id = turn.get("id") if isinstance(turn, dict) else None
+            if (not isinstance(turn_id, str) or not turn_id.strip()
+                    or turn.get("status") != "inProgress"):
                 return {"ok": False, "reason": "Nothing is running to stop"}
         except RpcRefused:
             return {"ok": False, "reason": "Codex refused to say what is running"}
         except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError):
             return {"ok": False, "reason": "Can't reach Codex on this Mac"}
         try:
-            receipt = client.rpc("turn/interrupt", {"threadId": thread_id, "turnId": turn["id"]},
+            receipt = client.rpc("turn/interrupt", {"threadId": thread_id, "turnId": turn_id},
                                  timeout=ARCHIVE_TIMEOUT)
             if not isinstance(receipt, dict):
                 raise ValueError("invalid interrupt receipt")
@@ -327,10 +336,7 @@ def send(prefix, text, binary, spawn, log, brief=True, connect=None, runner=None
             # One mutation, never retried on a transport failure. The
             # server accepts input into the same thread, including while
             # working; no second transcript or Claude process is created.
-            receipt = client.rpc("turn/start", {"threadId": sid,
-                "input": [{"type": "text", "text": text}],
-                "sandboxPolicy": dict(POLICY), "approvalPolicy": "on-request",
-                "approvalsReviewer": "user", "runtimeWorkspaceRoots": [cwd]})
+            receipt = client.rpc("turn/start", _turn_request(sid, cwd, text))
             if _receipt_id(receipt, "turn") is None:
                 return "Codex returned an invalid receipt; check the session before retrying"
             return "sent"
@@ -360,10 +366,7 @@ def send(prefix, text, binary, spawn, log, brief=True, connect=None, runner=None
             threadId=sid, excludeTurns=True), timeout=START_TIMEOUT)
         if _receipt_id(reopened, "thread") != sid:
             return "Codex returned an invalid resume receipt; check the session before retrying"
-        receipt = client.rpc("turn/start", {"threadId": sid,
-            "input": [{"type": "text", "text": text}], "sandboxPolicy": dict(POLICY),
-            "approvalPolicy": "on-request", "approvalsReviewer": "user",
-            "runtimeWorkspaceRoots": [cwd]}, timeout=START_TIMEOUT)
+        receipt = client.rpc("turn/start", _turn_request(sid, cwd, text), timeout=START_TIMEOUT)
         if _receipt_id(receipt, "turn") is None:
             return "Codex returned an invalid receipt; check the session before retrying"
         return "sent"
@@ -465,8 +468,6 @@ def start(cwd, text, connect=None, binary=None, model=None):
     """
     client = _shared_client(binary=binary, connect=connect)
     try:
-        limits = {"approvalPolicy": "on-request", "approvalsReviewer": "user",
-                  "runtimeWorkspaceRoots": [cwd]}
         opening = dict(_thread_defaults(cwd), cwd=cwd)
         if model is not None:
             opening["model"] = model
@@ -474,9 +475,7 @@ def start(cwd, text, connect=None, binary=None, model=None):
         sid = _receipt_id(thread, "thread")
         if sid is None:
             raise ValueError("Codex returned an invalid receipt")
-        receipt = client.rpc("turn/start", dict(limits, threadId=sid,
-            input=[{"type": "text", "text": text}], sandboxPolicy=dict(POLICY)),
-            timeout=START_TIMEOUT)
+        receipt = client.rpc("turn/start", _turn_request(sid, cwd, text), timeout=START_TIMEOUT)
         if _receipt_id(receipt, "turn") is None:
             raise ValueError("Codex returned an invalid receipt")
         return sid
