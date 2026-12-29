@@ -14,13 +14,16 @@ import inspect
 import json
 import os
 import socket
+import sqlite3
 import struct
 import sys
 import threading
 import time
+import uuid
 from collections import OrderedDict
 
 import tapproval_host as _host
+import tapproval_wire as wire
 
 
 MAX_MESSAGE = 2 * 1024 * 1024
@@ -33,6 +36,294 @@ APPROVAL_METHODS = {
     "item/permissions/requestApproval",
     "mcpServer/elicitation/request",
 }
+USER_INPUT_METHOD = "item/tool/requestUserInput"
+ASYNC_REPLY_TAG = "send_user_message_question_reply"
+
+
+def async_question_form(thread_id, item, remaining=None, cwd=None):
+    """The native asynchronous message is a form, never a permission grant.
+
+    Observed in the installed native client on 2026-12-27. Its title is
+    the question, options are suggestions, and free text is always allowed.
+    Unknown fields or lost context require the native UI, not a smaller form.
+    """
+    allowed = {"type", "id", "text", "phase", "delivery", "questions", "moderation",
+               "memoryCitation", "fileEnvironment", "startedAtMs", "completedAtMs"}
+    if (not isinstance(item, dict) or set(item) - allowed
+            or item.get("type") != "agentMessage" or item.get("delivery") != "async"
+            or not isinstance(item.get("id"), str) or not 1 <= len(item["id"]) <= 256
+            or not isinstance(item.get("text"), str)
+            or item.get("phase") not in (None, "commentary", "final_answer")
+            or any(item.get(name) is not None and (type(item[name]) is not int or item[name] < 0)
+                   for name in ("startedAtMs", "completedAtMs"))
+            or item.get("moderation") is not None or item.get("memoryCitation") is not None
+            or item.get("fileEnvironment") is not None):
+        return None
+    questions = item.get("questions")
+    if not isinstance(questions, list) or not 1 <= len(questions) <= 32:
+        return None
+    fields, canonical = [], []
+    for index, question in enumerate(questions):
+        if (not isinstance(question, dict) or set(question) - {"title", "options"}
+                or not isinstance(question.get("title"), str) or not question["title"].strip()):
+            return None
+        options = question.get("options")
+        if options is not None and (not isinstance(options, list)
+                or not all(isinstance(option, str) and option for option in options)):
+            return None
+        field = {"id": "question_%d" % index, "label": question["title"], "kind": "text",
+                 "required": True, "min_length": 1, "max_length": wire.ANSWER_CHARS}
+        if options:
+            field.update(kind="single", options=list(options), allow_other=True)
+        fields.append(field)
+        canonical.append(question["title"] + "".join("\n- " + option for option in options or []))
+    # Validate the whole original form before taking a remaining subset.
+    context = None if item["text"] == "\n\n".join(canonical) else item["text"] or None
+    if wire.interaction_schema(fields, context=context) is None:
+        return None
+    if remaining is not None:
+        if (not isinstance(remaining, (set, frozenset)) or not remaining
+                or any(type(index) is not int or not 0 <= index < len(fields) for index in remaining)):
+            return None
+        fields = [field for index, field in enumerate(fields) if index in remaining]
+    schema = wire.interaction_schema(fields, context=context)
+    return {"agent": "codex", "kind": "handoff", "tier": "MEDIUM", "can_always": False,
+            "session_id": thread_id, "project": _project({"cwd": cwd}),
+            "headline": "Your agent has a question", "interaction": schema,
+            "detail": "Review and send your answers, or continue on your computer or iPhone."}
+
+
+def _unique_json_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate native reply field")
+        result[key] = value
+    return result
+
+
+def async_question_replies(item):
+    """Only exact native user-message envelopes resolve question identities.
+
+    Prose, quoted assistant text, malformed JSON and mixed attachments do
+    not become an answer. The full envelope validates before any part does.
+    """
+    if not isinstance(item, dict) or item.get("type") != "userMessage":
+        return []
+    content = item.get("content")
+    if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
+            or content[0].get("type") != "text" or not isinstance(content[0].get("text"), str)):
+        return []
+    text = content[0]["text"].strip()
+    start, end = "<" + ASYNC_REPLY_TAG + ">", "</" + ASYNC_REPLY_TAG + ">"
+    if not text.startswith(start) or not text.endswith(end):
+        return []
+    try:
+        replies = json.loads(text[len(start):-len(end)], object_pairs_hook=_unique_json_pairs)
+        if isinstance(replies, dict):
+            replies = [replies]
+        if not isinstance(replies, list) or not 1 <= len(replies) <= 32:
+            return []
+        seen, result = set(), []
+        for reply in replies:
+            if (not isinstance(reply, dict) or set(reply) != {"questionItemId", "question", "answer"}
+                    or not all(isinstance(value, str) for value in reply.values())):
+                return []
+            identity = json.loads(reply["questionItemId"])
+            if (not isinstance(identity, list) or len(identity) != 3
+                    or identity[0] != "request_user_input_async"
+                    or not isinstance(identity[1], str) or not identity[1]
+                    or type(identity[2]) is not int or identity[2] < 0):
+                return []
+            key = (identity[1], identity[2])
+            if key in seen:
+                return []
+            seen.add(key)
+            result.append((identity[1], identity[2], reply["question"], reply["answer"]))
+        return result
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return []
+
+
+def async_question_reply(item, form, answer):
+    values = wire.interaction_values(form["interaction"], answer)
+    replies = []
+    for field in form["interaction"]["fields"]:
+        index = int(field["id"].removeprefix("question_"))
+        replies.append({"questionItemId": json.dumps(
+            ["request_user_input_async", item["id"], index], separators=(",", ":"), ensure_ascii=False),
+            "question": item["questions"][index]["title"], "answer": values[field["id"]]})
+    return ("<" + ASYNC_REPLY_TAG + ">\n" + json.dumps(replies, ensure_ascii=False, separators=(",", ":"))
+            + "\n</" + ASYNC_REPLY_TAG + ">")
+
+
+class AsyncAnswerAttempts:
+    """Claim every question before a send; no retry after an uncertain write.
+
+    Native clientUserMessageId is NOT idempotent (observed 2026-12-27).
+    Hashes alone persist: no questions, answers, tokens or local paths.
+    Claims deliberately do not expire or turn into permission grants.
+    """
+
+    # Opening and closing a second descriptor can release this process's
+    # SQLite file locks. Keep file setup and database use together across
+    # every instance; SQLite still arbitrates separate helper processes.
+    _file_lock = threading.RLock()
+
+    def __init__(self, path):
+        self.path = os.fspath(path)
+
+    @staticmethod
+    def keys(thread_id, item_id, indices):
+        return [hashlib.sha256(json.dumps([thread_id, item_id, index],
+                     separators=(",", ":")).encode("utf-8")).hexdigest() for index in sorted(indices)]
+
+    def _connect(self):
+        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        os.close(fd)
+        os.chmod(self.path, 0o600)
+        _host.restrict_to_owner(self.path)
+        connection = sqlite3.connect(self.path, timeout=1)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("CREATE TABLE IF NOT EXISTS attempts (key TEXT PRIMARY KEY)")
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
+    def claimed(self, keys):
+        with self._file_lock:
+            if not os.path.exists(self.path):
+                return False
+            connection = self._connect()
+            try:
+                return any(connection.execute("SELECT 1 FROM attempts WHERE key=?", (key,)).fetchone()
+                           for key in keys)
+            finally:
+                connection.close()
+
+    def claim(self, keys):
+        with self._file_lock:
+            connection = self._connect()
+            try:
+                with connection:
+                    for key in keys:
+                        connection.execute("INSERT INTO attempts (key) VALUES (?)", (key,))
+                return True
+            except sqlite3.IntegrityError:
+                return False  # The transaction rolls back every new key too.
+            finally:
+                connection.close()
+
+
+def _diagnostic(line):
+    """A closed or full log must not interrupt cards or connection recovery."""
+    stream = sys.stderr
+    if stream is None:
+        return  # print(file=None) would write diagnostics into protocol stdout.
+    try:
+        print(line, file=stream)
+    except (OSError, ValueError):
+        pass
+
+
+def user_input_form(message):
+    """All native question fields, including Other and typed answers."""
+    params = message.get("params")
+    if (message.get("method") != USER_INPUT_METHOD or not isinstance(params, dict)
+            or set(params) - {"threadId", "turnId", "itemId", "questions", "isBlocking", "autoResolutionMs", "cwd"}
+            or ("isBlocking" in params and type(params["isBlocking"]) is not bool)
+            or (params.get("autoResolutionMs") is not None
+                and (type(params["autoResolutionMs"]) is not int or params["autoResolutionMs"] < 0))
+            or not all(isinstance(params.get(k), str) and params[k]
+                       for k in ("threadId", "turnId", "itemId"))):
+        return None
+    questions = params.get("questions")
+    if not isinstance(questions, list) or not questions:
+        return None
+    fields = []
+    for question in questions:
+        if (not isinstance(question, dict)
+                or set(question) - {"id", "header", "question", "options", "isOther", "isSecret"}
+                or not isinstance(question.get("header", ""), str)
+                or not isinstance(question.get("question"), str) or not question["question"].strip()
+                or any(type(question.get(k, False)) is not bool for k in ("isOther", "isSecret"))
+                or question.get("isSecret", False)):
+            return None
+        label, header = question["question"], question.get("header", "")
+        if header and header != label:
+            label = header + "\n" + label
+        field = {"id": question.get("id"), "label": label,
+                 "kind": "text", "required": True, "min_length": 1,
+                 "max_length": wire.ANSWER_CHARS}
+        options = question.get("options")
+        if options is not None:
+            if not isinstance(options, list):
+                return None
+            if options:
+                if any(not isinstance(option, dict) or set(option) - {"label", "description"}
+                       for option in options):
+                    return None
+                field.update(kind="single", options=[o.get("label") for o in options],
+                             option_details=[o.get("description", "") for o in options],
+                             allow_other=question.get("isOther", False))
+        fields.append(field)
+    schema = wire.interaction_schema(fields)
+    if schema is None:
+        return None
+    return {"agent": "codex", "kind": "handoff", "tier": "MEDIUM", "can_always": False,
+            "session_id": params["threadId"], "project": _project(params),
+            "headline": "Your agent has a question", "interaction": schema,
+            "detail": "Answer the questions on an updated Watch, or continue on your computer or iPhone."}
+
+
+def connector_input_form(message, item):
+    """Native choices with the complete matching tool request, never a guessed grant.
+
+    Tool arguments are literal context, not Markdown or an effects summary.
+    Interactive tool visuals and unknown metadata still require the native UI.
+    """
+    card = user_input_form(message)
+    if card is None or not isinstance(item, dict):
+        return None
+    required = {"id", "type", "status", "server", "tool", "arguments"}
+    optional = {"appContext", "durationMs", "environmentId", "error", "mcpAppResourceUri",
+                "mcpAppUi", "pluginId", "readOnlyHint", "result"}
+    if (not required <= set(item) or set(item) - required - optional
+            or item["id"] != message["params"]["itemId"]
+            or item["type"] != "mcpToolCall" or item["status"] != "inProgress"
+            or not isinstance(item["arguments"], dict)
+            or not all(isinstance(item[k], str) and item[k] for k in ("server", "tool"))
+            or any(item.get(k) is not None for k in ("result", "error", "mcpAppUi", "mcpAppResourceUri"))
+            or any(item.get(k) is not None and not isinstance(item[k], str) for k in ("environmentId", "pluginId"))
+            or (item.get("readOnlyHint") is not None and type(item["readOnlyHint"]) is not bool)
+            or (item.get("durationMs") is not None and (type(item["durationMs"]) is not int or item["durationMs"] < 0))):
+        return None
+    app = item.get("appContext")
+    if app is not None and (not isinstance(app, dict)
+            or set(app) - {"connectorId", "appName", "actionName", "linkId", "resourceUri"}
+            or not isinstance(app.get("connectorId"), str) or not app["connectorId"]
+            or any(value is not None and not isinstance(value, str) for value in app.values())
+            or app.get("resourceUri") is not None):
+        return None
+    try:
+        context = "Server: " + item["server"] + "\nTool: " + item["tool"]
+        if app is not None:
+            context += "\nConnection details:\n" + json.dumps(app, ensure_ascii=False, sort_keys=True, indent=2)
+        for key, label in (("environmentId", "Registration"), ("pluginId", "Plugin")):
+            if item.get(key) is not None:
+                context += "\n" + label + ": " + item[key]
+        context += "\nTool arguments:\n" + json.dumps(item["arguments"], ensure_ascii=False,
+                                                      sort_keys=True, indent=2, allow_nan=False)
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return None
+    form = wire.interaction_schema(card["interaction"]["fields"], context=context)
+    if form is None:
+        return None
+    return dict(card, tier="HIGH", headline="Review connected tool request", interaction=form,
+                detail="Review the complete tool request and its choices on your computer if your Watch cannot show them.")
 
 
 def _status_callback(callback):
@@ -203,8 +494,8 @@ class LocalWebSocket:
                 raise ValueError("unexpected WebSocket opcode")
             fragments.extend(payload)
             if final:
-                value = json.loads(fragments.decode("utf-8"))
-                if not isinstance(value, dict):
+                value = wire.json_object(fragments.decode("utf-8"))
+                if value is None:
                     raise ValueError("expected a JSON-RPC object")
                 return value
 
@@ -259,8 +550,8 @@ def file_hook_input(params, event):
     from codex_sessions import shape
     try:
         with open(path, "rb") as source:
-            first = json.loads(source.readline(MAX_MESSAGE))
-            if first.get("type") != shape("record.meta") or (
+            first = wire.json_object(source.readline(MAX_MESSAGE))
+            if first is None or first.get("type") != shape("record.meta") or (
                     first.get("payload") or {}).get("id") != params["threadId"]:
                 return None
             source.seek(0, os.SEEK_END)
@@ -275,11 +566,8 @@ def file_hook_input(params, event):
         for raw in records:
             # One unreadable record (half-written, blank) is skipped, not
             # the end of the file card (2026-12-03 review).
-            try:
-                row = json.loads(raw)
-            except ValueError:
-                continue
-            call = row.get("payload") if isinstance(row, dict) else None
+            row = wire.json_object(raw)
+            call = row.get("payload") if row is not None else None
             if not isinstance(call, dict):
                 continue
             if (row.get("type") != shape("record.item") or call.get("name") != "apply_patch"
@@ -289,7 +577,7 @@ def file_hook_input(params, event):
                 continue
             patch = call.get("input") if call.get("type") == shape("item.custom_call") else None
             if call.get("type") == shape("item.call"):
-                patch = json.loads(call.get("arguments") or "{}").get("input")
+                patch = (wire.json_object(call.get("arguments") or "{}") or {}).get("input")
             matches.append(patch)
         return dict(event) if matches == [command] else None
     except (OSError, ValueError, TypeError, AttributeError):
@@ -456,14 +744,93 @@ def _permission_summary(profile):
     return text if len(text) <= 1400 else None
 
 
+def _mcp_tool_consent_context(params):
+    """Complete native pre-tool scope, empty for an ordinary form, or unrenderable.
+
+    Codex also uses an empty MCP form to ask permission to call a tool.
+    Its actual arguments live in metadata, not requestedSchema. Never
+    reduce that permission to the tool's name or a generic form question.
+    """
+    meta = params.get("_meta")
+    if meta is None:
+        return ""
+    if not isinstance(meta, dict):
+        return None
+    fields = {"codex_approval_kind", "persist", "tool_name", "tool_description",
+              "tool_params", "tool_params_display"}
+    if not fields.intersection(meta):
+        return ""
+    schema = params.get("requestedSchema")
+    if (set(meta) != fields or meta.get("codex_approval_kind") != "mcp_tool_call"
+            or set(params) - {"threadId", "turnId", "serverName", "environmentId", "mode",
+                              "_meta", "message", "requestedSchema", "cwd"}
+            or params.get("environmentId") is not None
+            or (params.get("cwd") is not None and not isinstance(params["cwd"], str))
+            or not isinstance(params.get("turnId"), str) or not params["turnId"].strip()
+            or not isinstance(schema, dict) or schema.get("properties") != {}
+            or not isinstance(meta.get("tool_name"), str) or not meta["tool_name"].strip()
+            or (meta.get("tool_description") is not None and not isinstance(meta["tool_description"], str))
+            or not isinstance(meta.get("tool_params"), dict)
+            or not isinstance(meta.get("tool_params_display"), list)
+            or not isinstance(meta.get("persist"), list)
+            or any(not isinstance(value, str) or value not in ("session", "always") for value in meta["persist"])):
+        return None
+    try:
+        context = "Tool: " + meta["tool_name"]
+        if meta["tool_description"]:
+            context += "\n" + meta["tool_description"]
+        if params.get("cwd"):
+            context += "\nWorking directory: " + params["cwd"]
+        context += "\nTool arguments:\n" + json.dumps(meta["tool_params"], ensure_ascii=False,
+                                                      sort_keys=True, indent=2, allow_nan=False)
+        if meta["tool_params_display"]:
+            context += "\nTool details:\n" + json.dumps(meta["tool_params_display"], ensure_ascii=False,
+                                                        sort_keys=True, indent=2, allow_nan=False)
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return None
+    return context if len(context) <= 2000 else None
+
+
+def mcp_input_form(message):
+    """A complete MCP form; authentication and unknown constraints stay native."""
+    if message.get("method") != "mcpServer/elicitation/request":
+        return None
+    params = message.get("params")
+    if (not isinstance(params, dict)
+            or params.get("mode") not in ("form", "openai/form", "openaiForm")
+            or not all(isinstance(params.get(k), str) and params[k]
+                       for k in ("threadId", "serverName", "message"))
+            or _mcp_tool_consent_context(params) != ""):
+        return None
+    requested = params.get("requestedSchema")
+    schema = wire.mcp_form_schema(requested, nullable=params["mode"] == "form")
+    if schema is None:
+        return None
+    context = params["serverName"] + ": " + params["message"]
+    for key in ("title", "description"):
+        annotation = requested.get(key)
+        if annotation is not None:
+            if not isinstance(annotation, str):
+                return None
+            if annotation:
+                context += "\n" + annotation
+    # Question cards show the headline. Never hide/truncate the tool's
+    # request or terms in a detail field that the wearer cannot review.
+    if len(context) > 1500:
+        return None
+    return {"agent": "codex", "kind": "handoff", "tier": "HIGH",
+            "can_always": False, "session_id": params["threadId"],
+            "project": _project(params), "headline": context,
+            "detail": "Review the connected tool's form on your computer if your Watch cannot show it.",
+            "interaction": schema}
+
+
 def native_consent(message):
     """A displayed native scope and its exact, server-side answer payloads.
 
     Response data never travels on the card. No session/persistent grants,
     implicit form defaults, browser tokens or device-verification proofs.
     """
-    import ClaudeRiskClassifier as classifier
-
     method, params = message.get("method"), message.get("params")
     if not isinstance(params, dict) or not isinstance(params.get("threadId"), str):
         return None
@@ -494,6 +861,11 @@ def native_consent(message):
             return None
         card["headline"] = "Approve connected tool?"
         detail = server + "\n" + reason
+        tool_context = _mcp_tool_consent_context(params)
+        if tool_context is None:
+            return None
+        if tool_context:
+            detail += "\n" + tool_context
         for annotation in ("title", "description"):
             value = schema.get(annotation)
             if value is not None:
@@ -501,51 +873,12 @@ def native_consent(message):
                     return None
                 detail += "\n" + value
         answers = {("deny", None): {"action": "decline"}}
-        if not properties:
-            answers[("allow", None)] = {"action": "accept", "content": {}}
-        elif len(properties) == 1:
-            name, field = next(iter(properties.items()))
-            if not isinstance(name, str) or not name or not isinstance(field, dict):
-                return None
-            labels = values = None
-            if field.get("type") == "boolean" and not set(field) - {"type", "title", "description", "default"}:
-                labels, values = ["Yes", "No"], [True, False]
-            elif field.get("type") == "string" and not set(field) - {"type", "title", "description", "default", "enum", "enumNames"}:
-                values = field.get("enum")
-                labels = field.get("enumNames") or values
-            elif field.get("type") == "string" and not set(field) - {"type", "title", "description", "default", "oneOf"}:
-                options = field.get("oneOf")
-                if isinstance(options, list) and all(isinstance(option, dict)
-                        and set(option) == {"const", "title"} for option in options):
-                    labels = [option["title"] for option in options]
-                    values = [option["const"] for option in options]
-            if (not isinstance(labels, list) or not isinstance(values, list)
-                    or not 1 <= len(labels) == len(values) <= 8
-                    or not all(isinstance(label, str) and label.strip() == label and label
-                               and len(label) <= 160 and "\n" not in label for label in labels)
-                    or len(set(labels)) != len(labels) or "Decline request" in labels
-                    or (field["type"] == "string" and not all(isinstance(v, str) for v in values))):
-                return None
-            title, description = field.get("title") or name, field.get("description") or ""
-            if not isinstance(title, str) or not isinstance(description, str):
-                return None
-            detail += "\n" + name + ": " + title + "\n" + description
-            # A question card shows its headline, never its detail: the
-            # headline is the tool's own question, named by its server, or
-            # the wearer saw only "Approve connected tool?" (owner, 2026-11-21
-            # review). Too long to show whole, it stays with Codex rather
-            # than be answered cut.
-            question = server + ": " + reason
-            if len(question) > classifier.TEXT_CHARS:
-                return None
-            card.update(kind="question", options=labels + ["Decline request"],
-                        question_header=title, headline=question)
-            for index, label in enumerate(labels):
-                value = values[index]
-                answers[("answer", label)] = {"action": "accept", "content": {name: value}}
-            answers[("answer", "Decline request")] = {"action": "decline"}
-        else:
+        # Every nonempty form uses the shared Review/Send path, including
+        # one boolean or enum. Legacy choice cards hid field descriptions,
+        # could not omit an optional value, and bypassed schema validation.
+        if properties:
             return None
+        answers[("allow", None)] = {"action": "accept", "content": {}}
     elif method == "item/permissions/requestApproval":
         summary = _permission_summary(params.get("permissions"))
         if summary is None or not all(isinstance(params.get(k), str) and params[k]
@@ -556,6 +889,39 @@ def native_consent(message):
         answers = {("allow", None): {"permissions": params["permissions"], "scope": "turn"},
                    ("deny", None): {"permissions": {}, "scope": "turn"}}
     elif method == "item/commandExecution/requestApproval":
+        if params.get("kind") == "humanCommand":
+            # A managed human checkpoint is not an execution item. Only a
+            # fresh one-shot decision is legal; never turn it into a saved
+            # command rule or infer missing scope from another item.
+            known = {"threadId", "turnId", "itemId", "approvalId", "kind", "command", "cwd",
+                     "reason", "startedAtMs", "environmentId", "commandActions", "availableDecisions",
+                     "networkApprovalContext", "additionalPermissions", "proposedExecpolicyAmendment",
+                     "proposedNetworkPolicyAmendments"}
+            decisions = params.get("availableDecisions")
+            refusal = denial_action(params)
+            if (set(params) - known or refusal is None
+                    or not all(isinstance(params.get(k), str) and params[k].strip()
+                               for k in ("threadId", "turnId", "itemId", "command", "cwd"))
+                    or type(params.get("startedAtMs")) is not int or params["startedAtMs"] < 0
+                    or (params.get("reason") is not None and not isinstance(params["reason"], str))
+                    or (params.get("approvalId") is not None and not isinstance(params["approvalId"], str))
+                    or any(params.get(k) is not None for k in ("environmentId", "networkApprovalContext",
+                           "additionalPermissions", "proposedExecpolicyAmendment", "proposedNetworkPolicyAmendments"))
+                    or (decisions is not None and (not isinstance(decisions, list)
+                        or any(not isinstance(d, str) or d not in ("accept", "decline", "cancel") for d in decisions)))):
+                return None
+            detail = ("Approve this checkpoint once. It does not run the command itself.\n"
+                      + params["command"] + "\n" + params["cwd"] + ("\n" + reason if reason else ""))
+            if len(detail) > 2000:
+                return None
+            import ClaudeRiskClassifier as classifier
+            risk = classifier.classify({"tool_name": "Bash", "tool_input": {"command": params["command"]},
+                                        "cwd": params["cwd"]})["risk"]
+            card.update(headline="Your approval is required", detail=detail,
+                        tier=classifier.Risk(max(classifier.Risk.HIGH, risk)).name, human_approval=True)
+            if refusal == "cancel":
+                card["deny_label"] = "No, stop this turn"
+            return card, {("allow", None): {"decision": "accept"}, ("deny", None): {"decision": refusal}}
         network, extra = params.get("networkApprovalContext"), params.get("additionalPermissions")
         refusal = denial_action(params)
         if (not (network or extra) or refusal is None or params.get("kind", "command") not in ("command", "writeStdin")
@@ -612,13 +978,39 @@ def handoff_card(message):
     if not detail and isinstance(params.get("serverName"), str):
         detail = params["serverName"]
     if method == "mcpServer/elicitation/request":
-        if params.get("mode") == "openai/userVerification":
-            title = "Device verification required"
-            detail += "\nThis approval needs device authentication on your computer or phone."
-        elif params.get("mode") == "url":
-            detail += "\nComplete the browser step on your computer or phone."
+        mode = params.get("mode")
+        if mode in ("openai/userVerification", "url"):
+            parts = []
+            server = params.get("serverName")
+            if isinstance(server, str) and server:
+                parts.append("Requested by: " + server)
+            for name in (("title", "description", "message") if mode == "openai/userVerification" else ("message",)):
+                value = params.get(name)
+                if isinstance(value, str) and value and value not in parts:
+                    parts.append(value)
+            # Only public display fields, never challenge, URL or metadata.
+            detail = "\n".join(parts)
+            title = "Device verification required" if mode == "openai/userVerification" else "Browser step required"
+            next_step = ("\nThis approval needs device authentication on your computer or phone."
+                         if mode == "openai/userVerification" else
+                         "\nComplete the browser step on your computer or phone.")
+            if len(detail) + len(next_step) > 2000:
+                more = "…\nFull details are in the session."
+                detail = detail[:2000 - len(next_step) - len(more)] + more
+            detail += next_step
         else:
             detail += "\nThis form needs fields the Watch cannot collect yet."
+    elif method == USER_INPUT_METHOD:
+        title = "Your agent has a question"
+        questions = params.get("questions")
+        questions = questions if isinstance(questions, list) else []
+        if any(isinstance(q, dict) and q.get("isSecret") for q in questions):
+            detail = "This question requests private input. Answer on your computer or iPhone."
+        else:
+            preview = [q["question"] for q in questions
+                       if isinstance(q, dict) and isinstance(q.get("question"), str)]
+            detail = "\n\n".join(preview) or "Open the session to answer this question."
+            detail += "\n\nContinue on your computer or iPhone."
     return {"agent": "codex", "kind": "handoff", "tier": "MEDIUM",
             "headline": title, "detail": detail[:2000], "can_always": False,
             "session_id": params["threadId"], "project": _project(params)}
@@ -655,7 +1047,7 @@ class ApprovalSync:
     SILENT_AGAIN_SECONDS = 30   # how long a chat that did not answer is left alone
 
     def __init__(self, queue, connect=None, card_title=None, status=None, socket_path=None,
-                 ownership_guard=None, keep_open=False):
+                 ownership_guard=None, keep_open=False, async_attempt_path=None):
         self.queue = queue
         self.ownership_guard = ownership_guard
         self.keep_open = keep_open
@@ -684,6 +1076,21 @@ class ApprovalSync:
         self._sequence = 0
         self._finished = OrderedDict()
         self._request_items = {}
+        self._async_cards = {}
+        self._async_revision = {}
+        self._async_recent = {}
+        self._async_next = {}
+        self._async_refreshing = set()
+        self._async_errors = set()
+        self._async_echoes = {}
+        self._async_unavailable = set()
+        self._async_seen = set()
+        self._async_closed = set()
+        self._async_unsent = set()
+        if async_attempt_path is None:
+            from relay_state import TAPPROVAL_DIR
+            async_attempt_path = os.path.join(TAPPROVAL_DIR, "data", "codex-async-attempts.sqlite")
+        self._async_attempts = AsyncAnswerAttempts(async_attempt_path)
         self._instance = None
         self._stop = threading.Event()
         self._monitor = None
@@ -722,7 +1129,7 @@ class ApprovalSync:
                 diagnostic.update(rpc_method=error.method, rpc_code=error.code)
             signature = tuple(diagnostic.items())
             if signature != self._last_diagnostic:
-                print("codex observer: " + json.dumps(diagnostic), file=sys.stderr)
+                _diagnostic("codex observer: " + json.dumps(diagnostic))
                 self._last_diagnostic = signature
             if report:
                 self.status(self.last_error, scope="chat" if thread_id else "server",
@@ -732,6 +1139,8 @@ class ApprovalSync:
     def _ensure_connection(self):
         """Called under the RPC lock, never changes session configuration."""
         with self._lock:
+            if self._stop.is_set():
+                raise OSError("Codex observer has stopped")
             if self._socket is not None:
                 return
             if self._custom_connect:
@@ -745,13 +1154,22 @@ class ApprovalSync:
                 self._seen_loaded.clear()
                 self._silent.clear()
                 self._titles.clear()
+                self._async_unavailable.clear()
+                self._async_seen.clear()
+                self._async_closed.clear()
                 self._instance = instance
             self._socket = sock
             threading.Thread(target=self._read, args=(sock,),
                              name="codex-approvals", daemon=True).start()
         self._rpc("initialize", {
             "clientInfo": {"name": "tapproval", "version": "1"},
-            "capabilities": {"experimentalApi": True}})
+            # Opt in to extended MCP forms; the adapter preserves supported
+            # schemas and leaves unsupported fields with the native client.
+            # Standard forms still use the server's typed MCP projection.
+            # Human checkpoints use only fresh one-shot decisions from the
+            # relay; cached grants and unrelated answers are refused there.
+            "capabilities": {"experimentalApi": True, "mcpServerOpenaiFormElicitation": True,
+                             "requiredHumanApproval": True}})
         sock.send({"method": "initialized"})
         self._ever_connected = True
 
@@ -809,6 +1227,13 @@ class ApprovalSync:
                 self._seen_loaded = loaded | (self._seen_loaded & self._failed_attachments)
                 self._titles = {sid: title for sid, title in self._titles.items() if sid in loaded}
                 self._silent = {sid: kept for sid, kept in self._silent.items() if sid in loaded}
+                self._async_next = {sid: at for sid, at in self._async_next.items() if sid in loaded}
+                self._async_errors.intersection_update(loaded)
+                self._async_unavailable.intersection_update(loaded)
+                self._async_seen.intersection_update(loaded)
+                # Only a later loaded-list observation may revive a closed
+                # subscription, never the finally block of an old waiter.
+                self._async_closed.difference_update(loaded)
             for sid in loaded:
                 with self._lock:
                     attached = sid in self._attached
@@ -818,6 +1243,7 @@ class ApprovalSync:
                         self._report_failure(OSError("Codex thread ownership is unavailable"),
                                              "ownership", thread_id=sid)
                         return
+                    self._refresh_async(sid, due=True)
                     continue
                 if self._is_silent(sid):
                     continue
@@ -849,6 +1275,7 @@ class ApprovalSync:
                 elif was_silent:
                     with self._lock:
                         self._failed_attachments.discard(sid)
+                self._refresh_async(sid, due=True)
             with self._lock:
                 for sid in self._attached - loaded:
                     self._finish_thread(sid)
@@ -861,7 +1288,7 @@ class ApprovalSync:
                 if quiet is not None:
                     self._report_failure(OSError("Thread is not answering on this Codex server"),
                                          "observe", thread_id=quiet)
-                elif not self._stop.is_set() and not self._failed_attachments:
+                elif not self._stop.is_set() and not self._failed_attachments and not self._async_errors:
                     self.last_error = None
                     self._last_diagnostic = None
                     if self._healthy is not True:
@@ -879,10 +1306,10 @@ class ApprovalSync:
         return hashlib.sha256(raw).hexdigest()[:12]
 
     def _trace(self, action, key, method=None):
-        print("codex approval: " + json.dumps({"event": action, "at_ms": int(time.time() * 1000),
+        _diagnostic("codex approval: " + json.dumps({"event": action, "at_ms": int(time.time() * 1000),
               "server": self._instance, "thread_id": key[0],
               "request_id": key[1], "card_id": self._card_id(key), "method": method},
-              ensure_ascii=False), file=sys.stderr)
+              ensure_ascii=False))
 
     def _finish(self, key, terminal=True):
         pending = self._pending.pop(key, None)
@@ -900,6 +1327,278 @@ class ApprovalSync:
             # connection, every waiting card left and came back, and a tap
             # in that second was lost (2026-11-21 review).
             self._finished.popitem(last=False)
+
+    @staticmethod
+    def _async_key(key):
+        return isinstance(key[1], tuple) and key[1][0] == "async-question"
+
+    def _drop_async(self, thread_id):
+        self._async_cards = {key: value for key, value in self._async_cards.items() if key[0] != thread_id}
+        self._async_next.pop(thread_id, None)
+        self._async_errors.discard(thread_id)
+        self._async_recent.pop(thread_id, None)
+        self._async_revision[thread_id] = self._async_revision.get(thread_id, 0) + 1
+
+    def _async_history(self, thread_id):
+        """Complete bounded native history, never a partial page of answers.
+
+        Do not use the turn's completion as question resolution. Unlike a
+        blocking request, the answer can arrive in a later native turn.
+        """
+        cursor, seen_cursors, identities = None, set(), set()
+        deadline = time.monotonic() + self.ANSWER_SECONDS
+        questions, replies = {}, set()
+        for _ in range(64):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("Question history took too long to verify")
+            page = self._rpc("thread/items/list", {"threadId": thread_id, "limit": 100,
+                             "sortDirection": "desc", "cursor": cursor}, timeout=remaining)
+            entries = page.get("data") if isinstance(page, dict) else None
+            if not isinstance(entries, list):
+                raise ValueError("Question history is unavailable; check this chat on your computer.")
+            for entry in entries:
+                item = entry.get("item") if isinstance(entry, dict) else None
+                if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                        or not item["id"] or not isinstance(entry.get("turnId"), str)
+                        or not entry["turnId"] or item["id"] in identities):
+                    raise ValueError("Question history changed; check this chat on your computer.")
+                identities.add(item["id"])
+                if item.get("type") == "agentMessage" and (
+                        item.get("delivery") == "async" or item.get("questions")):
+                    questions[item["id"]] = (entry["turnId"], item)
+                answers = async_question_replies(item)
+                content = item.get("content")
+                if (item.get("type") == "userMessage" and isinstance(content, list)
+                        and any(isinstance(part, dict) and isinstance(part.get("text"), str)
+                                and part["text"].strip().startswith("<" + ASYNC_REPLY_TAG + ">")
+                                for part in content) and not answers):
+                    raise ValueError("An unsupported native question reply needs review on your computer")
+                for item_id, index, title, _answer in answers:
+                    replies.add((item_id, index, title))
+                self._async_echo(thread_id, item)
+            cursor = page.get("nextCursor")
+            if cursor is None:
+                with self._lock:
+                    if not self._async_recent.get(thread_id, set()) <= identities:
+                        raise ValueError("Question history has not caught up with the live session")
+                    self._async_recent.pop(thread_id, None)
+                return questions, replies
+            if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+                raise ValueError("Question history is incomplete; check this chat on your computer.")
+            seen_cursors.add(cursor)
+        raise ValueError("Question history is too long to verify; check this chat on your computer.")
+
+    def _async_echo(self, thread_id, item):
+        with self._lock:
+            if item.get("type") != "userMessage":
+                return
+            waiting = self._async_echoes.get((thread_id, item.get("clientId")))
+            if waiting and item.get("content") == [{"type": "text", "text": waiting[0], "text_elements": []}]:
+                waiting[1].set()
+
+    def _refresh_async(self, thread_id, due=False):
+        """Reconcile questions from native history and a live subscription.
+
+        The reader never performs RPCs. Its revision counter prevents an
+        older snapshot from undoing an answer received while pages load.
+        """
+        with self._rpc_lock:
+            with self._lock:
+                if (self._socket is None or self._stop.is_set() or thread_id in self._async_unavailable
+                        or thread_id in self._async_closed
+                        or (due and time.monotonic() < self._async_next.get(thread_id, 0))):
+                    return
+                sock = self._socket
+                self._async_next[thread_id] = time.monotonic() + 8
+            try:
+                for _ in range(3):
+                    with self._lock:
+                        revision = self._async_revision.get(thread_id, 0)
+                    questions, replies = self._async_history(thread_id)
+                    with self._lock:
+                        if self._stop.is_set() or self._socket is not sock:
+                            return
+                    candidates = {}
+                    if questions:
+                        self._async_seen.add(thread_id)
+                    for item_id, (turn_id, item) in questions.items():
+                        raw = item.get("questions")
+                        indices = ({index for index, question in enumerate(raw)
+                                    if not isinstance(question, dict)
+                                    or (item_id, index, question.get("title")) not in replies}
+                                   if isinstance(raw, list) and raw else None)
+                        if indices == set():
+                            continue
+                        form = async_question_form(thread_id, item, indices, self._cwd.get(thread_id))
+                        # The native ID exists, but its echoed title differs.
+                        # Do not call it unanswered and send a competing reply.
+                        if isinstance(raw, list) and any(
+                                answered_id == item_id and index < len(raw)
+                                and isinstance(raw[index], dict) and raw[index].get("title") != title
+                                for answered_id, index, title in replies):
+                            form = None
+                        if indices is not None and self._async_attempts.claimed(
+                                self._async_attempts.keys(thread_id, item_id, indices)):
+                            form = None
+                            detail = ("An answer may already have been sent. Check this question on your computer. "
+                                      "Tapproval will not resend it automatically.")
+                        else:
+                            detail = "Continue this question on your computer; its complete form could not be verified."
+                        if (thread_id, item_id) in self._async_unsent:
+                            form = None
+                            detail = "Your answer could not be sent. Continue this question on your computer."
+                        card = form or {"agent": "codex", "kind": "handoff", "tier": "MEDIUM",
+                                "can_always": False, "session_id": thread_id,
+                                "project": _project({"cwd": self._cwd.get(thread_id)}),
+                                "headline": "Check this question on your computer", "detail": detail}
+                        fingerprint = hashlib.sha256(json.dumps([turn_id, item, sorted(indices or []), card],
+                                                       sort_keys=True).encode("utf-8")).hexdigest()
+                        key = (thread_id, ("async-question", item_id, fingerprint))
+                        candidates[(thread_id, item_id)] = dict(key=key, item=item, turn=turn_id,
+                                                               indices=indices, form=card)
+                    if len(candidates) > 128:
+                        raise ValueError("Too many open questions to verify; check this chat on your computer.")
+                    with self._lock:
+                        if self._stop.is_set() or self._socket is not sock:
+                            return
+                        attached = thread_id in self._attached
+                    if candidates and not attached:
+                        if self.ownership_guard and not self.ownership_guard(thread_id):
+                            raise ValueError("Question ownership is unavailable; check this chat on your computer.")
+                        if not self.attach(thread_id):
+                            return
+                        continue  # Replies may have arrived between the scan and the subscription.
+                    with self._lock:
+                        if self._socket is not sock or revision != self._async_revision.get(thread_id, 0):
+                            continue
+                        for identity, old in list(self._async_cards.items()):
+                            if identity[0] == thread_id and candidates.get(identity, {}).get("key") != old["key"]:
+                                self._finish(old["key"], terminal=False)
+                                del self._async_cards[identity]
+                        for identity, candidate in candidates.items():
+                            if identity in self._async_cards:
+                                continue
+                            done = threading.Event()
+                            candidate.update(done=done, sock=sock)
+                            self._async_cards[identity] = candidate
+                            self._pending[candidate["key"]] = (done, candidate["turn"])
+                            threading.Thread(target=self._mirror_async, args=(candidate,),
+                                             name="codex-async-question", daemon=True).start()
+                        self._async_errors.discard(thread_id)
+                        return
+                raise ValueError("Question history is changing; check this chat on your computer.")
+            except _RpcError as error:
+                if (error.code in (-32601, -32602) and thread_id not in self._async_seen
+                        and not any(identity[0] == thread_id for identity in self._async_cards)):
+                    # Native background/title threads can reject history even
+                    # while ordinary conversations support it on this server.
+                    self._async_unavailable.add(thread_id)
+                    return
+                self._async_failure(thread_id)
+            except (OSError, EOFError, ValueError, TypeError, RecursionError, sqlite3.Error):
+                self._async_failure(thread_id)
+
+    def _async_failure(self, thread_id):
+        with self._lock:
+            if self._stop.is_set():
+                return
+            for identity, old in list(self._async_cards.items()):
+                if identity[0] == thread_id:
+                    self._finish(old["key"], terminal=False)
+                    del self._async_cards[identity]
+            self._async_errors.add(thread_id)
+        self._report_failure(OSError("Questions could not be verified. Check this chat on your computer."),
+                             "questions", thread_id=thread_id)
+
+    def _schedule_async(self, thread_id):
+        # Called under the reader lock; one worker per thread, never one per delta.
+        if thread_id in self._async_refreshing:
+            return
+        self._async_refreshing.add(thread_id)
+
+        def refresh():
+            try:
+                self._refresh_async(thread_id)
+            finally:
+                with self._lock:
+                    self._async_refreshing.discard(thread_id)
+        threading.Thread(target=refresh, name="codex-async-refresh", daemon=True).start()
+
+    def _mirror_async(self, candidate):
+        key, done, sock = candidate["key"], candidate["done"], candidate["sock"]
+        raw_card, item = candidate["form"], candidate["item"]
+        if raw_card.get("interaction") is None:
+            self._mirror(key, raw_card, done, sock)
+            return
+        client_id, echo = str(uuid.uuid4()), threading.Event()
+        try:
+            card = dict(self.card_title(raw_card), post_id=self._card_id(key))
+            _, decision, answer = self.queue.submit(card, float("inf"),
+                                  resolved_elsewhere=done.is_set, admission_lock=self._lock)
+            if done.is_set() or decision != "answer":
+                return
+            text = async_question_reply(item, raw_card, answer)
+            if self.ownership_guard and not self.ownership_guard(key[0]):
+                self._suspend_thread(key[0])
+                return
+            with self._rpc_lock:
+                self._refresh_async(key[0])
+                if done.is_set():
+                    return
+                result = self._rpc("thread/turns/list", {"threadId": key[0], "limit": 1,
+                                   "sortDirection": "desc", "itemsView": "summary"})
+                turns = result.get("data") if isinstance(result, dict) else None
+                if (not isinstance(turns, list) or not turns or not isinstance(turns[0], dict)
+                        or not isinstance(turns[0].get("id"), str) or not turns[0]["id"]
+                        or turns[0].get("status") not in ("inProgress", "completed", "interrupted", "failed")):
+                    raise ValueError("Native turn status could not be verified")
+                active = turns[0]["status"] == "inProgress"
+                params = {"threadId": key[0], "clientUserMessageId": client_id,
+                          "input": [{"type": "text", "text": text}]}
+                if active:
+                    params["expectedTurnId"] = turns[0]["id"]
+
+                def claim():
+                    if (done.is_set() or self._socket is not sock
+                            or self._pending.get(key, (None, None))[0] is not done):
+                        raise ValueError("This question changed before sending")
+                    if not self._async_attempts.claim(self._async_attempts.keys(key[0], item["id"], candidate["indices"])):
+                        raise ValueError("This question already has a send attempt")
+                    self._async_echoes[(key[0], client_id)] = (text, echo)
+
+                receipt = self._rpc("turn/steer" if active else "turn/start", params, before_send=claim)
+                if (not isinstance(receipt, dict) or (active and receipt.get("turnId") != turns[0]["id"])
+                        or (not active and not isinstance(receipt.get("turn", {}).get("id"), str))):
+                    raise ValueError("Native answer receipt could not be verified")
+            if not echo.wait(self.ANSWER_SECONDS):
+                self._refresh_async(key[0])  # History can prove an echo missed during delivery.
+            if echo.is_set():
+                self._audit_answer(card, "answer")
+        except (OSError, EOFError, ValueError, TypeError, RecursionError, sqlite3.Error):
+            if echo.is_set():
+                self._audit_answer(card, "answer")
+            elif not done.is_set():
+                # Storage or preflight failed before a write. Do not silently
+                # repost a consumed form with its already-acknowledged ID.
+                # A durable claim (if present) keeps the more cautious wording.
+                try:
+                    claimed = self._async_attempts.claimed(self._async_attempts.keys(key[0], item["id"], candidate["indices"]))
+                except (OSError, sqlite3.Error):
+                    claimed = True
+                if not claimed:
+                    with self._lock:
+                        self._async_unsent.add((key[0], item["id"]))
+        finally:
+            with self._lock:
+                self._async_echoes.pop((key[0], client_id), None)
+                identity = (key[0], item["id"])
+                if self._async_cards.get(identity) is candidate:
+                    self._finish(key, terminal=False)
+                    del self._async_cards[identity]
+            # A saved attempt with no matching native echo is a handoff, never
+            # a retry. A consumed but unsent card is re-evaluated from history.
+            self._refresh_async(key[0])
 
     def _is_silent(self, thread_id):
         """Whether this chat did not answer a moment ago: asking it at every
@@ -930,8 +1629,8 @@ class ApprovalSync:
             first = thread_id not in self._silent
             self._silent[thread_id] = (time.monotonic() + self.SILENT_AGAIN_SECONDS, say)
         if first:
-            print("codex observer: one chat does not answer (%s); the others carry on"
-                  % ("in use" if say else "never used"), file=sys.stderr)
+            _diagnostic("codex observer: one chat does not answer (%s); the others carry on"
+                        % ("in use" if say else "never used"))
 
     def _finish_thread(self, thread_id):
         self._titles.pop(thread_id, None)
@@ -944,6 +1643,7 @@ class ApprovalSync:
         self._cwd.pop(thread_id, None)
         self._hook_events.pop(thread_id, None)
         self._items = {key: item for key, item in self._items.items() if key[0] != thread_id}
+        self._drop_async(thread_id)
 
     def _suspend_thread(self, thread_id):
         """Withdraw ambiguous ownership without inventing native resolution."""
@@ -957,8 +1657,9 @@ class ApprovalSync:
             self._hook_events.pop(thread_id, None)
             self._items = {key: item for key, item in self._items.items() if key[0] != thread_id}
             self._failed_attachments.add(thread_id)
+            self._drop_async(thread_id)
 
-    def _rpc(self, method, params, timeout=None):
+    def _rpc(self, method, params, timeout=None, before_send=None):
         timeout = self.ANSWER_SECONDS if timeout is None else timeout
         with self._lock:
             self._sequence += 1
@@ -969,7 +1670,10 @@ class ApprovalSync:
         try:
             if sock is None:
                 raise OSError("Codex disconnected")
-            sock.send({"id": request_id, "method": method, "params": params})
+            with self._lock:
+                if before_send is not None:
+                    before_send()
+                sock.send({"id": request_id, "method": method, "params": params})
             if not done.wait(timeout):
                 raise _NoAnswer(method, None)
             if "result" not in result:
@@ -987,6 +1691,8 @@ class ApprovalSync:
         with self._rpc_lock:
             try:
                 with self._lock:
+                    if self._stop.is_set():
+                        return False
                     if (isinstance(approval, dict) and approval.get("session_id") == thread_id
                             and approval.get("tool_name") == "apply_patch"):
                         events = self._hook_events.setdefault(thread_id, [])
@@ -1121,6 +1827,29 @@ class ApprovalSync:
             if not isinstance(params, dict):
                 raise ValueError("expected JSON-RPC params object")
             thread_id = params.get("threadId")
+            if (thread_id in self._attached and method in ("item/started", "item/completed")
+                    and isinstance(params.get("item"), dict)):
+                item = params["item"]
+                self._async_echo(thread_id, item)
+                replies = async_question_replies(item)
+                question = (item.get("type") == "agentMessage"
+                            and (item.get("delivery") == "async" or item.get("questions")))
+                if replies or question:
+                    if question:
+                        self._async_seen.add(thread_id)
+                        self._async_unavailable.discard(thread_id)
+                    self._async_revision[thread_id] = self._async_revision.get(thread_id, 0) + 1
+                    if isinstance(item.get("id"), str):
+                        self._async_recent.setdefault(thread_id, set()).add(item["id"])
+                    for item_id, index, title, _answer in replies:
+                        candidate = self._async_cards.get((thread_id, item_id))
+                        questions = candidate["item"].get("questions") if candidate else None
+                        if (isinstance(questions, list) and index < len(questions)
+                                and isinstance(questions[index], dict) and questions[index].get("title") == title):
+                            self._finish(candidate["key"], terminal=False)
+                            del self._async_cards[(thread_id, item_id)]
+                    if replies or method == "item/completed":
+                        self._schedule_async(thread_id)
             if method == "serverRequest/resolved":
                 identity = params.get("requestId")
                 if isinstance(thread_id, str) and type(identity) in (str, int):
@@ -1136,13 +1865,14 @@ class ApprovalSync:
                     if key[0] == thread_id and item == item_id:
                         self._finish(key)
             elif method == "thread/closed":
+                self._async_closed.add(thread_id)
                 self._finish_thread(thread_id)
             elif method == "turn/completed" and thread_id in self._attached:
                 turn_id = (params.get("turn") or {}).get("id")
                 self._hook_events[thread_id] = [event for event in self._hook_events.get(thread_id, [])
                                                 if event.get("turn_id") != turn_id]
                 for key, (_done, pending_turn) in list(self._pending.items()):
-                    if key[0] == thread_id and pending_turn == turn_id:
+                    if key[0] == thread_id and pending_turn == turn_id and not self._async_key(key):
                         self._finish(key)
                 # Don't keep a closed desktop conversation loaded merely
                 # because its last permission request once visited a watch.
@@ -1150,38 +1880,61 @@ class ApprovalSync:
                 threading.Thread(target=self._release, args=(thread_id, generation),
                                  name="codex-detach", daemon=True).start()
             elif (method in APPROVAL_METHODS or method.endswith("/requestApproval")
-                  or (method == "item/tool/requestUserInput" and
-                      self._items.get((thread_id, params.get("itemId")), {}).get("type") == "mcpToolCall")):
-                if (type(request_id) not in (str, int) or not isinstance(thread_id, str)
-                        or not thread_id or thread_id not in self._attached):
-                    return
-                key = (thread_id, request_id)
-                if key in self._pending or key in self._finished:
-                    return
-                if not params.get("cwd"):
-                    message = dict(message, params=dict(params, cwd=self._cwd.get(thread_id)))
-                if (method == "item/fileChange/requestApproval"
-                        and all(isinstance(params.get(k), str) and params[k]
-                                for k in ("turnId", "itemId")) and (
-                        thread_id, params.get("itemId")) not in self._items):
-                    done = threading.Event()
-                    self._pending[key] = (done, params.get("turnId"))
-                    self._request_items[key] = params.get("itemId")
-                    self._trace("received", key, method)
-                    threading.Thread(target=self._fetch_file, args=(key, message, done, sock),
-                                     name="codex-file-card", daemon=True).start()
-                    return
-                consent = native_consent(message)
-                card = consent[0] if consent else approval_card(message, self._items.get((thread_id, params.get("itemId"))))
-                if card is None:
-                    card = handoff_card(message)
-                done = threading.Event()
-                self._pending[key] = (done, params.get("turnId"))
-                self._request_items[key] = params.get("itemId")
-                self._trace("received", key, method)
-                threading.Thread(target=self._mirror, args=(key, card, done, sock, denial_action(params),
-                                                          consent[1] if consent else None),
-                                 name="codex-card", daemon=True).start()
+                  or method == USER_INPUT_METHOD):
+                self._handle_request(message, sock)
+
+    def _begin_request(self, key, params, method):
+        """Register a request before starting its worker, under ``_lock``."""
+        done = threading.Event()
+        self._pending[key] = (done, params.get("turnId"))
+        self._request_items[key] = params.get("itemId")
+        self._trace("received", key, method)
+        return done
+
+    def _handle_request(self, message, sock):
+        """Route one validated native request while ``handle`` holds ``_lock``."""
+        request_id, method = message.get("id"), message["method"]
+        params = message.get("params") or {}
+        thread_id = params.get("threadId")
+        if (type(request_id) not in (str, int) or not isinstance(thread_id, str)
+                or not thread_id or thread_id not in self._attached):
+            return
+        key = (thread_id, request_id)
+        if key in self._pending or key in self._finished:
+            return
+        if not params.get("cwd"):
+            message = dict(message, params=dict(params, cwd=self._cwd.get(thread_id)))
+        if method == USER_INPUT_METHOD:
+            done = self._begin_request(key, params, method)
+            # Remember known consent so a missing history item can
+            # never downgrade it into an ordinary question.
+            is_consent = self._items.get((thread_id, params.get("itemId")), {}).get("type") == "mcpToolCall"
+            threading.Thread(target=self._mirror_questions,
+                             args=(key, message, done, sock, is_consent),
+                             name="codex-question", daemon=True).start()
+            return
+        if (method == "item/fileChange/requestApproval"
+                and all(isinstance(params.get(k), str) and params[k]
+                        for k in ("turnId", "itemId")) and (
+                thread_id, params.get("itemId")) not in self._items):
+            done = self._begin_request(key, params, method)
+            threading.Thread(target=self._fetch_file, args=(key, message, done, sock),
+                             name="codex-file-card", daemon=True).start()
+            return
+        consent = native_consent(message)
+        form = None if consent else mcp_input_form(message)
+        if form is not None:
+            done = self._begin_request(key, params, method)
+            threading.Thread(target=self._mirror_form, args=(key, form, done, sock, True),
+                             name="codex-tool-form", daemon=True).start()
+            return
+        card = consent[0] if consent else approval_card(message, self._items.get((thread_id, params.get("itemId"))))
+        if card is None:
+            card = handoff_card(message)
+        done = self._begin_request(key, params, method)
+        threading.Thread(target=self._mirror, args=(key, card, done, sock, denial_action(params),
+                                                  consent[1] if consent else None),
+                         name="codex-card", daemon=True).start()
 
     def _fetch_file(self, key, message, done, sock):
         # Joining during a permission hook may miss the earlier item/started.
@@ -1227,7 +1980,8 @@ class ApprovalSync:
                 # subscription for the next turn. Its lease must survive.
                 if self._generations.get(thread_id) != generation:
                     return
-                if any(key[0] == thread_id for key in self._pending):
+                if (any(key[0] == thread_id for key in self._pending)
+                        or thread_id in self._async_refreshing or self._async_recent.get(thread_id)):
                     return
                 self._attached.discard(thread_id)
                 self._generations.pop(thread_id, None)
@@ -1244,6 +1998,86 @@ class ApprovalSync:
                 # Older servers may not support unsubscribe. Closing the
                 # shared socket after its last active turn still detaches all.
                 pass
+
+    def _mirror_questions(self, key, message, done, sock, is_consent=False):
+        """One reviewable form; only a complete answer reaches the native request."""
+        # A late attach can miss item/started for connector consent. Read
+        # its native item before treating a tool's consent as a question.
+        form = user_input_form(message)
+        if form is not None:
+            verified, item = self._question_context(message, done)
+            if not verified or (is_consent and item is None):
+                form = None
+            elif item is not None:
+                form = connector_input_form(message, item)
+        if form is not None:
+            self._mirror_form(key, form, done, sock)
+        else:
+            self._mirror(key, handoff_card(message), done, sock)
+
+    def _question_context(self, message, done):
+        params, cursor = message["params"], None
+        found = None
+        matched = False
+        try:
+            for _ in range(4):
+                if done.is_set():
+                    return False, None
+                page = self._rpc("thread/items/list", {
+                    "threadId": params["threadId"], "turnId": params["turnId"],
+                    "limit": 100, "sortDirection": "desc", "cursor": cursor})
+                entries = page.get("data")
+                if not isinstance(entries, list):
+                    return False, None
+                for entry in entries:
+                    item = entry.get("item") if isinstance(entry, dict) else None
+                    if not isinstance(item, dict) or entry.get("turnId") != params["turnId"]:
+                        return False, None
+                    if item.get("id") == params["itemId"]:
+                        if matched or entry.get("completedAtMs") is not None:
+                            return False, None
+                        matched = True
+                        if item.get("type") == "mcpToolCall":
+                            found = item
+                cursor = page.get("nextCursor")
+                if cursor is None:
+                    return True, found
+                if not isinstance(cursor, str) or not cursor:
+                    return False, None
+        except (OSError, EOFError, ValueError, TypeError, AttributeError):
+            pass
+        return False, None
+
+    def _mirror_form(self, key, raw_card, done, sock, mcp=False):
+        """Preserve the native form response, never synthesize command permission."""
+        try:
+            card = dict(self.card_title(raw_card), post_id=self._card_id(key))
+            _, decision, answer = self.queue.submit(
+                card, float("inf"), resolved_elsewhere=done.is_set, admission_lock=self._lock)
+            if done.is_set():
+                return
+            if decision == "answer":
+                values = wire.interaction_values(card["interaction"], answer)
+                result = ({"action": "accept", "content": values} if mcp else
+                          {"answers": {name: {"answers": [value]} for name, value in values.items()}})
+            elif mcp and decision == "deny" and card["interaction"].get("can_decline"):
+                result = {"action": "decline"}
+            else:
+                return
+            if self.ownership_guard and not self.ownership_guard(key[0]):
+                self._suspend_thread(key[0])
+                return
+            with self._lock:
+                if (not done.is_set() and self._socket is sock
+                        and self._pending.get(key, (None, None))[0] is done):
+                    sock.send({"id": key[1], "result": result})
+                    self._audit_answer(card, decision)
+        except (OSError, EOFError):
+            self.close()
+        except (ValueError, TypeError, RecursionError, OverflowError):
+            # The relay validated this before accepting it. If an older
+            # transport bypassed validation, leave native ownership intact.
+            self._mirror(key, dict(raw_card, interaction=None), done, sock)
 
     def _mirror(self, key, card, done, sock, refusal="decline", native_answers=None):
         try:
@@ -1298,6 +2132,13 @@ class ApprovalSync:
             self._items.clear()
             self._cwd.clear()
             self._hook_events.clear()
+            self._async_cards.clear()
+            self._async_next.clear()
+            self._async_errors.clear()
+            self._async_unavailable.clear()
+            self._async_seen.clear()
+            self._async_recent.clear()
+            self._async_unsent.clear()
             for key in list(self._pending):
                 self._finish(key, terminal=False)
             for done, _result in self._responses.values():
@@ -1661,9 +2502,9 @@ class ApprovalHub:
                     self._reset_connections()
                 healthy = self._poll_once()
             except Exception as error:
-                print("codex observer: " + json.dumps({"event": "unavailable",
+                _diagnostic("codex observer: " + json.dumps({"event": "unavailable",
                       "operation": "reconnect" if request else "observe",
-                      "error_type": type(error).__name__}), file=sys.stderr)
+                      "error_type": type(error).__name__}))
                 with self._lock:
                     self._reconnect_error = self.RECONNECT_UNAVAILABLE
             finally:

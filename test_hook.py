@@ -733,7 +733,7 @@ class TestLabellerByDefault:
 
 class TestQuestionCards:
     """AskUserQuestion renders as the question with the phone's exact
-    option labels, one card per question — and the wrist's answers go
+    option labels, one reviewable form — and the wrist's answers go
     back as the terminal's do: the call allowed with ``answers`` filled in."""
 
     EVENT_INPUT = {"questions": [{
@@ -870,7 +870,7 @@ class TestQuestionCards:
         refusal; an allow without updatedInput is dropped for a tool that
         needs the user (runHooks guard, #563)."""
         port, queue = live_relay
-        self._answer_in_turn(queue, ["Del hele ugen i to"])
+        self._answer_in_turn(queue, [json.dumps({"version": 1, "values": {"q0": "Del hele ugen i to"}})])
         result = self._run_hook(self.EVENT_INPUT, port, tmp_path, monkeypatch)
         assert _behavior(result) == "allow"
         updated = result["decision"]["updatedInput"]
@@ -885,21 +885,23 @@ class TestQuestionCards:
         wrist, and Claude took one label for the whole answer."""
         port, queue = live_relay
         seen = []
-        self._answer_in_turn(queue, ["Luxon", "Time zones"], seen)
+        self._answer_in_turn(queue, [json.dumps({"version": 1, "values": {"q0": "Luxon", "q1": ["Time zones"]}})], seen)
         result = self._run_hook(self.TWO_QUESTIONS, port, tmp_path, monkeypatch)
         assert _behavior(result) == "allow"
         assert result["decision"]["updatedInput"]["answers"] == {
             "Which library?": "Luxon", "Which features?": ["Time zones"]}
-        assert [c["options"] for c in seen] == [
+        assert len(seen) == 1
+        fields = seen[0]["interaction"]["fields"]
+        assert [f["options"] for f in fields] == [
             ["date-fns", "Luxon"], ["Parsing", "Time zones", "Formatting"]]
-        assert seen[0]["headline"] == "1 of 2 · Which library?"
-        assert seen[1]["headline"] == "2 of 2 · Which features?"
+        assert fields[0]["label"] == "Library\nWhich library?"
+        assert fields[1]["label"] == "Features\nWhich features?"
 
     def test_a_question_left_unanswered_leaves_all_of_them_to_the_terminal(
             self, live_relay, tmp_path, monkeypatch):
         """Half an answer is not an answer: the terminal asks them all."""
         port, queue = live_relay
-        self._answer_in_turn(queue, ["Luxon"])
+        self._answer_in_turn(queue, [json.dumps({"version": 1, "values": {"q0": "Luxon"}})])
         result = self._run_hook(self.TWO_QUESTIONS, port, tmp_path, monkeypatch,
                                 wait="1.5")
         assert _behavior(result) == "escalate"
@@ -929,16 +931,16 @@ class TestQuestionCards:
 
         def ask(card, policy, project=None):
             waits.append(policy["relay_wait"])
-            time.sleep(0.2)
-            return "answer", card["options"][0]
+            return "answer", json.dumps({"version": 1, "values": {
+                "q0": "Luxon", "q1": ["Time zones"]}})
 
         verdict, answers = crc.ask_questions(
             {}, self.TWO_QUESTIONS, {"relay_wait": 10.0}, ask=ask)
         assert verdict == "answer" and len(answers) == 2
-        assert waits[0] == 10.0 and waits[1] < 9.9
+        assert waits == [10.0]
 
     def test_a_deny_on_any_card_denies_the_call(self):
-        replies = iter([("answer", "Luxon"), ("deny", None)])
+        replies = iter([("deny", None)])
         verdict, answers = crc.ask_questions(
             {}, self.TWO_QUESTIONS, {"relay_wait": 10.0},
             ask=lambda card, policy, project=None: next(replies))
@@ -956,8 +958,8 @@ class TestQuestionCards:
         assert len(asked) == 1
 
     # Claude Code 2.1.300's extended form (behind a feature flag): a
-    # question of kind "text" or "number" carries no options. The wrist
-    # can only choose, so it has no answer to give one.
+    # question of kind "text" or "number" carries no options. These need
+    # a validated form response, never an Allow without updatedInput.
     TYPED = {"questions": [
         {"question": "What should the branch be called?", "header": "Branch",
          "kind": "text"}]}
@@ -985,30 +987,38 @@ class TestQuestionCards:
         threading.Thread(target=wearer, daemon=True).start()
         return seen, stop
 
-    @pytest.mark.parametrize("asked", ["TYPED", "MIXED"])
-    def test_a_question_without_options_stays_in_the_terminal(
+    @pytest.mark.parametrize("asked", ["TYPED", "MIXED", "EVENT_INPUT", "TWO_QUESTIONS"])
+    def test_an_old_client_cannot_allow_a_typed_form_without_answers(
             self, asked, live_relay, tmp_path, monkeypatch):
-        """2026-10-15: a typed question went to the wrist as an Allow/Deny
-        card, and the Allow went back with no answers — which Claude Code
-        drops for AskUserQuestion (runHooks wants updatedInput), so the
-        wearer's tap did nothing. No card is sent for a call holding such
-        a question, not even its other questions: half an answer is not an
-        answer, and the terminal asks them all."""
+        """An older client sees a handoff; a forged Allow cannot consume it.
+        Expiry leaves the original request with the native terminal."""
         port, queue = live_relay
         seen, stop = self._eager_wearer(queue)
         try:
             result = self._run_hook(getattr(self, asked), port, tmp_path,
                                     monkeypatch, wait="1.5")
+            # The expired form is followed by a read-only native report.
+            # Wait for the polling wearer to see that too: depending on
+            # scheduling it used to see either one or two cards before stop.
+            _wait_until(lambda: any(tapproval_wire.valid_handoff_report(c.get("interaction"))
+                                    for c in seen), what="the native handoff report")
         finally:
             stop.set()
         assert _behavior(result) == "escalate"
-        assert seen == [], "no card reaches the wrist"
+        forms = [c for c in seen if tapproval_wire.valid_interaction(c.get("interaction"))]
+        reports = [c for c in seen if tapproval_wire.valid_handoff_report(c.get("interaction"))]
+        assert len(seen) == 2 and len(forms) == len(reports) == 1
+        assert forms[0]["kind"] == "handoff" and forms[0]["interaction"]["version"] == 1
+        assert reports[0]["kind"] == "handoff" and reports[0]["session_id"] == "s"
+        assert not queue.decide(forms[0]["id"], "allow")
+        assert not queue.decide(reports[0]["id"], "allow")
+        assert queue.pending() == reports
         entry = json.loads(log_lines(tmp_path / "a.jsonl")[-1])
-        assert entry["watch"] == "skipped-typed-answer"
+        assert entry["watch"] == "none"
         assert entry["effective"] == "escalate", \
             "the prompt is at the Mac, so the dashboard still counts it there"
 
-    def test_ask_questions_never_asks_a_typed_question(self):
+    def test_plain_answer_does_not_bypass_typed_form_validation(self):
         asked = []
 
         def ask(card, policy, project=None):
@@ -1018,13 +1028,26 @@ class TestQuestionCards:
         for tool_input in (self.TYPED, self.MIXED, {"questions": "junk"}):
             assert crc.ask_questions({}, tool_input, {"relay_wait": 10.0},
                                      ask=ask) == ("none", None)
-        assert asked == []
+        assert len(asked) == 2
+        assert all(card.get("interaction") for card in asked)
 
-    # Claude marks a question multiSelect when more than one option may
-    # be chosen. The card says so, and the watch sends every label it
-    # picked as one string, one label per line: a label never holds a
-    # line break (_questions flattens whitespace), and a string travels
-    # unchanged over every path — relay, bridge, iCloud's Decision record.
+    @pytest.mark.parametrize("asked,values,expected", [
+        ("TYPED", {"q0": "feature/example"}, {"What should the branch be called?": "feature/example"}),
+        ("MIXED", {"q0": "Luxon", "q1": 3}, {"Which library?": "Luxon", "How many retries?": "3"}),
+    ])
+    def test_typed_and_mixed_form_answers_reach_the_native_hook(
+            self, asked, values, expected, live_relay, tmp_path, monkeypatch):
+        port, queue = live_relay
+        self._answer_in_turn(queue, [json.dumps({"version": 1, "values": values})])
+        original = getattr(self, asked)
+        result = self._run_hook(original, port, tmp_path, monkeypatch)
+        assert _behavior(result) == "allow"
+        assert result["decision"]["updatedInput"] == dict(original, answers=expected)
+        entry = json.loads(log_lines(tmp_path / "a.jsonl")[-1])
+        assert "answer" not in entry, "typed replies are not audit-log text"
+
+    # Full forms preserve labels as arrays, including any embedded line
+    # breaks. Only a native multi-select Other reply is converted to text.
 
     def test_a_multi_select_question_says_so_on_its_card(self):
         cards = crc.question_cards({}, self.TWO_QUESTIONS)
@@ -1034,7 +1057,8 @@ class TestQuestionCards:
     def test_several_labels_go_back_as_a_list(self):
         """2.1.300 takes a list of labels for a multiSelect question, as its
         own dialog gives them, and tells Claude "A, B"."""
-        replies = iter([("answer", "Luxon"), ("answer", "Parsing\nTime zones")])
+        replies = iter([("answer", json.dumps({"version": 1, "values": {
+            "q0": "Luxon", "q1": ["Parsing", "Time zones"]}}))])
         verdict, answers = crc.ask_questions(
             {}, self.TWO_QUESTIONS, {"relay_wait": 10.0},
             ask=lambda card, policy, project=None: next(replies))
@@ -1043,8 +1067,9 @@ class TestQuestionCards:
                            "Which features?": ["Parsing", "Time zones"]}
 
     def test_one_label_on_a_multi_select_card_is_still_a_list(self):
-        """A watch older than multi-select taps one option."""
-        replies = iter([("answer", "Luxon"), ("answer", "Formatting")])
+        """Single selection still retains native multi-select cardinality."""
+        replies = iter([("answer", json.dumps({"version": 1, "values": {
+            "q0": "Luxon", "q1": ["Formatting"]}}))])
         _, answers = crc.ask_questions(
             {}, self.TWO_QUESTIONS, {"relay_wait": 10.0},
             ask=lambda card, policy, project=None: next(replies))
@@ -1053,14 +1078,16 @@ class TestQuestionCards:
     def test_a_reply_that_is_not_the_options_is_passed_on_in_words(self):
         """Nothing is guessed: words that are not the card's labels go to
         Claude as they are, and Claude Code tells it to read them."""
-        replies = iter([("answer", "Luxon"), ("answer", "Parsing\nSomething else")])
+        replies = iter([("answer", json.dumps({"version": 1, "values": {
+            "q0": "Luxon", "q1": ["Parsing", "Something else"]}}))])
         _, answers = crc.ask_questions(
             {}, self.TWO_QUESTIONS, {"relay_wait": 10.0},
             ask=lambda card, policy, project=None: next(replies))
         assert answers["Which features?"] == "Parsing\nSomething else"
 
     def test_a_single_choice_answer_is_never_split(self):
-        replies = iter([("answer", "date-fns\nLuxon"), ("answer", "Parsing")])
+        replies = iter([("answer", json.dumps({"version": 1, "values": {
+            "q0": "date-fns\nLuxon", "q1": ["Parsing"]}}))])
         _, answers = crc.ask_questions(
             {}, self.TWO_QUESTIONS, {"relay_wait": 10.0},
             ask=lambda card, policy, project=None: next(replies))
@@ -1069,13 +1096,14 @@ class TestQuestionCards:
     def test_several_labels_reach_the_hook_through_the_relay(
             self, live_relay, tmp_path, monkeypatch):
         port, queue = live_relay
-        self._answer_in_turn(queue, ["Luxon", "Parsing\nTime zones\nFormatting"])
+        self._answer_in_turn(queue, [json.dumps({"version": 1, "values": {
+            "q0": "Luxon", "q1": ["Parsing", "Time zones", "Formatting"]}})])
         result = self._run_hook(self.TWO_QUESTIONS, port, tmp_path, monkeypatch)
         assert _behavior(result) == "allow"
         assert result["decision"]["updatedInput"]["answers"]["Which features?"] == [
             "Parsing", "Time zones", "Formatting"]
         entry = json.loads(log_lines(tmp_path / "a.jsonl")[-1])
-        assert '"Which features?"="Parsing, Time zones, Formatting"' in entry["answer"]
+        assert "answer" not in entry, "form replies may include private Other text"
 
     def test_codex_does_not_invent_answers_for_multiple_questions(self, live_relay, tmp_path,
                                                 monkeypatch):
@@ -1091,6 +1119,66 @@ class TestQuestionCards:
         assert crc.ask_questions(
             {}, self.EVENT_INPUT, {"relay_wait": 10.0},
             ask=lambda card, policy, project=None: ("allow", None)) == ("none", None)
+
+    def test_ordinary_questions_use_one_reviewable_form(self):
+        asked = []
+
+        def answer(card, policy, project=None):
+            asked.append(card)
+            assert len(card["interaction"]["fields"]) == 2
+            return "answer", json.dumps({"version": 1, "values": {
+                "q0": "Luxon", "q1": ["Parsing", "Time zones"]}})
+
+        result = crc.ask_questions({}, self.TWO_QUESTIONS, {"relay_wait": 10.0}, ask=answer)
+        assert result == ("answer", {"Which library?": "Luxon", "Which features?": ["Parsing", "Time zones"]})
+        assert len(asked) == 1
+
+    def test_prefilled_response_cannot_override_the_wearers_answers(self, live_relay, tmp_path, monkeypatch):
+        port, queue = live_relay
+        original = dict(self.TWO_QUESTIONS, response="Model pre-filled reply", answers={"Which library?": "date-fns"})
+        self._answer_in_turn(queue, [json.dumps({"version": 1, "values": {
+            "q0": "Luxon", "q1": ["Parsing"]}})])
+        result = self._run_hook(original, port, tmp_path, monkeypatch)
+        updated = result["decision"]["updatedInput"]
+        assert updated["questions"] == original["questions"]
+        assert updated["answers"] == {"Which library?": "Luxon", "Which features?": ["Parsing"]}
+        assert "response" not in updated
+        assert original["response"] == "Model pre-filled reply", "do not mutate native request data"
+
+    def test_full_form_preserves_more_than_four_questions_options_and_exact_text(self):
+        questions = [{"header": "Choices", "question": "Which %d?" % n, "options": [
+            {"label": "Choice %d\n  exact spacing" % i, "description": "Reason %d" % i}
+            for i in range(6)]} for n in range(5)]
+        schema, names = crc.question_form({"questions": questions})
+        assert names == [q["question"] for q in questions]
+        assert len(schema["fields"]) == 5
+        for index, field in enumerate(schema["fields"]):
+            assert field["label"] == "Choices\nWhich %d?" % index
+            assert field["options"] == [o["label"] for o in questions[index]["options"]]
+            assert field["option_details"] == [o["description"] for o in questions[index]["options"]]
+
+    @pytest.mark.parametrize("change", [
+        {"preview": "unrendered visual"}, {"question": ""}, {"header": None},
+        {"options": "", "kind": "text"}, {"options": 0, "kind": "text"},
+        {"options": [], "kind": "text", "multiSelect": True},
+        {"question": "x" * 2001}, {"options": [{"label": "A", "preview": "unrendered context"}]},
+    ])
+    def test_unsupported_choice_fields_leave_the_entire_request_at_the_terminal(self, change):
+        original = self.TWO_QUESTIONS["questions"]
+        questions = [original[0], dict(original[1], **change)]
+        asked = []
+        assert crc.ask_questions({}, {"questions": questions}, {},
+                                 ask=lambda *a, **k: asked.append(a)) == ("none", None)
+        assert not asked
+
+    @pytest.mark.parametrize("values", [
+        {"q0": "Luxon"}, {"q0": "Luxon", "q1": "Parsing"},
+        {"q0": "Luxon", "q1": ["Parsing", "Parsing"]}, {"q0": "", "q1": ["Parsing"]},
+    ])
+    def test_partial_or_malformed_choice_form_is_not_a_native_answer(self, values):
+        assert crc.ask_questions({}, self.TWO_QUESTIONS, {}, ask=lambda *a, **k: (
+            "answer", json.dumps({"version": 1, "values": values}))) == ("none", None)
+
 
 
 class TestThePlanCard:

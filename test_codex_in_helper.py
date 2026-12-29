@@ -448,6 +448,44 @@ class TestCodexCatalog:
         with pytest.raises(OSError):
             cx._read_database_catalog(open_paths=set())
 
+    @pytest.mark.parametrize("failure", ["setup", "probe", "fallback", "progress"])
+    def test_failed_catalog_open_closes_its_connection(self, tmp_path, monkeypatch, failure):
+        import sqlite3
+        import codex_sessions as cx
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+        self.database(tmp_path)
+        opened, connect = [], sqlite3.connect
+
+        class FailingConnection(sqlite3.Connection):
+            def execute(self, query, *args, **kwargs):
+                if ((failure in ("setup", "fallback") and query == "PRAGMA query_only=ON")
+                        or (failure == "probe" and query == "PRAGMA table_info(threads)")):
+                    raise sqlite3.DatabaseError("synthetic initialization failure")
+                return super().execute(query, *args, **kwargs)
+
+            def set_progress_handler(self, *args):
+                if failure == "progress":
+                    raise sqlite3.DatabaseError("synthetic initialization failure")
+                return super().set_progress_handler(*args)
+
+        def failing_connect(address, **kwargs):
+            if failure == "fallback" and "immutable=1" not in address:
+                raise sqlite3.OperationalError("unable to open database file")
+            connection = connect(address, factory=FailingConnection, **kwargs)
+            opened.append(connection)
+            return connection
+
+        monkeypatch.setattr(sqlite3, "connect", failing_connect)
+        try:
+            with pytest.raises(sqlite3.DatabaseError, match="synthetic initialization failure"):
+                cx._open_database()
+            assert len(opened) == 1
+            with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+                opened[0].execute("SELECT 1")
+        finally:
+            for connection in opened:
+                connection.close()
+
     def test_disconnected_native_transport_can_read_the_native_database(self):
         import codex_sessions as cx
         class MissingClient:
@@ -818,6 +856,27 @@ class TestCodexThreads:
             "kind": "code", "text": "print('ok')", "lang": "python"}
         assert info["reset"] is True and info["mark"] == path.stat().st_size
 
+    @pytest.mark.parametrize("channel", ["analysis", "summary"])
+    @pytest.mark.parametrize("warm", [False, True], ids=["cold", "incremental"])
+    def test_private_channels_never_become_conversation_turns(self, tmp_path, channel, warm):
+        import codex_sessions as cx
+        path = tmp_path / "rollout.jsonl"
+        path.write_text(self._message("user", "Keep this visible"))
+        mark = cx.thread_info(str(path), 0)["mark"] if warm else 0
+        with path.open("a") as handle:
+            handle.write(self._line("response_item", {
+                "type": "message", "role": "assistant", "channel": channel,
+                "content": [{"type": "output_text", "text": "Hidden fixture message"}]}))
+            for public in (None, "commentary", "final"):
+                handle.write(self._line("response_item", {
+                    "type": "message", "role": "assistant", "channel": public,
+                    "content": [{"type": "output_text", "text": "Visible " + str(public)}]}))
+        info = cx.thread_info(str(path), mark)
+        expected = [] if warm else ["Keep this visible"]
+        expected.extend(["Visible None", "Visible commentary", "Visible final"])
+        assert [turn["text"] for turn in info["turns"]] == expected
+        assert info["mark"] == path.stat().st_size
+
     @staticmethod
     def _memory_citation(body="MEMORY.md:10-12|note=[fixture provenance]"):
         return ("<oai-mem-citation>\n<citation_entries>\n" + body
@@ -1126,8 +1185,9 @@ class TestCodexThreads:
             handle.write(self._line("event_msg", {"type": "turn_aborted"}))
         assert cx.thread_info(str(path))["state"] == "idle"
 
+    @pytest.mark.parametrize("channel", ["analysis", "summary"])
     def test_private_and_malformed_records_do_not_break_a_run_and_replacement_resets_it(self,
-                                                                                      tmp_path):
+                                                                                      tmp_path, channel):
         import codex_sessions as cx
         path = tmp_path / "rollout.jsonl"
         path.write_text(self._call("exec_command", "a"))
@@ -1135,7 +1195,7 @@ class TestCodexThreads:
         with path.open("a") as handle:
             handle.write("bad json\n" + self._line("response_item", {"type": "reasoning"})
                          + self._line("response_item", {"type": "message", "role": "assistant",
-                             "channel": "analysis", "content": [{"type": "output_text",
+                             "channel": channel, "content": [{"type": "output_text",
                                                                      "text": "secret"}]})
                          + self._call("exec_command", "b"))
         assert cx.thread_info(str(path), first["mark"])["turns"][0]["text"] == "Ran 2 commands"

@@ -68,7 +68,7 @@ class TestRelayTunnelToken:
                 "/tunnel"} <= {p for _, p in hidden}
         assert all(p.startswith("/admin/") or p in ("/pair", "/enroll", "/card",
                                                      "/heartbeat", "/bridge-status",
-                                                     "/tunnel", "/codex/attach")
+                                                     "/tunnel", "/codex/attach", "/interaction/handoff")
                    for _, p in hidden)
         for method, path in hidden:
             status, _ = relay_call(base + "/t/s3cret" + path, method=method)
@@ -2188,8 +2188,9 @@ class TestTheSharedWireModule:
         # struct (2026-10-23): ChaCha20's words, for the sealed travel road.
         # base64 (2026-10-23): the travel envelope's inner body (#645 phase 3).
         # time (2026-10-24): signed_header's stamp, inside the function.
+        # ipaddress: validate IPv6 literals in email/URI form answers.
         assert names == {"__future__", "base64", "hashlib", "json", "os", "re", "hmac",
-                         "struct", "time", "urllib"}, names
+                         "struct", "time", "urllib", "math", "datetime", "ipaddress"}, names
 
     def test_one_signed_header_for_every_caller(self):
         """The hook, the relay's admin calls and --status each built the
@@ -2208,6 +2209,25 @@ class TestTheSharedWireModule:
     def test_the_hook_and_the_dashboard_read_lines_one_way(self):
         assert crc._json_object is watch_dashboard._json_object is tapproval_wire.json_object
 
+    @staticmethod
+    def _literal_or_pattern(value):
+        try:
+            ast.literal_eval(value)
+            return True
+        except (ValueError, TypeError):
+            return (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+                    and isinstance(value.func.value, ast.Name)
+                    and (value.func.value.id, value.func.attr) == ("re", "compile")
+                    and all(isinstance(arg, ast.Constant) for arg in value.args)
+                    and not value.keywords)
+
+    def test_import_guard_accepts_data_but_refuses_work_hidden_in_data(self):
+        for expression in ('{"version": 1, "type": "report"}', 're.compile("pattern")', '2000'):
+            assert self._literal_or_pattern(ast.parse(expression, mode="eval").body)
+        for expression in ('{"stamp": time.time()}', 'dict(version=1)',
+                           're.compile(open("file").read())', 're.compile(**settings)'):
+            assert not self._literal_or_pattern(ast.parse(expression, mode="eval").body)
+
     def test_it_does_nothing_at_import_but_name_things(self):
         """Top level: the docstring, imports, functions, and constants that
         are literals or compiled patterns. Nothing that reads a file, a
@@ -2218,12 +2238,7 @@ class TestTheSharedWireModule:
             if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
                 continue                                    # the docstring
             assert isinstance(node, ast.Assign), ast.dump(node)[:120]
-            value = node.value
-            ok = isinstance(value, ast.Constant) or (
-                isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
-                and isinstance(value.func.value, ast.Name)
-                and (value.func.value.id, value.func.attr) == ("re", "compile"))
-            assert ok, ast.dump(node)[:120]
+            assert self._literal_or_pattern(node.value), ast.dump(node)[:120]
 
     def test_a_hook_without_it_leaves_the_question_with_the_person(self, tmp_path):
         """No decision on stdout and a failing exit: Claude Code then asks
