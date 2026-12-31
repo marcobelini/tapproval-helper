@@ -114,7 +114,7 @@ class Risk(IntEnum):
 # One number the whole install can be identified by. Surfaced by --status
 # and by the relay's /health, so a support question ("what are you
 # running?") has an answer that does not depend on the user knowing.
-__version__ = "1.1.174"
+__version__ = "1.1.176"
 
 # The project's own public page. Not a deployment hostname — those belong
 # in site-rules.json — but a constant of the project itself, the same way
@@ -126,6 +126,10 @@ PROJECT_SITE = "https://tapproval.thoughtfulsteward.org"
 # prompts must never expire on the user — a card stands until it is
 # answered somewhere, and answering it elsewhere retracts it at once.
 RELAY_WAIT_SECONDS = 86400
+# Unlike PermissionRequest, Elicitation runs before the native dialog.
+# Bound this wait so an absent Watch cannot hide that dialog for a day.
+ELICITATION_WAIT_SECONDS = 120
+ELICITATION_HOOK_TIMEOUT = ELICITATION_WAIT_SECONDS + 10
 # A relay that dies holding a card cuts the hook's connection, and the
 # card was gone from the wrist for good (2026-10-23: a user's two cards,
 # lost to a helper restart). Its replacement is usually listening within
@@ -6183,16 +6187,26 @@ def plan_decision(chosen, options=None):
     that offered "auto-accept edits" must not be answered into auto mode
     (2026-10-16 review, S13). The phone's old "Approve & auto mode" counts
     as the auto row it was."""
-    said = " ".join(str(chosen or "").split())
+    if not isinstance(chosen, str) or not chosen.strip() or len(chosen) > ANSWER_CHARS:
+        return None, "", None
+    said = chosen
+    if said not in PLAN_MODES and " ".join(said.split()) in PLAN_MODES:
+        return None, "", None  # A changed label must not become a permission grant.
     if said in PLAN_MODES:
         if options is not None:
-            offered = {" ".join(str(o).split()) for o in options}
+            if not isinstance(options, list) or not all(isinstance(o, str) for o in options):
+                return None, "", None
+            offered = set(options)
             if PLAN_AUTO in offered:
                 offered.add(PLAN_AUTO_PHONE)
             if said not in offered:
                 return None, "", None
         return "allow", "", PLAN_MODES[said]
-    edits = said[len(PLAN_EDITS):].strip() if said.startswith(PLAN_EDITS) else said
+    edits = said[len(PLAN_EDITS):] if said.startswith(PLAN_EDITS) else said
+    if said.startswith(PLAN_EDITS) and edits.startswith(" "):
+        edits = edits[1:]  # Remove only the wire separator, not the wearer's formatting.
+    if not edits.strip():
+        return None, "", None
     return ("deny", "The user asks for changes to the plan, from their "
             "watch: %s. Revise the plan and present it again." % edits, None)
 
@@ -6264,6 +6278,56 @@ def _question_entries(tool_input):
     return found
 
 
+def question_form(tool_input):
+    """Normalize all Claude questions without losing native text.
+
+    Native answers are keyed by question text. Duplicate questions are
+    ambiguous and remain at the native client. Unknown extended fields
+    are not silently discarded.
+    """
+    questions = tool_input.get("questions") if isinstance(tool_input, dict) else None
+    if not isinstance(questions, list) or not questions:
+        return None
+    fields, names = [], []
+    for index, question in enumerate(questions):
+        if (not isinstance(question, dict)
+                or set(question) - {"question", "header", "options", "multiSelect", "kind"}
+                or not isinstance(question.get("question"), str)
+                or not question["question"].strip() or question["question"] in names
+                or not isinstance(question.get("header", ""), str)
+                or type(question.get("multiSelect", False)) is not bool):
+            return None
+        label, header = question["question"], question.get("header", "")
+        if header and header != label:
+            label = header + "\n" + label
+        field = {"id": "q%d" % index, "label": label, "required": True}
+        options = question.get("options")
+        if options is not None and not isinstance(options, list):
+            return None
+        if options:
+            if (not isinstance(options, list) or question.get("kind") not in (None, "choice")
+                    or any(not isinstance(option, dict) or set(option) - {"label", "description"}
+                           for option in options)):
+                return None
+            multi = question.get("multiSelect", False)
+            field.update(kind="multi" if multi else "single", options=[o.get("label") for o in options],
+                         option_details=[o.get("description", "") for o in options], allow_other=True)
+            if multi:
+                field["min_items"] = 1
+            else:
+                field.update(min_length=1, max_length=ANSWER_CHARS)
+        elif question.get("kind") in ("text", "number") and not question.get("multiSelect", False):
+            field["kind"] = question["kind"]
+            if field["kind"] == "text":
+                field.update(min_length=1, max_length=ANSWER_CHARS)
+        else:
+            return None
+        fields.append(field)
+        names.append(question["question"])
+    schema = wire.interaction_schema(fields, can_decline=True)
+    return (schema, names) if schema is not None else None
+
+
 def _questions(tool_input):
     """Each question as (text, option labels, whether several may be
     chosen); one empty question when there are none."""
@@ -6273,26 +6337,18 @@ def _questions(tool_input):
 
 
 def questions_need_typing(tool_input):
-    """Whether an AskUserQuestion call holds a question the wrist cannot
-    answer: one without options to choose from. Claude Code 2.1.300's
-    extended form (behind a feature flag) asks questions of kind "text"
-    or "number", which carry none; malformed input carries none either.
-    The wrist only chooses, and an Allow on such a card went back with no
-    answers, which Claude Code drops (2026-10-15)."""
+    """Whether an AskUserQuestion call holds a question an older watch cannot
+    answer: one without options to choose from. That app only chooses, and
+    an Allow on such a card went back with no answers, which Claude Code
+    drops (2026-10-15)."""
     return any(not options for _, options, _multi in _questions(tool_input))
 
 
 def question_cards(card, tool_input, headline_chars=HEADLINE_CHARS,
                    detail_chars=DETAIL_CHARS):
-    """One card per question of an AskUserQuestion call, in order.
-
-    Each is ``card`` — the call's card, fingerprint and session included,
-    so the relay can still withdraw it when the terminal answers — with
-    that question's words and labels. With more than one question the
-    headline says which ("1 of 2 · …"): until 2026-10-15 only the first
-    reached the wrist, and Claude took its one label for every answer.
-    A question that allows several answers says so (``multi_select``);
-    a watch older than that field taps one, which is still an answer.
+    """One card per question: the preview for classification and notification
+    text, and what an older watch answers (_ask_in_turn). A watch that shows
+    forms answers question_form instead, every field and option in one card.
     """
     found = _question_entries(tool_input) or [("", "", [], False)]
     cards = []
@@ -6979,6 +7035,16 @@ def ask_watch(card, policy, project=None):
         return "none", None
     decision = answer.get("decision")
     if decision == "answer" and answer.get("answer"):
+        if card.get("interaction") is not None:
+            try:
+                wire.interaction_values(card["interaction"], answer["answer"])
+            except (ValueError, TypeError, RecursionError, OverflowError):
+                return "none", None
+            return "answer", answer["answer"]
+        if card.get("plan_card"):
+            if plan_decision(answer["answer"], card.get("options") or [])[0] is None:
+                return "none", None
+            return "answer", answer["answer"]
         return "answer", str(answer["answer"])[:ANSWER_CHARS]
     if decision == "allow" and answer.get("dont_ask") is True:
         # The terminal's "don't ask again", tapped on a watch that showed
@@ -6987,23 +7053,155 @@ def ask_watch(card, policy, project=None):
     return (decision if decision in ("allow", "deny") else "none"), None
 
 
-def ask_questions(card, tool_input, policy, project=None, ask=None):
-    """Ask every question of an AskUserQuestion call on the wrist, in turn.
+def native_handoff_notice(event):
+    """Only identity metadata, never URLs, prompts or submitted form content.
 
-    Returns ``("answer", {question text: label})`` once every card has an
-    answer — the shape the terminal hands the tool (2.1.300's input schema
-    ``answers``). A deny on any card denies the call. Anything else — a card
-    timed out, withdrawn because the terminal answered, the relay gone —
-    is ``("none", None)``: half an answer is not an answer, so the terminal
-    asks them all. The cards share the one wait the hook was given. A call
-    holding a question the wrist cannot answer (questions_need_typing)
-    sends no card at all.
+    Form hooks may lack a request identity. Such reports cannot be cleared
+    by a later result guessed from its session, server or arrival order.
+    Notification's documented fields do not establish that identity either.
+    """
+    if not isinstance(event, dict):
+        return None
+    hook = event.get("hook_event_name")
+    if hook in ("Elicitation", "ElicitationResult"):
+        mode = event.get("mode", "form")
+        if mode not in ("form", "url") or (mode == "form" and "url" in event):
+            return None
+        kind = "browser" if mode == "url" else "form"
+        server, request_id = event.get("mcp_server_name"), event.get("elicitation_id")
+    elif hook in (None, "PermissionRequest") and event.get("tool_name") == "AskUserQuestion":
+        kind, server, request_id = "question", None, None
+    else:
+        return None
+    notice = {"version": 1, "event": "native-response" if hook == "ElicitationResult" else "reported",
+              "kind": kind, "session_id": event.get("session_id"), "server": server,
+              "request_id": request_id, "project": repository_name(event.get("cwd")) or ""}
+    if hook == "ElicitationResult":
+        notice["action"] = event.get("action")
+    return notice if wire.valid_handoff_notice(notice) else None
+
+
+def report_native_handoff(event, policy):
+    """Best-effort report; never wait for the wearer or change native input.
+
+    A short local request, with no repost or relay-start attempt, lets the
+    native dialog proceed even if the relay is gone. Failure says nothing
+    on stdout and never logs private event data.
+    """
+    import urllib.parse
+    import urllib.request
+    try:
+        if (str(policy.get("mode", "shadow")).lower() != "enforce"
+                or not _relay_wait(policy) > 0):
+            return False
+        notice = native_handoff_notice(event)
+        relay = str(policy.get("relay") or "").strip().rstrip("/")
+        address = urllib.parse.urlsplit(relay)
+        if (notice is None or address.scheme not in ("http", "https")
+                or address.hostname not in ("127.0.0.1", "::1", "localhost")
+                or address.username is not None or address.password is not None
+                or address.query or address.fragment):
+            return False
+        key = _relay_key(policy)
+        if not key:
+            return False
+        request, nonce = _signed_post(key, relay + "/interaction/handoff", json.dumps(notice).encode("utf-8"))
+        with urllib.request.urlopen(request, timeout=1.0) as reply:
+            raw, status = reply.read(4097), reply.status
+            proof = reply.headers.get("X-Tapproval-Proof2") or ""
+        if len(raw) > 4096 or status != 200 or not wire.proves_relay(key, nonce, status, raw, proof):
+            return False
+        result = json.loads(raw)
+        return isinstance(result, dict) and result.get("recorded") is True
+    except Exception:  # noqa: BLE001 — reporting cannot interrupt native input
+        return False
+
+
+def elicitation_card(event):
+    """An MCP form, without inventing consent or intercepting browser auth.
+
+    The hook response belongs to this invocation, so no native request ID
+    is guessed from a transcript. Unsupported forms leave the native dialog
+    untouched. Old watches see a handoff, never a generic Allow button.
+    """
+    if (event.get("hook_event_name") != "Elicitation"
+            or event.get("mode", "form") != "form" or "url" in event
+            or not all(isinstance(event.get(k), str) and event[k].strip()
+                       for k in ("session_id", "mcp_server_name", "message"))
+            or len(event["session_id"]) > 64):
+        return None
+    requested = event.get("requested_schema")
+    schema = wire.mcp_form_schema(requested)
+    if schema is None:
+        return None
+    context = event["mcp_server_name"] + ": " + event["message"]
+    for key in ("title", "description"):
+        annotation = requested.get(key)
+        if annotation is not None:
+            if not isinstance(annotation, str):
+                return None
+            if annotation:
+                context += "\n" + annotation
+    if len(context) > 1500:
+        return None  # Do not hide or truncate the server's request/terms.
+    return {"kind": "handoff", "tier": "HIGH", "can_always": False,
+            "tool": "MCP input", "session_id": event["session_id"],
+            "headline": context,
+            "detail": "Answer on your computer if your Watch cannot show this form.",
+            "interaction": schema}
+
+
+def elicitation_response(event, policy):
+    """Only an explicit validated wrist answer becomes a native response.
+
+    No permission classification or quiet-mode rule applies to input.
+    A timeout, malformed reply or unavailable relay emits no decision;
+    Claude Code then shows its dialog. Answers never enter the audit log.
+    """
+    if str(policy.get("mode", "shadow")).lower() != "enforce" or not policy.get("relay"):
+        return None
+    card = elicitation_card(event)
+    wait = min(ELICITATION_WAIT_SECONDS, max(0.0, _relay_wait(policy)))
+    if wait <= 0:
+        return None
+    if not _watches_show_forms(policy):
+        # This hook runs before Claude Code's own dialog: waiting here for a
+        # card the watch cannot answer would only hide that dialog.
+        return None
+    if card is None:
+        report_native_handoff(event, policy)
+        return None
+    verdict, answer = ask_watch(card, dict(policy, relay_wait=wait),
+                               project=repository_name(event.get("cwd")))
+    if verdict == "deny":
+        return {"hookSpecificOutput": {"hookEventName": "Elicitation", "action": "decline"}}
+    if verdict != "answer":
+        report_native_handoff(event, policy)
+        return None
+    try:
+        values = wire.interaction_values(card["interaction"], answer)
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        report_native_handoff(event, policy)
+        return None
+    return {"hookSpecificOutput": {"hookEventName": "Elicitation", "action": "accept", "content": values}}
+
+
+def _watches_show_forms(policy):
+    """Whether the watch in use shows question forms, as the relay noted
+    beside its key file (tapproval_wire.watches_show_forms)."""
+    return wire.watches_show_forms(wire.forms_file(
+        os.path.expanduser(str(policy.get("auth_file") or AUTH_FILE))))
+
+
+def _ask_in_turn(card, tool_input, policy, project, ask):
+    """Every question as a card of its own, for a watch app from before the
+    forms. The cards share the one wait the hook was given. Half an answer
+    is not an answer: the terminal then asks them all.
     """
     import time
 
     if questions_need_typing(tool_input):
         return "none", None
-    ask = ask or ask_watch
     wait = _relay_wait(policy)
     deadline = time.monotonic() + wait
     answers = {}
@@ -7020,26 +7218,51 @@ def ask_questions(card, tool_input, policy, project=None, ask=None):
         if verdict != "answer" or not chosen:
             return "none", None
         text, options, multi = questions[index]
-        answers[text] = _chosen_labels(chosen, options) if multi else chosen
+        # Several labels come one per line; as a list when each is one of
+        # the options, else the person's words as they came.
+        picked = chosen.split("\n") if multi else None
+        answers[text] = picked if picked and all(label in options for label in picked) else chosen
     return "answer", answers
 
 
-def _chosen_labels(chosen, options):
-    """A multi-select card's answer: the watch sends every label it picked,
-    one per line. As a list when each is one of the card's options — the
-    shape 2.1.300's dialog hands the tool for a multiSelect question.
-    Otherwise the words as they came: nothing is guessed, and Claude Code
-    tells Claude to read an answer that is not an option."""
-    picked = chosen.split("\n")
-    return picked if all(label in options for label in picked) else chosen
+def ask_questions(card, tool_input, policy, project=None, ask=None):
+    """Review every question together, then send one complete native answer.
 
-
-def _answers_in_words(answers):
-    """The terminal's own rendering of answers ("Q"="A", …), for a channel
-    that carries only words. Several labels read "A, B", as there."""
-    return ", ".join('"%s"="%s"' % (question, ", ".join(answer)
-                                    if isinstance(answer, list) else answer)
-                     for question, answer in answers.items())
+    A decline denies the call. Timeout, withdrawal, malformed/partial
+    answers and unsupported fields leave the entire request at the native
+    client. Choice answers never become command permission. A watch app
+    that does not show forms is asked in turn (_ask_in_turn).
+    """
+    if not _watches_show_forms(policy):
+        return _ask_in_turn(card, tool_input, policy, project, ask or ask_watch)
+    form = question_form(tool_input)
+    if form is None:
+        return "none", None
+    schema, names = form
+    one = dict(card, kind="handoff", interaction=schema, can_always=False,
+               headline="Your agent has a question",
+               detail="Answer on an updated Watch, or continue on your computer or iPhone.")
+    for key in ("options", "option_details", "question_header", "multi_select"):
+        one.pop(key, None)
+    verdict, answer = (ask or ask_watch)(one, policy, project=project)
+    if verdict == "deny":
+        return "deny", None
+    if verdict != "answer":
+        return "none", None
+    try:
+        values = wire.interaction_values(schema, answer)
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return "none", None
+    answers = {}
+    for index, name in enumerate(names):
+        value, field = values["q%d" % index], schema["fields"][index]
+        # Native multi-choice uses label arrays. A written Other reply
+        # uses the person's words, including when mixed with labels.
+        if isinstance(value, list) and any(item not in field["options"] for item in value):
+            value = "\n".join(value)
+        # Numeric input is validated first, then carried as a written answer.
+        answers[name] = str(value) if type(value) in (int, float) else value
+    return "answer", answers
 
 
 def _and_list(items):
@@ -7459,7 +7682,7 @@ def decision_for(verdict, chosen, event, card):
     hook then leaves the question at the terminal, and a run with no
     terminal refuses. ``note`` is what the audit log says of it."""
     note = {"watch": verdict}
-    if verdict == "answer" and chosen and card.get("plan_card"):
+    if verdict == "answer" and card.get("plan_card"):
         # A plan answered on the wrist: approve into the mode the
         # terminal's row names, or keep planning with the user's
         # words. The approval carries the call's own input, unchanged,
@@ -7479,9 +7702,12 @@ def decision_for(verdict, chosen, event, card):
         # it, and Claude reads "Your questions have been answered".
         # The shown fields go back unchanged (2.1.300 refuses an
         # answer that alters them).
-        note.update(effective="allow", answer=_answers_in_words(chosen))
-        return _permission_output(
-            "allow", updated_input=dict(event["tool_input"], answers=chosen)), note
+        note["effective"] = "allow"
+        updated = dict(event["tool_input"], answers=chosen)
+        # A pre-filled general response would override the wearer's answers.
+        # Preserve the original questions, but only submit their explicit reply.
+        updated.pop("response", None)
+        return _permission_output("allow", updated_input=updated), note
     if verdict == "answer" and chosen:
         # Words where a yes or no was asked: deny-with-reason is the
         # channel that carries them back, and Claude proceeds on them.
@@ -7589,7 +7815,9 @@ def run_hook(stdin=None, stdout=None, agent=None):
                 json.dump(ARCHIVE_ASK_OUTPUT, stdout)
                 stdout.write("\n")
             return 0
-        if from_console and agent != "codex" and _installed_copy_asks():
+        if from_console and agent != "codex" and _installed_copy_asks(
+                event["hook_event_name"] if event.get("hook_event_name") in ("Elicitation", "ElicitationResult") else "PermissionRequest",
+                match_subject=event.get("mcp_server_name")):
             return 0
         if agent == "codex" and event.get("hook_event_name") not in (None, "PermissionRequest"):
             # Codex fires PreToolUse for every call, its memory job's
@@ -7600,6 +7828,16 @@ def run_hook(stdin=None, stdout=None, agent=None):
             policy = load_policy(dict(_shared_settings_env(), **os.environ))
         else:
             policy = load_policy()
+        if agent != "codex" and event.get("hook_event_name") in ("ElicitationResult", "Notification"):
+            # Results are observations, never another permission request.
+            # Missing-ID results/notifications cannot resolve a report.
+            report_native_handoff(event, policy)
+            return 0
+        if agent != "codex" and event.get("hook_event_name") == "Elicitation":
+            output = elicitation_response(event, policy)
+            if output is not None:
+                stdout.write(json.dumps(output))
+            return 0
         response, audit, card = build_response(event, policy, agent=agent)
         if agent == "codex":
             # Codex owns both automatic review and human approval. Our risk
@@ -7636,10 +7874,13 @@ def run_hook(stdin=None, stdout=None, agent=None):
                 audit["watch"] = "skipped-parity"
                 wants_wrist = False
         if (wants_wrist and event.get("tool_name") == "AskUserQuestion"
-                and questions_need_typing(event.get("tool_input"))):
-            # A question the wrist can only answer with typed words stays
-            # at the terminal, with the call's other questions.
-            audit["watch"] = "skipped-typed-answer"
+                and (question_form(event.get("tool_input")) is None
+                     if _watches_show_forms(policy)
+                     else questions_need_typing(event.get("tool_input")))):
+            # Keep the whole request at the terminal if any field cannot
+            # be represented faithfully; do not answer only its first fields.
+            audit["watch"] = ("reported-native-question" if report_native_handoff(event, policy)
+                              else "skipped-unsupported-question")
             wants_wrist = False
         if wants_wrist:
             output, note = wrist_decision(event, card, policy,
@@ -7647,8 +7888,15 @@ def run_hook(stdin=None, stdout=None, agent=None):
             audit.update(note)
             if output:
                 response["hookSpecificOutput"] = output
+            elif event.get("tool_name") == "AskUserQuestion":
+                report_native_handoff(event, policy)
         write_audit(audit, policy)
     except Exception as error:  # fail closed to the human, never crash the session
+        if isinstance(locals().get("event"), dict) and event.get("hook_event_name") in ("Elicitation", "ElicitationResult", "Notification"):
+            # Exceptions can contain private form data. Neither that data
+            # nor a PermissionRequest fallback belongs in this protocol.
+            print("ClaudeRiskClassifier: form left with the native dialog", file=sys.stderr)
+            return 0
         print("ClaudeRiskClassifier: %s" % error, file=sys.stderr)
         response = ESCALATE_FALLBACK
     # ASCII: the decision is already made, and a stdout that cannot
@@ -8185,9 +8433,9 @@ def _handlers(data, event):
                 yield handler
 
 
-def _settings_handlers(data):
-    """Our PermissionRequest handlers in a parsed settings file."""
-    return [handler for handler in _handlers(data, "PermissionRequest")
+def _settings_handlers(data, event="PermissionRequest"):
+    """Our handlers for one event in a parsed settings file."""
+    return [handler for handler in _handlers(data, event)
             if _is_our_hook(handler)]
 
 
@@ -8215,7 +8463,7 @@ def _plugin_only_install():
     return _plugin_install()
 
 
-def _installed_copy_asks():
+def _installed_copy_asks(event="PermissionRequest", match_subject=None):
     """True when this is the plugin's hook and the installer's copy, named
     in settings.json, asks the wrist about the same question.
 
@@ -8233,8 +8481,27 @@ def _installed_copy_asks():
     if (not isinstance(env, dict) or env.get("CLAUDE_RISK_MODE") != "enforce"
             or not env.get("CLAUDE_RISK_RELAY")):
         return False
+    if event in ("Elicitation", "ElicitationResult"):
+        hooks = data.get("hooks")
+        entries = hooks.get(event) if isinstance(hooks, dict) else None
+        matching = []
+        for entry in entries if isinstance(entries, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            matcher = entry.get("matcher")
+            if matcher in (None, "", "*"):
+                matching.append(entry)
+            elif isinstance(matcher, str) and isinstance(match_subject, str):
+                try:
+                    # A full match is sufficient even for clients using
+                    # regex search. Any doubt leaves the plugin asking.
+                    if re.fullmatch(matcher, match_subject):
+                        matching.append(entry)
+                except re.error:
+                    pass
+        data = {"hooks": {event: matching}}
     return any(not check_command(str(handler.get("command", "")))
-               for handler in _settings_handlers(data))
+               for handler in _settings_handlers(data, event))
 
 
 def _switch_plugin_off(data):
@@ -8386,7 +8653,7 @@ def _remove_our_hooks(hooks):
     """Drop our handlers from every event we wire, keeping everyone else's. Empty
     events disappear. Returns how many handlers went."""
     removed = 0
-    for event in ("PermissionRequest", "SessionStart", "PreToolUse", GATE_EVENT):
+    for event in ("PermissionRequest", "Elicitation", "ElicitationResult", "SessionStart", "PreToolUse", GATE_EVENT):
         entries = hooks.get(event)
         if entries is None:
             continue
@@ -8963,6 +9230,97 @@ def ensure_archive_hook(path=None):
         return False
 
 
+def ensure_elicitation_hook(path=None):
+    """Add the missing form event to an established terminal installation.
+
+    Updates replace source without re-running --install. Reuse the one
+    ordinary, unrestricted PermissionRequest command and its shell; never
+    enable wrist mode, change permissions, replace a scoped form hook or
+    guess between customized handlers. Plugin-only installs already carry
+    the event in their manifest. Back up before the atomic settings write;
+    a failed migration leaves native input available. Never raises.
+    """
+    return _ensure_input_hook(path, "Elicitation", ELICITATION_HOOK_TIMEOUT)
+
+
+def ensure_elicitation_result_hook(path=None):
+    """Add passive result reporting only beside our unrestricted form hook."""
+    return _ensure_input_hook(path, "ElicitationResult", 10)
+
+
+def _ensure_input_hook(path, event, timeout):
+    try:
+        path = path or _settings_path()
+        if not os.path.exists(path):
+            return False
+        data = _read_settings(path)
+        before = json.dumps(data, sort_keys=True)
+        if data.get("disableAllHooks", False) is not False:
+            return False
+        if data.get("env") is not None and not isinstance(data["env"], dict):
+            return False
+        ours = _settings_handlers(data)
+        if len(ours) != 1 or _settings_handlers(data, event):
+            return False
+        source = ours[0]
+        command = source.get("command")
+        if (source.get("type") != "command" or not isinstance(command, str)
+                or os.path.basename(__file__) not in command
+                or not set(source).issubset({"type", "command", "timeout", "shell"})
+                or ("shell" in source and not isinstance(source["shell"], str))):
+            return False
+        # A newer plugin may be starting beside an older terminal copy.
+        # Wiring that old copy would let it suppress the plugin's working
+        # form hook. Migrate only this interpreter running this source,
+        # without an extra mode argument or a shell wrapper.
+        import shutil
+        assignments, words = _split_assignments(_split_command(command))
+        if assignments or len(words) != 2:
+            return False
+        interpreter = shutil.which(words[0])
+        if (not interpreter or os.path.normcase(os.path.realpath(interpreter))
+                != os.path.normcase(os.path.realpath(sys.executable))
+                or os.path.normcase(os.path.realpath(words[1]))
+                != os.path.normcase(os.path.realpath(__file__))):
+            return False
+        entries = data["hooks"]["PermissionRequest"]
+        if not any(isinstance(entry, dict) and entry.get("matcher") in (None, "", "*")
+                   and isinstance(entry.get("hooks"), list)
+                   and any(handler is source for handler in entry["hooks"]) for entry in entries):
+            return False
+        if event == "ElicitationResult":
+            forms = _settings_handlers(data, "Elicitation")
+            if (len(forms) != 1 or forms[0].get("command") != command
+                    or forms[0].get("type") != "command"
+                    or forms[0].get("shell") != source.get("shell")
+                    or not set(forms[0]).issubset({"type", "command", "timeout", "shell"})
+                    or not any(isinstance(entry, dict) and entry.get("matcher") in (None, "", "*")
+                               and isinstance(entry.get("hooks"), list)
+                               and any(handler is forms[0] for handler in entry["hooks"])
+                               for entry in data["hooks"].get("Elicitation", []))):
+                return False
+        elicitations = _event_list(data, event)
+        if elicitations is None or any(
+                not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list)
+                or any(not isinstance(handler, dict) for handler in entry["hooks"])
+                for entry in elicitations):
+            return False
+        handler = {"type": "command", "command": command, "timeout": timeout}
+        if "shell" in source:
+            handler["shell"] = source["shell"]
+        elicitations.append({"matcher": "*", "hooks": [handler]})
+        _backup(path)
+        # Another app can save settings while this migration reads them.
+        # Refuse a stale snapshot observed before replacement. The atomic
+        # write prevents partial files; it is not a lock on other editors.
+        if json.dumps(_read_settings(path), sort_keys=True) != before:
+            return False
+        _write_settings(path, data)
+        return True
+    except Exception:  # noqa: BLE001 — never interrupt a session start
+        return False
+
+
 def run_install(then_watch=False, bridge=None):
     """Register this script as a PermissionRequest hook. Safe to re-run.
 
@@ -8985,12 +9343,27 @@ def run_install(then_watch=False, bridge=None):
     starters = _event_list(data, "SessionStart")
     archivers = _event_list(data, "PreToolUse")
     gates = _event_list(data, GATE_EVENT)
-    if entries is None or starters is None or archivers is None or gates is None:
+    elicitations = _event_list(data, "Elicitation")
+    results = _event_list(data, "ElicitationResult")
+    if any(entries is None for entries in (entries, starters, archivers, gates, elicitations, results)):
         _left_alone(path)
         return 1
     hooks = data["hooks"]
 
     changed = _sync_hook(entries, command, "*", os.path.basename(__file__))
+    changed = _sync_hook(elicitations, command, "*", os.path.basename(__file__)) or changed
+    changed = _sync_hook(results, command, "*", os.path.basename(__file__)) or changed
+    for handler in _settings_handlers(data, "ElicitationResult"):
+        if handler.get("timeout") != 10:
+            handler["timeout"] = 10
+            changed = True
+    env = data.get("env")
+    elicitation_timeout = (ELICITATION_HOOK_TIMEOUT if then_watch or
+                          (isinstance(env, dict) and env.get("CLAUDE_RISK_MODE") == "enforce") else 10)
+    for handler in _settings_handlers(data, "Elicitation"):
+        if handler.get("timeout") != elicitation_timeout:
+            handler["timeout"] = elicitation_timeout
+            changed = True
     changed = _sync_hook(archivers, command, ARCHIVE_TOOL,
                          os.path.basename(__file__)) or changed
     changed = _sync_hook(gates, command, None, os.path.basename(__file__)) or changed
@@ -9325,6 +9698,8 @@ def _edit_settings_env(mutate):
 def _set_hook_timeout(data, timeout):
     for handler in _settings_handlers(data):
         handler["timeout"] = timeout
+    for handler in _settings_handlers(data, "Elicitation"):
+        handler["timeout"] = min(timeout, ELICITATION_HOOK_TIMEOUT)
 
 
 def run_watch(enable=True):
@@ -9361,7 +9736,9 @@ def run_watch(enable=True):
                 # wrist answers (2026-11-21 review). Already on is only
                 # true once every handler of ours outlives the wait.
                 if any(handler.get("timeout") != WATCH_HOOK_TIMEOUT
-                       for handler in _settings_handlers(data)):
+                       for handler in _settings_handlers(data)) or any(
+                           handler.get("timeout") != ELICITATION_HOOK_TIMEOUT
+                           for handler in _settings_handlers(data, "Elicitation")):
                     _set_hook_timeout(data, WATCH_HOOK_TIMEOUT)
                     return ("Wrist approvals were on; the hook's time limit "
                             "now outlasts the wait again.\n  Settings : %(path)s")

@@ -2,20 +2,20 @@
   <title id="t">How Tapproval fits together</title>
   <desc id="d">Your Apple Watch runs the Tapproval app. It talks to Tapproval, free on your computer, over your Wi-Fi at home or the internet when you are away. Tapproval sits beside Claude Code or Codex on that computer, sends each question to the watch and hands your answer back. Keep the computer on and awake.</desc>
   <style>
-    .box { fill: #ffffff; stroke: #d0cbc4; stroke-width: 1.5; }
-    .base { fill: #fbeee8; stroke: #d97757; stroke-width: 2; }
-    .h { font: 600 17px -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1f1d1a; }
-    .s { font: 14px -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #5b5750; }
-    .a { font: 13px -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #5b5750; }
-    .line { stroke: #d97757; stroke-width: 2; fill: none; }
-    .note { font: 600 14px -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #b4532f; }
+    .box { fill: #2c2c2e; stroke: #3a3a3c; stroke-width: 1.5; }
+    .base { fill: #2a2150; stroke: #9f86ff; stroke-width: 2; }
+    .h { font: 600 17px -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f5f5f7; }
+    .s { font: 14px -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #98989f; }
+    .a { font: 13px -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #98989f; }
+    .line { stroke: #9f86ff; stroke-width: 2; fill: none; }
+    .note { font: 600 14px -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #9f86ff; }
   </style>
   <defs>
     <marker id="end" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M0 0 L10 5 L0 10 z" fill="#d97757"/>
+      <path d="M0 0 L10 5 L0 10 z" fill="#9f86ff"/>
     </marker>
   </defs>
-  <rect x="0" y="0" width="760" height="230" rx="16" fill="#f7f5f2"/>
+  <rect x="0" y="0" width="760" height="230" rx="16" fill="#1c1c1e"/>
 
   <rect class="box" x="24" y="40" width="170" height="104" rx="14"/>
   <text class="h" x="109" y="78" text-anchor="middle">Apple Watch</text>

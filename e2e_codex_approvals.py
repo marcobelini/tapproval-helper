@@ -78,6 +78,42 @@ def wait_for(predicate, seconds=20):
     raise TimeoutError("approval probe did not settle")
 
 
+def start_service_with_diagnostics():
+    """Keep the relay's result, but retain safe failure metadata in the probe.
+
+    The relay deliberately returns wearer-facing words. A CI failure needs
+    to distinguish a native start timeout from an OS error without printing
+    exception messages, command arguments, captured output or environment.
+    This observes the original call once; it never retries or changes it.
+    """
+    ensure = codex_talk.ensure_shared_service
+
+    def measured():
+        started = time.monotonic()
+        try:
+            return ensure()
+        except Exception as error:
+            causes, seen = [], set()
+            current = error
+            while current is not None and id(current) not in seen and len(causes) < 4:
+                seen.add(id(current))
+                cause = {"type": type(current).__name__}
+                for name in ("errno", "winerror", "timeout"):
+                    value = getattr(current, name, None)
+                    if type(value) in (int, float):
+                        cause[name] = value
+                causes.append(cause)
+                current = current.__cause__ or current.__context__
+            print("service-start diagnostics: " + json.dumps({
+                "elapsed_ms": round((time.monotonic() - started) * 1000),
+                "causes": causes,
+            }), file=sys.stderr, flush=True)
+            raise
+
+    with patch.object(codex_talk, "ensure_shared_service", measured):
+        return watch_relay.start_codex_service()
+
+
 class Model(BaseHTTPRequestHandler):
     test_command = ""
     operation = "command"
@@ -337,8 +373,8 @@ for line in sys.stdin:
                 with patch.dict(os.environ, env):
                     assert codex_talk.shared_socket() == path
                     assert not os.path.exists(path)
-                    assert watch_relay.start_codex_service(), "the relay did not start Codex's service"
-                    assert watch_relay.start_codex_service()
+                    assert start_service_with_diagnostics(), "the relay did not start Codex's service"
+                    assert start_service_with_diagnostics()
                 print("PASS: the relay starts Codex's background service and reaches it", flush=True)
             else:
                 wait_for(lambda: os.path.exists(path) or process.poll() is not None)

@@ -41,6 +41,433 @@ import re
 # a cut label is no longer one of the options (2026-10-16). The hook and
 # the relay both keep this one number.
 ANSWER_CHARS = 2000
+INTERACTION_ANSWER_CHARS = 16000
+INTERACTION_SCHEMA_UNITS = 64000
+
+HANDOFF_REPORT = {"version": 1, "type": "report", "status": "unverified"}
+
+
+def valid_handoff_report(value):
+    """The report marker is not a form and grants no native response."""
+    return (isinstance(value, dict) and type(value.get("version")) is int
+            and value == HANDOFF_REPORT)
+
+
+def valid_handoff_notice(notice):
+    """A non-answerable native report, never a permission or a form reply.
+
+    Only bounded identity/status metadata crosses this route. Browser URLs,
+    question bodies, credentials and submitted content are not accepted.
+    """
+    keys = {"version", "event", "kind", "session_id", "server", "request_id", "project"}
+    if (not isinstance(notice, dict) or set(notice) - keys - {"action"} or not keys <= set(notice)
+            or type(notice["version"]) is not int or notice["version"] != 1
+            or notice["event"] not in ("reported", "native-response", "completed")
+            or notice["kind"] not in ("question", "form", "browser")
+            or not isinstance(notice["session_id"], str) or not 1 <= len(notice["session_id"]) <= 64
+            or not isinstance(notice["project"], str) or len(notice["project"]) > 40):
+        return False
+    for key in ("server", "request_id"):
+        value = notice[key]
+        if value is not None and (not isinstance(value, str) or not 1 <= len(value) <= 256):
+            return False
+    if notice["kind"] in ("form", "browser") and notice["server"] is None:
+        return False
+    if notice["event"] == "reported":
+        return "action" not in notice
+    if notice["server"] is None or notice["request_id"] is None:
+        return False  # Never match a completion by session/server or order alone.
+    if notice["event"] == "completed":
+        return notice["kind"] == "browser" and "action" not in notice
+    return notice.get("action") in ("accept", "decline", "cancel")
+
+
+def interaction_schema(fields, can_decline=False, context=None, can_hide=False):
+    """The versioned, agent-independent form; no defaults or native grants.
+
+    Unsupported or oversized forms stay at the native client, never lose
+    fields to fit a Watch payload. The same validator guards queue ingress.
+    """
+    if isinstance(fields, list) and all(isinstance(field, dict) for field in fields):
+        fields = [dict(field) for field in fields]
+        for field in fields:
+            for bound in ("minimum", "maximum"):
+                value = field.get(bound)
+                if type(value) is int and abs(value) > 2 ** 53 - 1:
+                    if not -(2 ** 63) <= value < 2 ** 63 or bound + "_integer" in field:
+                        return None
+                    del field[bound]
+                    field[bound + "_integer"] = str(value)
+    if type(can_hide) is not bool:
+        return None
+    schema = {"version": 1, "fields": fields, "can_decline": can_decline}
+    if can_hide:
+        schema["can_hide"] = True
+    if context is not None:
+        schema["context"] = context
+    if not valid_interaction(schema):
+        return None
+    return schema
+
+
+def valid_interaction(schema):
+    if (not isinstance(schema, dict) or set(schema) - {"version", "fields", "can_decline", "context", "can_hide"}
+            or not {"version", "fields", "can_decline"} <= set(schema)
+            or type(schema["version"]) is not int or schema["version"] != 1
+            or type(schema["can_decline"]) is not bool
+            or type(schema.get("can_hide", False)) is not bool
+            or (schema["can_decline"] and schema.get("can_hide", False))):
+        return False
+    if "context" in schema and (not isinstance(schema["context"], str) or not 1 <= len(schema["context"]) <= 4000):
+        return False
+    fields = schema["fields"]
+    if not isinstance(fields, list) or not 1 <= len(fields) <= 32:
+        return False
+    ids = set()
+    allowed = {"id", "label", "kind", "required", "options", "option_details", "allow_other",
+               "min_length", "max_length", "minimum", "maximum", "minimum_integer", "maximum_integer",
+               "min_items", "max_items", "format"}
+    for field in fields:
+        if (not isinstance(field, dict) or set(field) - allowed
+                or not all(isinstance(field.get(k), str) and field[k] for k in ("id", "label", "kind"))
+                or field["id"] in ids or len(field["id"]) > 256 or len(field["label"]) > 2000
+                or field["kind"] not in ("text", "single", "multi", "boolean", "number", "integer")
+                or type(field.get("required")) is not bool
+                or type(field.get("allow_other", False)) is not bool):
+            return False
+        ids.add(field["id"])
+        kind = field["kind"]
+        if ((set(field) & {"minimum", "maximum", "minimum_integer", "maximum_integer"} and kind not in ("number", "integer"))
+                or (set(field) & {"min_length", "max_length"} and kind not in ("text", "single"))
+                or (set(field) & {"min_items", "max_items"} and kind != "multi")
+                or (field.get("allow_other", False) and kind not in ("single", "multi"))):
+            return False
+        if "format" in field and (kind != "text" or field["format"] not in ("email", "uri", "date", "date-time")):
+            return False
+        options = field.get("options", [])
+        if (not isinstance(options, list) or len(options) > 128
+                or not all(isinstance(o, str) and o and len(o) <= ANSWER_CHARS for o in options)
+                or len(set(options)) != len(options)
+                or (field["kind"] in ("single", "multi")) != bool(options)):
+            return False
+        details = field.get("option_details", [])
+        if (not isinstance(details, list) or (details and len(details) != len(options))
+                or not all(isinstance(d, str) and len(d) <= 2000 for d in details)):
+            return False
+        for key in ("min_length", "max_length", "min_items", "max_items"):
+            if key in field and (type(field[key]) is not int or field[key] < 0):
+                return False
+        for key in ("minimum", "maximum"):
+            if key in field and not _interaction_number(field[key]):
+                return False
+            if key in field and type(field[key]) is int and abs(field[key]) > 2 ** 53 - 1:
+                return False  # Large integers require the exact tagged representation.
+            exact = field.get(key + "_integer")
+            if key + "_integer" in field:
+                if (key in field or not isinstance(exact, str) or not re.fullmatch(r"-?(?:0|[1-9][0-9]{0,18})", exact)
+                        or not -(2 ** 63) <= int(exact) < 2 ** 63 or str(int(exact)) != exact):
+                    return False
+        low, high = _interaction_bound(field, "minimum"), _interaction_bound(field, "maximum")
+        if low is not None and high is not None and low > high:
+            return False
+        for low, high in (("min_length", "max_length"), ("min_items", "max_items")):
+            if low in field and high in field and field[low] > field[high]:
+                return False
+    return _interaction_schema_size(schema) <= INTERACTION_SCHEMA_UNITS
+
+
+def _interaction_bound(field, key):
+    exact = field.get(key + "_integer")
+    return int(exact) if exact is not None else field.get(key)
+
+
+def _interaction_schema_size(value):
+    """Stable form budget, independent of JSON number spelling.
+
+    Strings and framing use JSON character counts, including delimiter spaces.
+    Every number reserves 32 units, so 1, 1.0 and exponent spellings cannot
+    move a form across the helper/Watch boundary. No field value is changed.
+    Called after shape validation, never on an unrestricted recursive payload.
+    """
+    if isinstance(value, str):
+        return len(json.dumps(value, ensure_ascii=False))
+    if type(value) is bool:
+        return 4 if value else 5
+    if type(value) in (int, float):
+        return 32
+    if value is None:
+        return 4
+    if isinstance(value, list):
+        return 2 + max(0, len(value) - 1) * 2 + sum(_interaction_schema_size(item) for item in value)
+    if isinstance(value, dict):
+        return 2 + max(0, len(value) - 1) * 2 + sum(
+            _interaction_schema_size(key) + 2 + _interaction_schema_size(item) for key, item in value.items())
+    raise TypeError("schema budget requires JSON values")
+
+
+def _interaction_number(value):
+    import math
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def interaction_values(schema, answer):
+    """Validate before acknowledging a tap. Never truncate or coerce values."""
+    if (not valid_interaction(schema) or not isinstance(answer, str)
+            or len(answer) > INTERACTION_ANSWER_CHARS):
+        raise ValueError("unsupported form or oversized answer")
+
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate answer field")
+            result[key] = value
+        return result
+
+    envelope = json.loads(answer, object_pairs_hook=unique_pairs)
+    if (not isinstance(envelope, dict) or set(envelope) != {"version", "values"}
+            or type(envelope["version"]) is not int or envelope["version"] != 1
+            or not isinstance(envelope["values"], dict)):
+        raise ValueError("unsupported answer format")
+    values = envelope["values"]
+    if set(values) - {field["id"] for field in schema["fields"]}:
+        raise ValueError("unknown answer field")
+    for field in schema["fields"]:
+        name, kind = field["id"], field["kind"]
+        if name not in values:
+            if field["required"]:
+                raise ValueError("missing required answer")
+            continue
+        value = values[name]
+        if kind in ("text", "single"):
+            if (not isinstance(value, str)
+                    or not field.get("min_length", 0) <= len(value) <= field.get("max_length", ANSWER_CHARS)
+                    or not _interaction_format(field.get("format"), value)
+                    or (kind == "single" and not field.get("allow_other", False) and value not in field["options"])):
+                raise ValueError("invalid text or choice")
+        elif kind == "multi":
+            if (not isinstance(value, list) or not all(isinstance(v, str) for v in value)
+                    or len(value) != len(set(value))
+                    or not field.get("min_items", 0) <= len(value) <= field.get("max_items", len(field["options"]) + 1)
+                    or any(not v or len(v) > ANSWER_CHARS or (v not in field["options"] and not field.get("allow_other", False)) for v in value)):
+                raise ValueError("invalid multiple choice")
+        elif kind == "boolean":
+            if type(value) is not bool:
+                raise ValueError("expected a boolean")
+        elif (not _interaction_number(value)
+              or (kind == "integer" and type(value) is not int)
+              or (_interaction_bound(field, "minimum") is not None and value < _interaction_bound(field, "minimum"))
+              or (_interaction_bound(field, "maximum") is not None and value > _interaction_bound(field, "maximum"))):
+            raise ValueError("invalid number")
+    return values
+
+
+def _interaction_email(value):
+    """SMTP mailbox syntax, without display names, comments or IDN coercion."""
+    if not value.isascii() or "@" not in value:
+        return False
+    local, domain = value.rsplit("@", 1)
+    atom = r"[A-Za-z0-9!#$%&'*+/=?^_\x60{|}~-]+"
+    quoted = r'"(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\[\x20-\x7e])*"'
+    if not re.fullmatch(r"(?:" + atom + r"(?:\." + atom + r")*|" + quoted + r")", local):
+        return False
+    label = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    if not (domain.startswith("[") and domain.endswith("]")):
+        return bool(re.fullmatch(label + r"(?:\." + label + r")*", domain))
+    literal = domain[1:-1]
+    if literal.lower().startswith("ipv6:"):
+        import ipaddress
+        try:
+            # Zone IDs are not SMTP address-literal syntax.
+            return "%" not in literal and bool(ipaddress.IPv6Address(literal[5:]))
+        except ValueError:
+            return False
+    if ":" in literal:
+        tag, content = literal.split(":", 1)
+        return bool(re.fullmatch(label, tag) and re.fullmatch(r"[\x21-\x5a\x5e-\x7e]+", content))
+    parts = literal.split(".")
+    return len(parts) == 4 and all(re.fullmatch(r"[0-9]{1,3}", part) and int(part) <= 255 for part in parts)
+
+
+def _interaction_ip_literal(value):
+    if re.fullmatch(r"[vV][0-9A-Fa-f]+\.[A-Za-z0-9._~!$&'()*+,;=:-]+", value):
+        return True
+    import ipaddress
+    try:
+        return "%" not in value and bool(ipaddress.IPv6Address(value))
+    except ValueError:
+        return False
+
+
+def _interaction_uri(value):
+    """Absolute RFC 3986 URI syntax; no repair, lookup or network access."""
+    if (not re.fullmatch(r"[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+", value)
+            or re.search(r"%(?![0-9a-fA-F]{2})", value) or value.count("#") > 1):
+        return False
+    main, _, fragment = value.partition("#")
+    scheme, colon, rest = main.partition(":")
+    if not colon or not re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*", scheme):
+        return False
+    path, _, query = rest.partition("?")
+    if not all(re.fullmatch(r"[A-Za-z0-9._~!$&'()*+,;=:%@/?-]*", part) for part in (query, fragment)):
+        return False
+    if path.startswith("//"):
+        authority, slash, tail = path[2:].partition("/")
+        path = slash + tail
+        if authority.count("@") > 1:
+            return False
+        if "@" in authority:
+            user, authority = authority.split("@", 1)
+            if not re.fullmatch(r"[A-Za-z0-9._~!$&'()*+,;=:%-]*", user):
+                return False
+        if authority.startswith("["):
+            host, close, suffix = authority[1:].partition("]")
+            if not close or not _interaction_ip_literal(host) or not re.fullmatch(r"(?::[0-9]*)?", suffix):
+                return False
+        else:
+            host, colon, port = authority.partition(":")
+            if not re.fullmatch(r"[A-Za-z0-9._~!$&'()*+,;=%-]*", host) or (colon and not re.fullmatch(r"[0-9]*", port)):
+                return False
+    return bool(re.fullmatch(r"[A-Za-z0-9._~!$&'()*+,;=:%@/-]*", path))
+
+
+def _interaction_timestamp(value):
+    from datetime import datetime, timedelta
+    match = re.fullmatch(r"([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt]([0-9]{2}):([0-9]{2}):"
+                         r"([0-9]{2})(?:\.[0-9]+)?([Zz]|[+-]([0-9]{2}):([0-9]{2}))", value)
+    if not match:
+        return False
+    year, month, day, hour, minute, second = [int(match[i]) for i in range(1, 7)]
+    zone_hour, zone_minute = int(match[8] or 0), int(match[9] or 0)
+    if hour > 23 or minute > 59 or second > 60 or zone_hour > 23 or zone_minute > 59:
+        return False
+    try:
+        instant = datetime(year, month, day, hour, minute, min(second, 59))
+        if second == 60:
+            offset = (zone_hour * 60 + zone_minute) * (-1 if match[7].startswith("-") else 1)
+            utc = instant - timedelta(minutes=offset)
+            return utc.hour == 23 and utc.minute == 59 and (utc.month, utc.day) in ((6, 30), (12, 31))
+        return True
+    except (ValueError, OverflowError):
+        return False
+
+
+def _interaction_format(kind, value):
+    if kind is None:
+        return True
+    try:
+        if kind == "email":
+            return _interaction_email(value)
+        if kind == "uri":
+            return _interaction_uri(value)
+        if kind == "date" and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            from datetime import date
+            date.fromisoformat(value)
+            return True
+        if kind == "date-time":
+            return _interaction_timestamp(value)
+    except (ValueError, TypeError, IndexError):
+        return False
+    return False
+
+
+def mcp_form_schema(requested, nullable=False):
+    """Normalize the native MCP primitive form schema, with every constraint.
+
+    Defaults are metadata, never answers. Native enum values remain the
+    values on the wire; human titles travel beside them as descriptions.
+    Unknown constraints/nested types leave the entire form with its client.
+    Only the native Codex standard-form projection may encode absent optional
+    metadata as null. Raw Claude/extended schemas must not lose null constraints.
+    """
+    if (not isinstance(requested, dict) or requested.get("type") != "object"
+            or set(requested) - {"type", "properties", "required", "title", "description", "$schema", "additionalProperties"}
+            or requested.get("additionalProperties", False) is not False):
+        return None
+    for key in ("title", "description", "$schema"):
+        if key in requested and not isinstance(requested[key], str) and not (nullable and requested[key] is None):
+            return None
+    properties, required = requested.get("properties"), requested.get("required", [])
+    if required is None and nullable:
+        required = []
+    if (not isinstance(properties, dict) or not isinstance(required, list)
+            or not all(isinstance(k, str) and k in properties for k in required)
+            or len(required) != len(set(required))):
+        return None
+    fields = []
+    common = {"type", "title", "description", "default"}
+    for name, source in properties.items():
+        if not isinstance(source, dict):
+            return None
+        title, description = source.get("title", name), source.get("description", "")
+        if (title is None and nullable) or title == "":
+            title = name
+        if description is None and nullable:
+            description = ""
+        if not isinstance(name, str) or not isinstance(title, str) or not isinstance(description, str):
+            return None
+        if re.search(r"(?i)(?:^|[^a-z])(?:password|passphrase|secret|token|credential|api[_ -]?key)(?:$|[^a-z])",
+                     name + " " + title):
+            return None  # Credentials are entered only in the native client.
+        field = {"id": name, "label": title + ("\n" + description if description else ""), "required": name in required}
+        kind = source.get("type")
+        constraints = {}
+        if kind in ("number", "integer"):
+            if set(source) - common - {"minimum", "maximum"}:
+                return None
+            field["kind"] = kind
+            constraints = {"minimum": "minimum", "maximum": "maximum"}
+        elif kind == "boolean":
+            if set(source) - common:
+                return None
+            field["kind"] = "boolean"
+        elif kind == "string" and not ("enum" in source or "oneOf" in source):
+            if set(source) - common - {"minLength", "maxLength", "format"}:
+                return None
+            field["kind"] = "text"
+            constraints = {"minLength": "min_length", "maxLength": "max_length", "format": "format"}
+        elif kind in ("string", "array"):
+            allowed = {"enum", "enumNames", "oneOf"} if kind == "string" else {"items", "minItems", "maxItems"}
+            if set(source) - common - allowed:
+                return None
+            enum_source = source if kind == "string" else source.get("items")
+            if not isinstance(enum_source, dict):
+                return None
+            if kind == "array" and not (set(enum_source) == {"anyOf"}
+                                          or set(enum_source) == {"type", "enum"}):
+                return None
+            if any(key in enum_source and enum_source[key] is None for key in ("enum", "oneOf", "anyOf")):
+                return None
+            if "enumNames" in enum_source and enum_source["enumNames"] is None and not nullable:
+                return None
+            values, titles = enum_source.get("enum"), enum_source.get("enumNames")
+            titled = enum_source.get("oneOf" if kind == "string" else "anyOf")
+            if values is not None and titled is not None:
+                return None
+            if titled is not None:
+                if (not isinstance(titled, list) or not all(isinstance(o, dict) and set(o) == {"const", "title"}
+                                                           for o in titled)):
+                    return None
+                values, titles = [o["const"] for o in titled], [o["title"] for o in titled]
+            elif kind == "array" and enum_source.get("type") != "string":
+                return None
+            if not isinstance(values, list) or not values:
+                return None
+            field.update(kind="single" if kind == "string" else "multi", options=values)
+            if titles is not None:
+                field["option_details"] = titles
+            if kind == "array":
+                constraints = {"minItems": "min_items", "maxItems": "max_items"}
+        else:
+            return None
+        for original, normalized in constraints.items():
+            if original in source and (source[original] is not None or not nullable):
+                field[normalized] = source[original]
+        fields.append(field)
+    return interaction_schema(fields, can_decline=True)
 
 
 def wrist_dirs():
@@ -141,6 +568,52 @@ def read_bootstrap(path):
         return ""
 
 
+# ---- which watches show forms ---------------------------------------------
+#
+# The helper reaches people before the watch app does. An app from before
+# the question forms (3.0.13 and older) draws one as "answer on your
+# computer", with no buttons, so the older cards go out until every watch in
+# use has said it shows forms: "?forms=1" on its list request, which the
+# relay notes per key in a small file the hook reads. No file, or one that
+# cannot be read, means the older cards: every watch app can answer those.
+
+FORMS_QUERY = "forms"
+FORMS_FILE = "watch-forms.json"
+FORMS_IN_USE_SECONDS = 1209600      # 14 days: a watch unseen for longer no longer counts
+
+
+def forms_file(auth_file):
+    """Beside the relay's key file, which the hook and the relay both know.
+    A key file still loose in the home folder keeps it out of there."""
+    folder, name = os.path.split(auth_file)
+    return os.path.join(folder, ".tapproval", "data", FORMS_FILE) if name.startswith(".") \
+        else os.path.join(folder, FORMS_FILE)
+
+
+def read_forms(path):
+    """{key's mark: {"forms": bool, "seen": time}}, or {} for anything else."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            rows = json.load(handle)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return rows if isinstance(rows, dict) else {}
+
+
+def watches_show_forms(path, now=None):
+    """Whether some watch has said it shows forms and none in use has not."""
+    import time
+    now, told = time.time() if now is None else now, False
+    for row in read_forms(path).values():
+        if not isinstance(row, dict) or type(row.get("seen")) not in (int, float):
+            return False
+        if row.get("forms") is True:
+            told = True
+        elif now - row["seen"] < FORMS_IN_USE_SECONDS:
+            return False
+    return told
+
+
 # ---- where the helper's files are -----------------------------------------
 
 
@@ -158,11 +631,12 @@ def home_file(folder, name, legacy, tapproval_dir, legacy_home):
 # ---- answering as the relay -----------------------------------------------
 
 
-def answers_as_relay(url, timeout, agent):
+def answers_as_relay(url, timeout, agent, why=None):
     """Does ``url`` (a /health under the away address) reach this relay?
     The relay answers under its secret path in JSON, and a 401 or 403
     without a key is still an answer; Cloudflare answers a tunnel with
-    nothing behind it in HTML (502, 530). False when nothing answered.
+    nothing behind it in HTML (502, 530). False when nothing answered;
+    ``why``, a list, then holds what came instead, without the address.
     Never raises."""
     import urllib.error
     import urllib.request
@@ -173,9 +647,16 @@ def answers_as_relay(url, timeout, agent):
     except urllib.error.HTTPError as error:
         status = error.code
         ctype = error.headers.get("Content-Type", "") if error.headers else ""
-    except Exception:
+    except Exception as error:  # noqa: BLE001 — no answer, whatever the cause
+        if why is not None:
+            # The kind only: the text of some errors repeats the address.
+            why[:] = [type(getattr(error, "reason", None) or error).__name__]
         return False
-    return status in (200, 401, 403) and "json" in (ctype or "")
+    if status in (200, 401, 403) and "json" in (ctype or ""):
+        return True
+    if why is not None:
+        why[:] = ["HTTP %s" % status]
+    return False
 
 
 # ---- Markdown, as a wrist reads it ----------------------------------------

@@ -135,12 +135,12 @@ def aim(tree, port, tls_port, tunnel_port, sabotage=None):
         ("watch_relay.py", "DEFAULT_PORT = 8977 ", "DEFAULT_PORT = %d " % port),
         ("watch_relay.py", '"--host", "0.0.0.0", "--tunnel"]',
          '"--no-bonjour", "--tls-port", "%d", "--tunnel-port", "%d"]' % (tls_port, tunnel_port)),
-        # The PermissionRequest hook, the archive ask and the seal gate all
-        # name the relay.
+        # The permission hook, form/result hooks, archive ask and seal gate all
+        # name the relay. Keep every event on this run's isolated address.
         (os.path.join("hooks", "hooks.json"), "http://127.0.0.1:8977",
-         "http://127.0.0.1:%d" % port, 3),
+         "http://127.0.0.1:%d" % port, 5),
         (os.path.join("hooks", "hooks.json"), "CLAUDE_RISK_RELAY_WAIT=86400",
-         "CLAUDE_RISK_RELAY_WAIT=%d" % UNANSWERED_WAIT, 3),
+         "CLAUDE_RISK_RELAY_WAIT=%d" % UNANSWERED_WAIT, 5),
     ]
     plugin_script = os.path.join("codex-plugin", "tapproval.py")
     if os.path.isfile(os.path.join(tree, plugin_script)):
@@ -974,7 +974,7 @@ def _drop_agent_flag(hooks_path):
 
 # (arm, fault, the check that must catch it)
 NEGATIVES = {
-    "A": ([(os.path.join("hooks", "hooks.json"), "CLAUDE_RISK_MODE=enforce ", "", 3)],
+    "A": ([(os.path.join("hooks", "hooks.json"), "CLAUDE_RISK_MODE=enforce ", "", 5)],
           'plugin/%s: a wrist allow comes back as {"behavior": "allow"}'),
     # Without --agent codex the hook takes Claude Code's path, which finds
     # no Claude settings in Codex's environment and quietly does nothing:
