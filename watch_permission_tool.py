@@ -112,12 +112,11 @@ def _decide(tool_name, tool_input, crc, cwd):
             # shadow deny to the terminal, and here there is none.
             return deny("Blocked by your Tapproval policy: classified %s."
                         % audit["tier"])
-        if tool_name == "AskUserQuestion" and crc.questions_need_typing(tool_input):
-            # The wrist only chooses, and this run has no terminal to leave
-            # a typed answer to: say so, so Claude can ask it another way.
-            return deny("This question wants a typed answer, and the watch "
-                        "can only choose among options. Ask it again with "
-                        "options to choose from.")
+        if (tool_name == "AskUserQuestion"
+                and crc.question_form(tool_input) is None):
+            # This run has no terminal to leave an unsupported form to.
+            return deny("Tapproval cannot render this question's fields. "
+                        "Ask it again with supported text, number or choice fields.")
         output, note = crc.wrist_decision(event, card, policy,
                                           project=audit.get("project"))
     except Exception as error:                          # never a stack trace

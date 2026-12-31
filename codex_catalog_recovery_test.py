@@ -89,6 +89,104 @@ class TestCatalogArchiveRefresh(unittest.TestCase):
         self.assertEqual(self.catalog.forgotten, {})
 
 
+class TestCatalogRefreshOrdering(unittest.TestCase):
+    def test_explicit_reread_does_not_also_schedule_a_background_read(self):
+        catalog = SessionCatalog(lambda: ([], {}))
+        with patch.object(cx, '_CATALOG', catalog), \
+             patch.object(cx, '_CATALOG_HOME', cx._home()), \
+             patch.object(cx.os.path, 'isdir', return_value=True), \
+             patch.object(threading.Thread, 'start') as start:
+            self.assertEqual(cx.catalog_reread(), 'ready')
+        start.assert_not_called()
+        self.assertFalse(catalog.busy)
+
+    def test_explicit_refresh_is_busy_while_reading(self):
+        catalog = SessionCatalog()
+        def read():
+            self.assertTrue(catalog.busy)
+            catalog.snapshot()
+            return [], {}
+        catalog.reader = read
+        with patch.object(threading.Thread, 'start') as start:
+            catalog.refresh()
+        start.assert_not_called()
+        self.assertFalse(catalog.busy)
+
+    def test_older_completion_does_not_clear_a_newer_reads_busy_state(self):
+        entered = [threading.Event(), threading.Event()]
+        release = [threading.Event(), threading.Event()]
+        def read(index):
+            entered[index].set()
+            if not release[index].wait(5):
+                raise AssertionError('catalog fixture was not released')
+            return [], {}
+        catalog = SessionCatalog(lambda: read(0))
+        older = threading.Thread(target=catalog.refresh)
+        newer = threading.Thread(target=catalog.refresh)
+        older.start()
+        try:
+            self.assertTrue(entered[0].wait(5))
+            catalog.reader = lambda: read(1)
+            newer.start()
+            self.assertTrue(entered[1].wait(5))
+            release[0].set()
+            older.join(5)
+            self.assertFalse(older.is_alive())
+            self.assertTrue(catalog.busy)
+            with patch.object(threading.Thread, 'start') as start:
+                catalog.snapshot()
+            start.assert_not_called()
+        finally:
+            for event in release:
+                event.set()
+            older.join(5)
+            if newer.ident is not None:
+                newer.join(5)
+        self.assertFalse(newer.is_alive())
+        self.assertFalse(catalog.busy)
+
+    def test_older_completion_cannot_replace_the_newer_snapshot_or_readiness(self):
+        for older_fails in (False, True):
+            for newer_fails in (False, True):
+                with self.subTest(older_fails=older_fails, newer_fails=newer_fails):
+                    self.assert_newest_read_wins(older_fails, newer_fails)
+
+    def assert_newest_read_wins(self, older_fails, newer_fails):
+        clock = [100.0]
+        old_entered, release_old = threading.Event(), threading.Event()
+        stable = {'session_id': 'stable-chat', 'can_send': True}
+        catalog = SessionCatalog(lambda: ([stable], {'stable-chat': '/stable'}))
+        with patch.object(cx.time, 'monotonic', side_effect=lambda: clock[0]):
+            catalog.refresh()
+            def older():
+                old_entered.set()
+                if not release_old.wait(5):
+                    raise AssertionError('older fixture was not released')
+                if older_fails:
+                    raise OSError('older read failed')
+                return [{'session_id': 'old-chat', 'can_send': True}], {'old-chat': '/old'}
+            catalog.reader = older
+            worker = threading.Thread(target=catalog.refresh)
+            worker.start()
+            try:
+                self.assertTrue(old_entered.wait(5))
+                def newer():
+                    if newer_fails:
+                        raise OSError('newer read failed')
+                    return [{'session_id': 'new-chat', 'can_send': True}], {'new-chat': '/new'}
+                catalog.reader = newer
+                clock[0] = 200.0
+                catalog.refresh()
+                expected = (list(catalog.rows), dict(catalog.paths), catalog.status, catalog.checked)
+                clock[0] = 300.0
+            finally:
+                release_old.set()
+                worker.join(5)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual((catalog.rows, catalog.paths, catalog.status, catalog.checked), expected)
+            self.assertFalse(catalog.busy)
+
+
 class TestCatalogWorkerRecovery(unittest.TestCase):
     def setUp(self):
         self.clock = 100.0

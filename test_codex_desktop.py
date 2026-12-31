@@ -6,6 +6,7 @@ import stat
 import socket
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -911,6 +912,17 @@ def test_interrupt_requires_a_valid_receipt_and_never_retries(servers, receipt):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("turn_id", [None, "", " \t", 1, True, ["turn-1"], {"id": "turn-1"}])
+def test_interrupt_refuses_an_invalid_native_turn_identity_before_mutation(servers, turn_id):
+    _loaded, opened, faults, _default = servers
+    faults[("desktop", "thread/turns/list")] = {"result": {
+        "data": [{"id": turn_id, "status": "inProgress"}]}}
+    faults[("desktop", "turn/interrupt")] = {"result": {}}
+    result = talk.interrupt_codex_turn("target")
+    assert result == {"ok": False, "reason": "Nothing is running to stop"}
+    assert not any(m.get("method") == "turn/interrupt" for w in opened for m in w.sent)
+
+
 def test_rpc_can_wait_past_send_deadline_and_ignore_notifications(monkeypatch):
     clock = [0]
     monkeypatch.setattr(talk.time, "monotonic", lambda: clock[0])
@@ -1145,6 +1157,61 @@ def _record_own_engine(monkeypatch):
     monkeypatch.setattr(desktop.os, 'execve',
                         lambda path, argv, env: started.append((path, argv, env)))
     return started
+
+
+@pytest.fixture(params=[OSError, ValueError], ids=["full-log", "closed-log"])
+def unavailable_launch_log(monkeypatch, request):
+    class Unavailable:
+        def write(self, _text):
+            raise request.param("diagnostic stream unavailable")
+    terminal = SimpleNamespace(isatty=lambda: True)
+    monkeypatch.setattr(desktop, "sys", SimpleNamespace(
+        stderr=Unavailable(), stdin=terminal, stdout=terminal, argv=["adapter"]))
+
+
+def test_native_engine_fallback_survives_unavailable_log(monkeypatch, unavailable_launch_log):
+    started = _record_own_engine(monkeypatch)
+    args = ["app-server", "-c", 'approval_policy="on-request"']
+    env = {"CODEX_CLI_PATH": "/synthetic/codex"}
+    desktop.own_engine("/synthetic/codex", args, env, "shared owner unavailable")
+    assert started == [("/synthetic/codex", ["/synthetic/codex", *args], env)]
+
+
+def test_missing_launcher_log_never_contaminates_native_stdout(monkeypatch, capsys):
+    monkeypatch.setattr(desktop, "sys", SimpleNamespace(stderr=None))
+    started = _record_own_engine(monkeypatch)
+    desktop.own_engine("/synthetic/codex", ["app-server"], {}, "shared owner unavailable")
+    assert len(started) == 1
+    assert capsys.readouterr().out == ""
+
+
+def test_terminal_fallback_survives_unavailable_log(monkeypatch, unavailable_launch_log):
+    monkeypatch.setattr(desktop.host, "native_windows", lambda: False)
+    monkeypatch.setattr(desktop.subprocess, "run", lambda *_args, **_kwargs:
+                        SimpleNamespace(returncode=0, stdout="  --remote <ADDR>\n"))
+    attempts = []
+    def unavailable(**kwargs):
+        attempts.append(kwargs)
+        raise OSError("shared owner unavailable")
+    monkeypatch.setattr(talk, "_shared_client", unavailable)
+    args = ["-a", "on-request", "resume", "same-thread"]
+    assert desktop.shared_terminal_args("/synthetic/codex", args, {}) is args
+    assert len(attempts) == 1
+    assert args == ["-a", "on-request", "resume", "same-thread"]
+
+
+def test_missing_launcher_setting_keeps_its_exit_code_without_log(monkeypatch, unavailable_launch_log):
+    monkeypatch.delenv("TAPPROVAL_CODEX_REAL_CLI", raising=False)
+    monkeypatch.setattr(desktop, "run", lambda *_args: pytest.fail("started without a CLI"))
+    assert desktop.main() == 2
+
+
+def test_failed_launcher_keeps_its_exit_code_without_log(monkeypatch, unavailable_launch_log):
+    monkeypatch.setenv("TAPPROVAL_CODEX_REAL_CLI", "/synthetic/codex")
+    def failed(*_args):
+        raise OSError("native launch failed")
+    monkeypatch.setattr(desktop, "run", failed)
+    assert desktop.main() == 1
 
 
 def test_an_unreachable_shared_engine_starts_the_apps_own(tmp_path, monkeypatch, capsys):

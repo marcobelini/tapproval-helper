@@ -23,6 +23,17 @@ from pathlib import Path
 import tapproval_host as host
 
 
+def _diagnostic(line):
+    """Keep native startup and exit codes independent of the adapter's log."""
+    stream = sys.stderr
+    if stream is None:
+        return  # The native stdio connection must never carry diagnostics.
+    try:
+        print(line, file=stream)
+    except (OSError, ValueError):
+        pass
+
+
 def codex_home():
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
 
@@ -338,8 +349,8 @@ def own_engine(cli, args, env, why):
     a refusal would leave the app with no Codex at all. The chat then
     cannot ask on the watch, which is today's state for a plain launch,
     so it is said once on stderr and nothing else changes."""
-    print("Tapproval Desktop adapter: %s. Starting the app's own Codex, so "
-          "its questions stay on this computer and the phone." % why, file=sys.stderr)
+    _diagnostic("Tapproval Desktop adapter: %s. Starting the app's own Codex, so "
+                "its questions stay on this computer and the phone." % why)
     os.execve(cli, [cli, *args], env)
 
 
@@ -416,8 +427,8 @@ def shared_terminal_args(cli, args, env):
         client.close()
         return args[:offset] + ['--remote', 'unix://' + shared_socket()] + args[offset:]
     except (OSError, ValueError, EOFError, subprocess.SubprocessError) as error:
-        print('Tapproval terminal connection unavailable: %s. Starting Codex normally; '
-              'this chat may not ask on the watch.' % error, file=sys.stderr)
+        _diagnostic('Tapproval terminal connection unavailable: %s. Starting Codex normally; '
+                    'this chat may not ask on the watch.' % error)
         return args
 
 
@@ -500,7 +511,7 @@ def launch(app, cli):
         executable = app / "Contents/MacOS" / plistlib.load(source)["CFBundleExecutable"]
     running = subprocess.run(["ps", "-axo", "comm="], capture_output=True, text=True, check=True)
     if any(line.strip() == str(executable) for line in running.stdout.splitlines()):
-        print("Quit Codex, then run this launcher again. No app was stopped.", file=sys.stderr)
+        _diagnostic("Quit Codex, then run this launcher again. No app was stopped.")
         return 2
     wrapper = str(Path.home() / ".tapproval/data/codex-desktop-launcher/codex")
     args = ["open", "--env", "CODEX_CLI_PATH=" + wrapper,
@@ -628,7 +639,7 @@ def forget_every_launch():
 def main():
     cli = os.environ.get("TAPPROVAL_CODEX_REAL_CLI")
     if not cli:
-        print("Set TAPPROVAL_CODEX_REAL_CLI to the installed Codex executable.", file=sys.stderr)
+        _diagnostic("Set TAPPROVAL_CODEX_REAL_CLI to the installed Codex executable.")
         return 2
     try:
         if sys.argv[1:2] == ["--prepare-launcher"] and len(sys.argv) == 3:
@@ -638,7 +649,7 @@ def main():
             return launch(sys.argv[2], cli)
         return run(cli, sys.argv[1:])
     except (OSError, ValueError) as error:
-        print("Tapproval Desktop adapter: %s" % error, file=sys.stderr)
+        _diagnostic("Tapproval Desktop adapter: %s" % error)
         return 1
 
 

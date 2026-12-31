@@ -29,6 +29,8 @@ class NativeWire:
             result = {'userAgent': 'isolated-test'}
         elif method == 'thread/loaded/list':
             result = {'data': self.loaded, 'nextCursor': None}
+        elif method == 'thread/items/list':
+            result = {'data': [], 'nextCursor': None}
         elif method == 'thread/read':
             sid = message['params']['threadId']
             result = {'thread': {'id': sid, 'status': self.statuses.get(sid, {'type': 'idle'})}}

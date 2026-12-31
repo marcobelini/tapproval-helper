@@ -153,6 +153,20 @@ class TestThePublicRepoCarriesNoWebsite:
             assert "helper/docs/" + src in block, src
             assert os.path.isfile(os.path.join(_ROOT, "helper", "docs", src)), src
 
+    def test_the_public_page_wears_violet_not_the_old_orange(self):
+        """App Review read the warm orange as another company's (4.1,
+        2026-12-23). The badge and the diagram kept it until 2026-12-30."""
+        readme = os.path.join(_ROOT, "helper", "README.md")
+        with open(readme, encoding="utf-8") as handle:
+            texts = {"README.md": handle.read()}
+        for src in re.findall(r'src="(img/[^"]+\.svg)"', texts["README.md"]):
+            with open(os.path.join(_ROOT, "helper", "docs", src), encoding="utf-8") as handle:
+                texts[src] = handle.read()
+        assert "img/how-it-fits.svg" in texts
+        for name, text in texts.items():
+            for old in ("d97757", "b4532f", "fbeee8"):
+                assert old not in text.lower(), "%s still has #%s" % (name, old)
+
 
 @pytest.mark.private_layout
 def test_the_readme_names_what_the_computer_may_ask_before_the_watch_step():

@@ -62,6 +62,7 @@ import select
 import signal
 import shutil
 import socket
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -93,6 +94,7 @@ from relay_state import (
     _log,
     _loose_file,
     _private_log,
+    _write_private_atomic,
     clear_condition,
     conditions,
     note_condition,
@@ -318,7 +320,7 @@ ANSWER_CHARS = wire.ANSWER_CHARS   # a wrist answer's words, the hook's too
 # suite holds the chain.
 SEND_CHARS = 30000
 
-VALID_DECISIONS = ("allow", "deny", "answer", "always", "dont_ask")
+VALID_DECISIONS = ("allow", "deny", "answer", "always", "dont_ask", "dismiss")
 # What a card id looks like: twelve lowercase hex digits, the relay's own
 # or the hook's (#795).
 CARD_ID = re.compile(r"^[0-9a-f]{12}\Z")       # \Z, never $: $ lets a newline follow
@@ -1495,15 +1497,21 @@ def _serving_older_code(running):
 
 
 def _wire_archive_hook():
-    """Give a terminal install the archive ask an update brought
-    (ClaudeRiskClassifier.ensure_archive_hook), saying so once in the log.
-    Never raises."""
+    """Carry missing archive/form/result hooks into an established terminal install.
+    Each migration is independent, backed up and idempotent. Never raises."""
     try:
         import ClaudeRiskClassifier as classifier
-        if classifier.ensure_archive_hook():
-            print("relay: added the archive ask to Claude Code's settings", file=sys.stderr)
     except Exception as error:  # noqa: BLE001 — never in the way of a session start
-        print("relay: archive ask not added (%s)" % type(error).__name__, file=sys.stderr)
+        print("relay: hook migrations unavailable (%s)" % type(error).__name__, file=sys.stderr)
+        return
+    for name, label in (("ensure_archive_hook", "archive ask"),
+                        ("ensure_elicitation_hook", "form questions"),
+                        ("ensure_elicitation_result_hook", "native form results")):
+        try:
+            if getattr(classifier, name)():
+                print("relay: added %s to Claude Code's settings" % label, file=sys.stderr)
+        except Exception as error:  # noqa: BLE001 — never in the way of a session start
+            print("relay: %s not added (%s)" % (label, type(error).__name__), file=sys.stderr)
 
 
 def ensure_running(updated=False):
@@ -1724,8 +1732,17 @@ class CardQueue:
         # store lives and dies with the relay.
         self._session_allows = set()
         self._decisions = {}            # id -> "allow" | "deny"
+        # Native adapters may register durable local hiding. A card's JSON
+        # flag alone never grants this capability to an HTTP caller.
+        self._question_hiders = {}
         self._seen = set()              # every id queued here, for not_here_yet()
         self._left = OrderedDict()      # id -> why it left, for a late tap (left_because)
+        self._handoff_notices = OrderedDict()  # detached reports, never answerable requests
+        self._closed_handoffs = OrderedDict()  # exact native identities; reject late reports
+        self._handoff_left = OrderedDict()  # report-only receipts survive a relay restart
+        self._handoff_path = None       # enabled only after the real relay owns its port
+        self._handoff_unreadable = False
+        self._handoff_expiry_dirty = False
         self.started = time.monotonic()
         self.last_poll = None           # monotonic time of last /pending fetch
         self.last_bridge_poll = None    # the same, for the Mac bridge
@@ -1744,8 +1761,288 @@ class CardQueue:
     # zero-timeout select and one file-size check per transcript, so a
     # second is still cheap.
     PROBE_SECONDS = 1.0
+    HANDOFF_NOTICE_SECONDS = 86400
+    HANDOFF_NOTICE_MAX = 32
 
-    def submit(self, card, wait, caller_alive=None, resolved_elsewhere=None, admission_lock=None):
+    @staticmethod
+    def _handoff_card(card_id, notice, at, browser_accepted=False):
+        """Rebuild only a read-only report; no disk-supplied card or permission."""
+        title = {"question": "Reported question on your computer", "form": "Reported form on your computer",
+                 "browser": "Reported browser step"}[notice["kind"]]
+        detail = ("Reported " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(at)) + ".\n"
+                  + ("Connection: " + notice["server"] + "\n" if notice["server"] else "")
+                  + "Continue this step on your computer. Its current status is unverified; "
+                  "open this session on your computer to check.")
+        if browser_accepted:
+            detail = ("The browser request was accepted on your computer. Finish that step there. "
+                      "Completion has not been verified by this Watch.")
+        return {"id": card_id, "kind": "handoff", "tier": "MEDIUM", "alert": "ask",
+                "can_always": False, "headline": title, "detail": detail,
+                "interaction": dict(wire.HANDOFF_REPORT),
+                "session_id": notice["session_id"], "project": asker_name(notice)}
+
+    def _report_left(self, card_id, reason):
+        self._note_left(card_id, reason)
+        self._handoff_left.pop(card_id, None)
+        self._handoff_left[card_id] = (reason, self.wall_clock())
+        while len(self._handoff_left) > 256:
+            self._handoff_left.popitem(last=False)
+
+    @staticmethod
+    def _report_storage_fault():
+        note_condition("interaction_reports",
+                       "Reports could not be saved or restored. Check Tapproval on your computer; "
+                       "ordinary approvals still work.")
+
+    @staticmethod
+    def _report_number(value):
+        return type(value) in (int, float) and float("-inf") < value < float("inf")
+
+    def load_handoff_reports(self, path):
+        """Called once, after owning the port. Tests supply a private path.
+
+        Only bounded identity metadata and report receipts survive. Nothing
+        here restores a native waiter, answer, grant, prompt, URL or form.
+        An unreadable file is preserved and blocks report writes, never
+        ordinary approvals. Restart after repairing it to try loading again.
+        """
+        with self._lock:
+            if self._handoff_path is not None or self._handoff_notices:
+                raise RuntimeError("report storage must be enabled before reports arrive")
+            self._handoff_path = os.fspath(path)
+            try:
+                if os.path.islink(self._handoff_path):
+                    raise ValueError("report storage is a link")
+                fd = os.open(self._handoff_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_NONBLOCK", 0))
+                with os.fdopen(fd, "rb") as handle:
+                    if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                        raise ValueError("report storage is not a regular file")
+                    if _host.owner_only(self._handoff_path) is not True:
+                        raise ValueError("report storage is not private")
+                    raw = handle.read(1024 * 1024 + 1)
+                if len(raw) > 1024 * 1024:
+                    raise ValueError("report storage is too large")
+                payload = json.loads(raw)
+                self._restore_handoff_payload(payload)
+            except FileNotFoundError:
+                clear_condition("interaction_reports")
+                return True
+            except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+                self._handoff_unreadable = True
+                self._report_storage_fault()
+                return False
+            clear_condition("interaction_reports")
+            return True
+
+    def _restore_handoff_payload(self, payload):
+        """Validate the entire journal before changing any queue state."""
+        if (not isinstance(payload, dict) or set(payload) != {"version", "written_at", "reports", "closed", "left"}
+                or type(payload["version"]) is not int or payload["version"] != 1
+                or not self._report_number(payload["written_at"])):
+            raise ValueError("unsupported report storage")
+        for name, limit in (("reports", self.HANDOFF_NOTICE_MAX), ("closed", 256), ("left", 256)):
+            if not isinstance(payload[name], list) or len(payload[name]) > limit:
+                raise ValueError("invalid report storage list")
+        now, monotonic = self.wall_clock(), time.monotonic()
+        def alive(at):
+            if not self._report_number(at):
+                raise ValueError("invalid report date")
+            return now >= payload["written_at"] and 0 <= now - at < self.HANDOFF_NOTICE_SECONDS
+        def card_id(value):
+            if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{12}", value) is None:
+                raise ValueError("invalid report id")
+            return value
+        reports, closed, left = OrderedDict(), OrderedDict(), OrderedDict()
+        for row in payload["reports"]:
+            if (not isinstance(row, dict) or set(row) != {"id", "notice", "at", "browser_accepted"}
+                    or not wire.valid_handoff_notice(row["notice"]) or row["notice"]["event"] != "reported"
+                    or type(row["browser_accepted"]) is not bool
+                    or (row["browser_accepted"] and row["notice"]["kind"] != "browser")):
+                raise ValueError("invalid saved report")
+            identifier = card_id(row["id"])
+            if identifier in reports or identifier in self._pending:
+                raise ValueError("duplicate report id")
+            # Keep validation separate from expiry, including expired entries.
+            reports[identifier] = (row, alive(row["at"]))
+        for row in payload["closed"]:
+            if not isinstance(row, dict) or set(row) != {"scope", "at"}:
+                raise ValueError("invalid closed report")
+            scope = row["scope"]
+            if not isinstance(scope, list) or len(scope) != 4:
+                raise ValueError("invalid report identity")
+            notice = {"version": 1, "event": "reported", "session_id": scope[0], "server": scope[1],
+                      "kind": scope[2], "request_id": scope[3], "project": ""}
+            if not wire.valid_handoff_notice(notice) or scope[3] is None:
+                raise ValueError("invalid closed identity")
+            if alive(row["at"]):
+                closed[tuple(scope)] = row["at"]
+        for row in payload["left"]:
+            if (not isinstance(row, dict) or set(row) != {"id", "reason", "at"}
+                    or row["reason"] not in ("dismissed", "answered-elsewhere", "expired")):
+                raise ValueError("invalid report receipt")
+            identifier = card_id(row["id"])
+            if identifier in reports:
+                raise ValueError("report is both pending and removed")
+            if alive(row["at"]):
+                left[identifier] = (row["reason"], row["at"])
+        restored, pending = OrderedDict(), OrderedDict()
+        scopes = set()
+        for identifier, (row, live) in reports.items():
+            notice = row["notice"]
+            scope = ((notice["session_id"], notice["server"], notice["kind"], notice["request_id"])
+                     if notice["request_id"] is not None else None)
+            if scope is not None:
+                if scope in scopes or scope in closed:
+                    raise ValueError("ambiguous report identity")
+                scopes.add(scope)
+            if not live:
+                left[identifier] = ("expired", now)
+                continue
+            restored[identifier] = {"scope": scope, "wall": row["at"],
+                                    "monotonic": monotonic - (now - row["at"]),
+                                    "notice": dict(notice), "browser_accepted": row["browser_accepted"]}
+            pending[identifier] = self._handoff_card(identifier, notice, row["at"], row["browser_accepted"])
+        self._handoff_expiry_dirty = any(not live for _row, live in reports.values())
+        self._handoff_notices = restored
+        self._closed_handoffs = closed
+        self._handoff_left = OrderedDict(list(left.items())[-256:])
+        self._pending.update(pending)
+        self._seen.update(pending)
+        self._seen.update(self._handoff_left)
+        for identifier, (reason, _at) in self._handoff_left.items():
+            self._note_left(identifier, reason)
+
+    def _save_handoff_reports(self):
+        if self._handoff_unreadable:
+            raise OSError("report storage needs attention")
+        payload = {"version": 1, "written_at": self.wall_clock(),
+                   "reports": [{"id": key, "notice": entry["notice"], "at": entry["wall"],
+                                "browser_accepted": entry["browser_accepted"]}
+                               for key, entry in self._handoff_notices.items()],
+                   "closed": [{"scope": list(scope), "at": at} for scope, at in self._closed_handoffs.items()],
+                   "left": [{"id": key, "reason": why, "at": at} for key, (why, at) in self._handoff_left.items()]}
+        body = json.dumps(payload, allow_nan=False).encode("utf-8")
+        if len(body) > 1024 * 1024:
+            raise OSError("report storage is too large")
+        folder = os.path.dirname(os.path.abspath(self._handoff_path))
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=".interaction-reports-", dir=folder)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                if not _host.restrict_to_owner(temporary):
+                    raise OSError("report storage is not private")
+                handle.write(body)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self._handoff_path)
+        finally:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+        self._handoff_expiry_dirty = False
+        clear_condition("interaction_reports")
+
+    @contextmanager
+    def _handoff_change(self):
+        """A report acknowledgement follows durable storage, or rolls back.
+
+        Called under the queue lock. Native decisions/grants are never part
+        of this snapshot. In-memory test queues have no filesystem side effect.
+        """
+        if self._handoff_path is None:
+            yield
+            return
+        names = ("_pending", "_handoff_notices", "_closed_handoffs", "_handoff_left", "_left", "_seen")
+        before = {name: getattr(self, name).copy() for name in names}
+        try:
+            yield
+            if (self._handoff_unreadable or self._handoff_expiry_dirty
+                    or any(getattr(self, name) != before[name] for name in names)):
+                self._save_handoff_reports()
+        except (OSError, ValueError, OverflowError):
+            for name, value in before.items():
+                setattr(self, name, value)
+            self._report_storage_fault()
+            raise OSError("report storage unavailable") from None
+
+    def _expire_handoff_notices(self):
+        """Called under the queue lock; expiry is not a native completion."""
+        wall, monotonic = self.wall_clock(), time.monotonic()
+        for card_id, entry in list(self._handoff_notices.items()):
+            if (not 0 <= wall - entry["wall"] < self.HANDOFF_NOTICE_SECONDS
+                    or not 0 <= monotonic - entry["monotonic"] < self.HANDOFF_NOTICE_SECONDS):
+                self._handoff_expiry_dirty = True
+                self._handoff_notices.pop(card_id)
+                self._pending.pop(card_id, None)
+                self._report_left(card_id, "expired")
+        for card_id, (_why, at) in list(self._handoff_left.items()):
+            if not 0 <= wall - at < self.HANDOFF_NOTICE_SECONDS:
+                self._handoff_expiry_dirty = True
+                self._handoff_left.pop(card_id)
+                if self._left.get(card_id) == "dismissed":
+                    self._left.pop(card_id)
+        for scope, at in list(self._closed_handoffs.items()):
+            if not 0 <= wall - at < self.HANDOFF_NOTICE_SECONDS:
+                self._handoff_expiry_dirty = True
+                self._closed_handoffs.pop(scope)
+
+    def handoff_notice(self, notice):
+        """Publish or update a report immediately, without holding the hook open.
+
+        Reports explicitly say their present state is unverified. Only a
+        matching native identity may retract one; missing-ID form results
+        cannot clear another request. All Watch decisions remain refused.
+        """
+        if not wire.valid_handoff_notice(notice):
+            raise ValueError("unsupported handoff notice")
+        scope = ((notice["session_id"], notice["server"], notice["kind"], notice["request_id"])
+                 if notice["request_id"] is not None else None)
+        with self._lock, self._handoff_change():
+            self._expire_handoff_notices()
+            current = next((key for key, entry in self._handoff_notices.items()
+                            if scope is not None and entry["scope"] == scope), None)
+            if notice["event"] != "reported":
+                if notice["event"] == "native-response" and notice["kind"] == "browser" and notice["action"] == "accept":
+                    # Consent to opening the browser is not completion.
+                    if current in self._pending:
+                        entry = self._handoff_notices[current]
+                        self._handoff_notices[current] = dict(entry, browser_accepted=True)
+                        self._pending[current] = self._handoff_card(current, entry["notice"], entry["wall"], True)
+                    return current or ""
+                self._closed_handoffs.pop(scope, None)
+                self._closed_handoffs[scope] = self.wall_clock()
+                while len(self._closed_handoffs) > 256:
+                    self._closed_handoffs.popitem(last=False)
+                if current is not None:
+                    self._handoff_notices.pop(current)
+                    self._pending.pop(current, None)
+                    self._report_left(current, "answered-elsewhere")
+                    self._lock.notify_all()
+                return current or ""
+            if scope in self._closed_handoffs:
+                return ""
+            if current is not None:
+                return current
+            while len(self._handoff_notices) >= self.HANDOFF_NOTICE_MAX:
+                old, _entry = self._handoff_notices.popitem(last=False)
+                self._pending.pop(old, None)
+                self._report_left(old, "expired")
+            card_id = uuid.uuid4().hex[:12]
+            while card_id in self._pending or card_id in self._decisions:
+                card_id = uuid.uuid4().hex[:12]
+            at = self.wall_clock()
+            self._pending[card_id] = self._handoff_card(card_id, notice, at)
+            self._handoff_notices[card_id] = {"scope": scope, "wall": at, "monotonic": time.monotonic(),
+                                            "notice": dict(notice), "browser_accepted": False}
+            if time.monotonic() - self.started < self.START_GRACE_SECONDS:
+                self._seen.add(card_id)
+            self._lock.notify_all()
+            return card_id
+
+    def submit(self, card, wait, caller_alive=None, resolved_elsewhere=None, admission_lock=None,
+               on_hide=None):
         """Queue a card and block until it is decided or ``wait`` expires.
 
         The card is queued whether or not a watch polled recently: Claude
@@ -1773,6 +2070,7 @@ class CardQueue:
         # A grant may only exist where the phone offers one: the hook sets
         # can_always from Claude Code's own permission suggestions.
         replayable = (all(rule) and card.get("tier") != "CRITICAL"
+                      and card.get("human_approval") is not True
                       and bool(card.get("can_always")))
         if replayable and rule in self._session_allows:
             # Granted "always" earlier this session — answered instantly.
@@ -1800,6 +2098,11 @@ class CardQueue:
                        else uuid.uuid4().hex[:12])
             entry["id"] = card_id
             self._pending[card_id] = entry
+            if (callable(on_hide) and entry.get("kind") == "handoff"
+                    and entry.get("human_approval") is not True
+                    and wire.valid_interaction(entry.get("interaction"))
+                    and entry["interaction"].get("can_hide") is True):
+                self._question_hiders[card_id] = (entry, on_hide)
             if time.monotonic() - self.started < self.START_GRACE_SECONDS:
                 self._seen.add(card_id)     # only not_here_yet() reads it
             self._lock.notify_all()
@@ -1852,6 +2155,8 @@ class CardQueue:
                 if self._pending.get(card_id) is None or self._pending.get(card_id) is entry:
                     self._pending.pop(card_id, None)
                     self._decisions.pop(card_id, None)
+                    if self._question_hiders.get(card_id, (None,))[0] is entry:
+                        self._question_hiders.pop(card_id, None)
             raise
         with self._lock:
             # Whatever happened, the card is no longer pending: either it
@@ -1861,6 +2166,8 @@ class CardQueue:
             if current is entry or current is None:
                 self._pending.pop(card_id, None)
                 decision, answer = self._decisions.pop(card_id, ("none", None))
+                if self._question_hiders.get(card_id, (None,))[0] is entry:
+                    self._question_hiders.pop(card_id, None)
             else:
                 # A native reconnect may repost the same stable card ID.
                 # A retired waiter must not retract or consume its replacement.
@@ -1874,7 +2181,7 @@ class CardQueue:
             # showed its words) stays itself here: the hook writes the rule
             # into Claude Code, so the relay keeps no grant of its own.
             if decision != "none":
-                reason = "answered-here"    # a tap that beat the probe to it
+                reason = "dismissed" if decision == "dismiss" else "answered-here"
             # In the same step as the card leaving: written a moment later,
             # a second tap landing in between was refused with no reason
             # (seen once in five runs on main, 2026-11-18).
@@ -1906,19 +2213,50 @@ class CardQueue:
         elsewhere from one given up on by it (#1384 B4)."""
         with self._lock:
             if card_id in self._decisions:
-                return "answered-here"
+                return "dismissed" if self._decisions[card_id][0] == "dismiss" else "answered-here"
             return self._left.get(card_id)
 
     def withdraw(self, card_id):
         """Retract a native request synchronously, before another tap/poll."""
         with self._lock:
-            self._pending.pop(card_id, None)
-            self._decisions.pop(card_id, None)
-            self._note_left(card_id, "answered-elsewhere")
+            self._question_hiders.pop(card_id, None)
+            if card_id not in self._pending and self._left.get(card_id) == "dismissed":
+                return  # A local hide is not rewritten as a native answer.
+            if card_id in self._handoff_notices:
+                with self._handoff_change():
+                    entry = self._handoff_notices.pop(card_id)
+                    self._pending.pop(card_id, None)
+                    if entry["scope"] is not None:
+                        self._closed_handoffs[entry["scope"]] = self.wall_clock()
+                        while len(self._closed_handoffs) > 256:
+                            self._closed_handoffs.popitem(last=False)
+                    self._report_left(card_id, "answered-elsewhere")
+            else:
+                self._pending.pop(card_id, None)
+                if self._decisions.get(card_id) == ("dismiss", None):
+                    self._note_left(card_id, "dismissed")
+                else:
+                    self._decisions.pop(card_id, None)
+                    self._note_left(card_id, "answered-elsewhere")
             self._lock.notify_all()
+
+    @staticmethod
+    def shows_forms():
+        """Whether every watch in use shows question forms. The relay puts
+        what the watches told it here as it starts (main)."""
+        return True
 
     def pending(self, from_watch=False, from_bridge=False):
         with self._lock:
+            self._expire_handoff_notices()
+            if self._handoff_path is not None and self._handoff_expiry_dirty:
+                try:
+                    self._save_handoff_reports()
+                except (OSError, ValueError, OverflowError):
+                    # Disk trouble must never stop delivery of ordinary
+                    # approvals. Expired reports stay expired in memory;
+                    # a later poll retries the small journal write.
+                    self._report_storage_fault()
             if from_watch:
                 self.last_poll = time.monotonic()
             if from_bridge:
@@ -1981,6 +2319,39 @@ class CardQueue:
         return (unknown and isinstance(card_id, str) and bool(CARD_ID.match(card_id))
                 and time.monotonic() - self.started < self.START_GRACE_SECONDS)
 
+    def report_dismissal_pending(self, card_id):
+        """An otherwise valid dismissal failed to commit; the caller may retry."""
+        with self._lock:
+            return (card_id in self._handoff_notices
+                    or (card_id in self._question_hiders and card_id not in self._decisions))
+
+    def _dismiss_handoff(self, card_id, answer):
+        try:
+            with self._handoff_change():
+                self._expire_handoff_notices()
+                # Only this queue's detached reports can be dismissed. A
+                # caller-supplied marker on an ordinary card is no authority.
+                # No native waiter or decision is ever completed here.
+                if answer is not None:
+                    return False
+                if self._left.get(card_id) == "dismissed" and card_id not in self._pending:
+                    return True  # A retry after a lost acknowledgement.
+                entry = self._handoff_notices.pop(card_id, None)
+                if entry is None:
+                    return False
+                self._pending.pop(card_id, None)
+                scope = entry["scope"]
+                if scope is not None:
+                    self._closed_handoffs.pop(scope, None)
+                    self._closed_handoffs[scope] = self.wall_clock()
+                    while len(self._closed_handoffs) > 256:
+                        self._closed_handoffs.popitem(last=False)
+                self._report_left(card_id, "dismissed")
+                self._lock.notify_all()
+                return True
+        except OSError:
+            return False
+
     def decide(self, card_id, decision, answer=None):
         """Record the watch's answer. Returns True if the card was live.
 
@@ -2000,6 +2371,23 @@ class CardQueue:
                   file=sys.stderr)
             return False
         with self._lock:
+            if decision == "dismiss":
+                hider = self._question_hiders.get(card_id)
+                if hider is not None:
+                    entry, persist = hider
+                    if answer is not None or self._pending.get(card_id) is not entry:
+                        return False
+                    if card_id in self._decisions:
+                        return self._decisions[card_id] == ("dismiss", None)
+                    try:
+                        if persist() is not True:
+                            return False
+                    except (OSError, ValueError, sqlite3.Error):
+                        return False  # No acknowledgement or removal before the durable commit.
+                    self._decisions[card_id] = ("dismiss", None)
+                    self._lock.notify_all()
+                    return True
+                return self._dismiss_handoff(card_id, answer)
             if card_id not in self._pending:
                 print("relay: refused %s for %s — that card is no longer "
                       "waiting (the computer already handed it back)"
@@ -2015,10 +2403,39 @@ class CardQueue:
                       file=sys.stderr)
                 return False
             card = self._pending[card_id]
-            if card.get("kind") == "handoff":
+            if card.get("human_approval") is True and (
+                    decision not in ("allow", "deny") or answer is not None):
+                # Managed native checkpoints require a fresh one-shot tap.
+                # Neither a saved rule nor unrelated text answers this card.
+                return False
+            interaction = card.get("interaction")
+            if interaction is not None:
+                try:
+                    if decision == "answer":
+                        wire.interaction_values(interaction, answer)
+                    elif not (decision == "deny" and wire.valid_interaction(interaction)
+                              and interaction["can_decline"]):
+                        return False
+                except (ValueError, TypeError, RecursionError, OverflowError):
+                    return False
+            elif card.get("kind") == "handoff":
                 print("relay: refused answer for %s — answer on Mac or iPhone" % card_id,
                       file=sys.stderr)
                 return False
+            if card.get("answer_options_only") is True:
+                options = card.get("options")
+                if (decision != "answer" or not isinstance(answer, str)
+                        or len(answer) > ANSWER_CHARS or not isinstance(options, list)
+                        or answer not in options):
+                    # No success acknowledgement for a choice the native
+                    # adapter cannot use. Keep the same card answerable.
+                    return False
+            if decision == "answer" and card.get("plan_card"):
+                from ClaudeRiskClassifier import plan_decision
+                if plan_decision(answer, card.get("options") or [])[0] is None:
+                    # Do not acknowledge an unoffered mode, empty edit or
+                    # truncated reply that the native hook cannot apply.
+                    return False
             if decision in ("always", "dont_ask") and (
                     card.get("tier") == "CRITICAL" or not card.get("can_always")):
                 # A lasting grant only where the wrist offered one: never
@@ -2032,6 +2449,7 @@ class CardQueue:
             # edits. The hook keeps ANSWER_CHARS (ask_watch); this kept
             # 200, then 600, which four long labels can pass (2026-10-16).
             self._decisions[card_id] = (decision,
+                                        answer if interaction is not None else
                                         str(answer)[:ANSWER_CHARS] if answer else None)
             self._lock.notify_all()
             session = card.get("session_id")
@@ -6316,6 +6734,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             # key_file: loopback is any process of any user here, and the
             # hook believes only an answer that proves the key back (S1).
             "/card": ("_post_card", dict(local=True, lan_only=True, key_file=True)),
+            "/interaction/handoff": ("_post_handoff_notice", dict(local=True, lan_only=True, key_file=True)),
             "/codex/attach": ("_post_codex_attach", dict(local=True, lan_only=True, key_file=True)),
             # key_file: an unsigned local caller could tell /health a
             # watch was on the wrist; the bridge signs (2026-11-21 review).
@@ -6534,6 +6953,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         # a watch in the "watch seen" diagnostics.
         from_bridge = query.get("source", [""])[0] == "bridge"
         cards = self.queue.pending(from_watch=not from_bridge, from_bridge=from_bridge)
+        if not from_bridge and _credential_ok(self.auth, self._presented()):
+            _note_watch_forms(self._presented(), query.get(wire.FORMS_QUERY, [""])[0] == "1")
         # Wrist-started turns that have ended: a light tap on an open watch
         # (#722 D), a notification through the bridge on a closed one
         # (#1009). A watch or bridge older than this reads only "cards".
@@ -6801,6 +7222,23 @@ class RelayHandler(BaseHTTPRequestHandler):
             attached = False
         self._send_json({"attached": attached})
 
+    def _post_handoff_notice(self, path, query):
+        notice = self._read_json()
+        if (isinstance(notice, dict) and notice.get("event") == "reported"
+                and not self.queue.shows_forms()):
+            # An older app has no way to clear a report off its list.
+            self._send_json({"recorded": False})
+            return
+        try:
+            card_id = self.queue.handoff_notice(notice)
+        except (ValueError, TypeError, RecursionError, OverflowError):
+            self._send_json({"error": "unsupported handoff notice"}, 400)
+            return
+        except OSError:
+            self._send_json({"recorded": False, "error": "report storage unavailable"}, 503)
+            return
+        self._send_json({"recorded": True, "id": card_id})
+
     def _post_card(self, path, query):
         body = self._read_json()
         if body is None or not isinstance(body.get("card"), dict):
@@ -6837,6 +7275,9 @@ class RelayHandler(BaseHTTPRequestHandler):
             payload = {"id": card_id, "decision": "allow", "dont_ask": True}
         if answer:
             payload["answer"] = answer
+        if decision == "none" and self.queue.left_because(card_id) == wire.ANSWERED_ELSEWHERE:
+            # Not merely unanswered: the hook need not say it still waits.
+            payload["left"] = wire.ANSWERED_ELSEWHERE
         self._send_json(payload)
 
     def _serialised_send(self, act, path):
@@ -7174,6 +7615,10 @@ class RelayHandler(BaseHTTPRequestHandler):
             return
         accepted = self.queue.decide(card_id, decision,
                                      answer=(body or {}).get("answer"))
+        if (not accepted and decision == "dismiss" and (body or {}).get("answer") is None
+                and self.queue.report_dismissal_pending(card_id)):
+            self._send_json({"ok": False, "retry": True}, 503)
+            return
         # The bridge, signing with the key file, hands on an answer a
         # watch wrote to iCloud: a watch on this Apple Account holds the
         # key, so the machine is paired. Without this an iCloud-only watch
@@ -7577,6 +8022,45 @@ def _note_updated_watch():
         return False
     print("relay: this computer's watch runs 2.1 or newer; iCloud copies "
           "go encrypted only from now on", file=sys.stderr)
+    return True
+
+
+# Which watches show question forms (tapproval_wire, "which watches show
+# forms"): each key's last word, by its mark and never the key itself.
+FORMS_WATCHES_MAX = 16
+_FORMS_LOCK = threading.Lock()
+
+
+def forms_watch_file():
+    return wire.forms_file(AUTH_FILE)
+
+
+def watches_show_forms():
+    return wire.watches_show_forms(forms_watch_file())
+
+
+def _note_watch_forms(key, forms, now=None):
+    """Keep what this watch said about forms: at once when it changes, else
+    a few times a day, so its age is right. True when written."""
+    path, now = forms_watch_file(), int(time.time() if now is None else now)
+    mark = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    with _FORMS_LOCK:
+        rows = {name: row for name, row in wire.read_forms(path).items()
+                if isinstance(row, dict) and type(row.get("seen")) in (int, float)}
+        was = rows.get(mark)
+        if was and was.get("forms") is forms and 0 <= now - was["seen"] < 6 * 3600:
+            return False
+        rows[mark] = {"forms": forms, "seen": now}
+        newest = sorted(rows, key=lambda name: rows[name]["seen"])[-FORMS_WATCHES_MAX:]
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            _write_private_atomic(path, json.dumps({name: rows[name] for name in newest}))
+        except OSError as error:
+            print("relay: could not note what a watch shows: %s" % error, file=sys.stderr)
+            return False
+    if not was or was.get("forms") is not forms:
+        print("relay: a watch %s question forms (key %s…)"
+              % ("shows" if forms else "does not show", mark[:8]), file=sys.stderr)
     return True
 
 
@@ -8992,6 +9476,8 @@ def main(argv=None):
     if move_loose_files():
         _use_moved_files()
         auth.path = AUTH_FILE
+    queue.shows_forms = watches_show_forms
+    queue.load_handoff_reports(os.path.join(TAPPROVAL_DIR, "data", "interaction-reports.json"))
     print("relay: listening on http://%s:%d" % (args.host, args.port),
           file=sys.stderr)
     # The first watch ever to arrive gets the setup card, and gets it again
