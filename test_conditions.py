@@ -814,7 +814,7 @@ class TestTheReportingItselfIsChecked:
     # moment to also give it a test that fires it — the entries here are
     # exercised by a test that fires them, not merely declared.
     VOCABULARY = {"bonjour", "bridge", "bridge_install", "bridge_saves", "claude", "codex", "codex_sync", "codex_sessions", "codex_shared_service", "crash",
-                  "dashboard", "helper", "icloud_off", "login_item_off", "no_tls", "outdated", "pairing",
+                  "dashboard", "helper", "icloud_off", "interaction_reports", "login_item_off", "no_tls", "outdated", "pairing",
                   "port", "signin", "signin_codex", "signin_expiring", "stuck", "tunnel",
                   "unsigned", "unverifiable", "update"}
 
@@ -833,6 +833,7 @@ class TestTheReportingItselfIsChecked:
         "bridge": "macOS starts the bridge", "bridge_install": "tried again by itself",
         "bridge_saves": "iCloud's own trouble", "icloud_off": "an Apple Account setting",
         "login_item_off": "a System Settings switch",
+        "interaction_reports": "the local report file needs attention on the computer",
     }
 
     def test_every_trouble_has_a_button_or_a_reason_it_cannot(self):
@@ -965,6 +966,8 @@ class TestConditionsCarryATone:
         ("tunnel", "Answering from away stopped. Reopening it"),
         # The watchdog tries again by itself, a few minutes later.
         ("tunnel", "Answering from away is not working: cloudflared did not start."),
+        # cloudflared connects again by itself; the relay looks every minute.
+        ("tunnel", "Your computer has no internet right now"),
         ("bonjour", "The network announcement stopped"),
         # A tip, not a fault: the old helper keeps working, and the owner
         # releases often, so this must never look like something broke.

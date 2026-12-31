@@ -55,6 +55,15 @@ import tapproval_wire
 import ClaudeRiskClassifier as crc
 from ClaudeRiskClassifier import Risk
 
+# No test, and no thread a test leaves running, finds the real cloudflared:
+# started, it opens a public address to this computer and stays running after
+# the suite. Set here for the whole run, because a fixture is off between two
+# tests, which is when a thread's turn can come (2026-12-30).
+find_cloudflared = relay_tunnel._cloudflared
+relay_tunnel._cloudflared = lambda: None
+# Nor does any of them see, and so stop, the real relay's running tunnel.
+relay_tunnel._tunnel_pids = lambda port: []
+
 # serve_forever() checks for shutdown every poll_interval; the default is
 # half a second, and shutdown() blocks until that check comes round. With
 # fifty-odd relay tests that is ~27 s of the suite spent waiting for a
@@ -276,6 +285,8 @@ def _no_real_tunnel_record(tmp_path, monkeypatch):
     monkeypatch.setenv("TAPPROVAL_TUNNEL_STATE", str(tmp_path / "tunnel.json"))
     monkeypatch.setattr(relay_tunnel, "TUNNEL_STATE", str(tmp_path / "tunnel.json"))
     monkeypatch.setattr(relay_tunnel, "TUNNEL_LOG", str(tmp_path / "tunnel.log"))
+    # Nor ask the internet whether this computer is on it.
+    monkeypatch.setattr(relay_tunnel, "_computer_online", lambda: True)
 
 
 @pytest.fixture(autouse=True)
@@ -1206,6 +1217,7 @@ __all__ = [
     'bridge_install',
     'crash_report',
     'crc',
+    'find_cloudflared',
     'fresh_auth',
     'glob',
     'hashlib',

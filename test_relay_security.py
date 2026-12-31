@@ -68,7 +68,7 @@ class TestRelayTunnelToken:
                 "/tunnel"} <= {p for _, p in hidden}
         assert all(p.startswith("/admin/") or p in ("/pair", "/enroll", "/card",
                                                      "/heartbeat", "/bridge-status",
-                                                     "/tunnel", "/codex/attach")
+                                                     "/tunnel", "/codex/attach", "/interaction/handoff")
                    for _, p in hidden)
         for method, path in hidden:
             status, _ = relay_call(base + "/t/s3cret" + path, method=method)
@@ -972,12 +972,107 @@ class TestTheAwayAddressIsWatched:
         asked = []
         monkeypatch.setattr(relay_tunnel, "_tunnel_answers",
                             lambda url, token: asked.append(url) or False)
-        self._watch(relay_tunnel._AdoptedTunnel(4242),
-                    checks=relay_tunnel.TUNNEL_PROBE_EVERY)
-        assert asked == [self.URL] * relay_tunnel.TUNNEL_WATCH_TRIES, \
-            "asked through the public address, a few times before giving up"
+        looks = relay_tunnel.TUNNEL_PROBE_EVERY
+        self._watch(relay_tunnel._AdoptedTunnel(4242), checks=looks + 1)
+        assert asked == [self.URL] * 2 * relay_tunnel.TUNNEL_WATCH_TRIES, \
+            "asked through the public address, a few times at two looks"
+        assert self.slept == [relay_tunnel.TUNNEL_CHECK_EVERY] * (looks + 1), \
+            "the second look comes a minute after the first, not five"
         assert self.restarts == [(8978, "tok")]
         assert self._said()
+
+    def test_one_silent_look_does_not_cost_the_address(self, monkeypatch):
+        """2026-12-30 review: a running tunnel was thrown away after ten
+        silent seconds, and its address with it: a watch away from home then
+        waits for iCloud to carry the new one, and a computer with no Mac
+        bridge has no iCloud. One Mac went through 80 addresses in 75 days,
+        20 of them after a restart."""
+        monkeypatch.setattr(relay_tunnel, "_pid_alive", lambda pid: True)
+        replies = iter([False] * relay_tunnel.TUNNEL_WATCH_TRIES + [True])
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers",
+                            lambda url, token: next(replies))
+        self._watch(relay_tunnel._AdoptedTunnel(4242),
+                    checks=relay_tunnel.TUNNEL_PROBE_EVERY + 1)
+        assert self.restarts == []
+        assert relay_tunnel.TUNNEL_URL == self.URL + "/t/tok"
+        assert self._said() == []
+
+    def test_a_computer_without_internet_keeps_its_address(self, monkeypatch):
+        """A laptop waking up looks before its Wi-Fi is back, and every
+        address is silent then. The tunnel is not at fault and comes back
+        by itself, so it is kept, and the wrist hears what is true."""
+        monkeypatch.setattr(relay_tunnel, "_pid_alive", lambda pid: True)
+        monkeypatch.setattr(relay_tunnel, "_computer_online", lambda: False)
+        back = []
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers",
+                            lambda url, token: bool(back))
+        looks = relay_tunnel.TUNNEL_PROBE_EVERY + 4
+        self._watch(relay_tunnel._AdoptedTunnel(4242), checks=looks)
+        assert self.restarts == []
+        assert relay_tunnel.TUNNEL_URL == self.URL + "/t/tok"
+        assert self.slept == [relay_tunnel.TUNNEL_CHECK_EVERY] * looks, "no growing waits"
+        said = self._said()
+        assert said and "no internet" in said[0], said
+        assert [c["tone"] for c in watch_relay.conditions()
+                if c["key"] == "tunnel"] == ["in_hand"], "nothing to do on the wrist"
+        back.append(True)
+        self._watch(relay_tunnel._AdoptedTunnel(4242), checks=relay_tunnel.TUNNEL_PROBE_EVERY)
+        assert self._said() == [], "withdrawn once the address answers again"
+
+    def test_cloudflared_gets_a_moment_after_the_internet_is_back(self, monkeypatch):
+        """It waits a little longer between its own tries while offline, so
+        the first look afterwards can still be too early."""
+        monkeypatch.setattr(relay_tunnel, "_pid_alive", lambda pid: True)
+        online = iter([False])
+        monkeypatch.setattr(relay_tunnel, "_computer_online", lambda: next(online, True))
+        replies = iter([False] * 2 * relay_tunnel.TUNNEL_WATCH_TRIES + [True])
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers",
+                            lambda url, token: next(replies))
+        self._watch(relay_tunnel._AdoptedTunnel(4242),
+                    checks=relay_tunnel.TUNNEL_PROBE_EVERY + 2)
+        assert self.restarts == [] and self._said() == []
+        assert next(replies, "all asked") == "all asked"
+
+    def test_no_internet_is_unsaid_as_soon_as_there_is(self, monkeypatch):
+        monkeypatch.setattr(relay_tunnel, "_pid_alive", lambda pid: True)
+        online = iter([False])
+        monkeypatch.setattr(relay_tunnel, "_computer_online", lambda: next(online, True))
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers", lambda url, token: False)
+        self._watch(relay_tunnel._AdoptedTunnel(4242),
+                    checks=relay_tunnel.TUNNEL_PROBE_EVERY + 1)
+        assert self.restarts == [], "one silent look since"
+        assert self._said() == []
+
+    def test_a_tunnel_that_ended_offline_is_reopened_when_the_internet_is_back(
+            self, monkeypatch):
+        """cloudflared cannot open an address without the internet: trying
+        meanwhile only made the waits grow to ten minutes, and the first
+        try after the internet came back could be that far off."""
+        monkeypatch.setattr(relay_tunnel, "_pid_alive", lambda pid: pid == 7777)
+        online = iter([False] * 6)
+        monkeypatch.setattr(relay_tunnel, "_computer_online", lambda: next(online, True))
+        self._watch(relay_tunnel._AdoptedTunnel(4242), checks=6)
+        assert self.restarts == []
+        assert relay_tunnel.TUNNEL_URL is None, "a dead address is not handed out"
+        self._watch(relay_tunnel._AdoptedTunnel(4242), checks=1)
+        assert self.restarts == [(8978, "tok")]
+        assert set(self.slept) == {relay_tunnel.TUNNEL_CHECK_EVERY}
+
+    def test_the_log_says_why_an_address_was_given_up(self, monkeypatch, capsys):
+        """"No longer answers" three times in twenty minutes, and nothing
+        to tell a refused connection from a slow one."""
+        monkeypatch.setattr(relay_tunnel, "_pid_alive", lambda pid: True)
+        import urllib.request
+
+        def slow(*_args, **_kw):
+            raise urllib.error.URLError(TimeoutError("timed out"))
+        monkeypatch.setattr(urllib.request, "urlopen", slow)
+        self._watch(relay_tunnel._AdoptedTunnel(4242),
+                    checks=relay_tunnel.TUNNEL_PROBE_EVERY + 1)
+        assert self.restarts
+        told = capsys.readouterr().err
+        assert "no longer answers (TimeoutError)" in told
+        assert "/t/" not in told, "the address's secret stays out of the log"
 
     def test_a_tunnel_that_never_names_its_address_is_reopened(self, monkeypatch):
         """Alive with no address used to count as "still announcing" for as
@@ -1188,14 +1283,29 @@ class TestTheTravelAddressSurvivesARestart:
         assert relay_tunnel.TUNNEL_URL == self.URL + "/t/tok"
         assert reaped == [4242], "orphans go, the adopted one stays"
 
+    def test_a_restart_without_internet_keeps_the_address(self, monkeypatch):
+        """The helper can restart while the computer is offline, too."""
+        monkeypatch.setattr(relay_tunnel, "_cloudflared", lambda: "/usr/bin/true")
+        monkeypatch.setattr(relay_tunnel, "_adoptable_tunnel",
+                            lambda port: {"pid": 4242, "url": self.URL, "port": port})
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers", lambda url, token: False)
+        monkeypatch.setattr(relay_tunnel, "_computer_online", lambda: False)
+        reaped = []
+        monkeypatch.setattr(relay_tunnel, "_reap_stale_tunnels",
+                            lambda port, keep=None: reaped.append(keep))
+        handle = watch_relay.start_tunnel(8978, "tok")
+        assert handle is not None and handle.pid == 4242
+        assert relay_tunnel.TUNNEL_URL == self.URL + "/t/tok"
+        assert reaped == [4242]
+
     def test_a_tunnel_that_does_not_answer_is_replaced_and_remembered(self, monkeypatch):
         monkeypatch.setattr(relay_tunnel, "_cloudflared", lambda: "/usr/bin/true")
         monkeypatch.setattr(relay_tunnel, "_adoptable_tunnel",
                             lambda port: {"pid": 4242, "url": self.URL, "port": port})
         monkeypatch.setattr(relay_tunnel, "_tunnel_answers", lambda url, token: False)
-        reaped = []
-        monkeypatch.setattr(relay_tunnel, "_reap_stale_tunnels",
-                            lambda port, keep=None: reaped.append(keep))
+        stopped = []
+        monkeypatch.setattr(relay_tunnel, "_tunnel_pids", lambda port: [4242])
+        monkeypatch.setattr(relay_tunnel._host, "stop", stopped.append)
         fresh = "https://new-words-here.trycloudflare.com"
 
         _fake_cloudflared(monkeypatch, fresh)
@@ -1203,10 +1313,42 @@ class TestTheTravelAddressSurvivesARestart:
         assert handle.pid == 5151
         _wait_until(lambda: relay_tunnel.TUNNEL_URL, what="the tunnel address")
         assert relay_tunnel.TUNNEL_URL == fresh + "/t/tok"
-        assert reaped == [None], "nothing is kept when nothing is adopted"
+        _wait_until(lambda: stopped, what="the silent one to be stopped")
+        assert stopped == [4242]
         saved = json.loads(self.state.read_text())
         assert saved == {"pid": 5151, "url": fresh, "port": 8978}
         assert _owner_only(self.state)
+
+    def test_the_old_tunnel_runs_until_the_new_one_has_an_address(self, monkeypatch):
+        """2026-12-31: Cloudflare refused this Mac a new address ("429", too
+        many asked for), and the old tunnel had been stopped first. A silent
+        one can answer again; a stopped one is an address lost for good."""
+        monkeypatch.setattr(relay_tunnel, "_cloudflared", lambda: "/usr/bin/true")
+        monkeypatch.setattr(relay_tunnel, "_adoptable_tunnel",
+                            lambda port: {"pid": 4242, "url": self.URL, "port": port})
+        monkeypatch.setattr(relay_tunnel, "_tunnel_answers", lambda url, token: False)
+        monkeypatch.setattr(relay_tunnel, "_tunnel_pids", lambda port: [4242, 4343])
+        stopped = []
+        monkeypatch.setattr(relay_tunnel._host, "stop", stopped.append)
+        self._remember()
+        before = self.state.read_text()
+
+        class Refused:
+            pid = 5151
+
+            def poll(self):
+                return 1
+        monkeypatch.setattr(watch_relay.subprocess, "Popen", lambda *a, **k: Refused())
+        watch_relay.start_tunnel(8978, "tok")
+        _wait_until(watch_relay.conditions, what="the sentence about it")
+        assert stopped == [], "nothing is stopped for a tunnel that never opened"
+        assert self.state.read_text() == before, "and the next look can adopt the old one"
+
+        _fake_cloudflared(monkeypatch, "https://new-words-here.trycloudflare.com")
+        watch_relay.start_tunnel(8978, "tok")
+        _wait_until(lambda: relay_tunnel.TUNNEL_URL, what="the tunnel address")
+        _wait_until(lambda: len(stopped) == 2, what="the old ones to go")
+        assert stopped == [4242, 4343], "once the new one is there, the old ones go"
 
     def test_cloudflares_own_service_is_never_the_travel_address(self, monkeypatch):
         """#522: a quick tunnel that fails names the service it asked,
@@ -2188,8 +2330,9 @@ class TestTheSharedWireModule:
         # struct (2026-10-23): ChaCha20's words, for the sealed travel road.
         # base64 (2026-10-23): the travel envelope's inner body (#645 phase 3).
         # time (2026-10-24): signed_header's stamp, inside the function.
+        # ipaddress: validate IPv6 literals in email/URI form answers.
         assert names == {"__future__", "base64", "hashlib", "json", "os", "re", "hmac",
-                         "struct", "time", "urllib"}, names
+                         "struct", "time", "urllib", "math", "datetime", "ipaddress"}, names
 
     def test_one_signed_header_for_every_caller(self):
         """The hook, the relay's admin calls and --status each built the
@@ -2208,6 +2351,25 @@ class TestTheSharedWireModule:
     def test_the_hook_and_the_dashboard_read_lines_one_way(self):
         assert crc._json_object is watch_dashboard._json_object is tapproval_wire.json_object
 
+    @staticmethod
+    def _literal_or_pattern(value):
+        try:
+            ast.literal_eval(value)
+            return True
+        except (ValueError, TypeError):
+            return (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+                    and isinstance(value.func.value, ast.Name)
+                    and (value.func.value.id, value.func.attr) == ("re", "compile")
+                    and all(isinstance(arg, ast.Constant) for arg in value.args)
+                    and not value.keywords)
+
+    def test_import_guard_accepts_data_but_refuses_work_hidden_in_data(self):
+        for expression in ('{"version": 1, "type": "report"}', 're.compile("pattern")', '2000'):
+            assert self._literal_or_pattern(ast.parse(expression, mode="eval").body)
+        for expression in ('{"stamp": time.time()}', 'dict(version=1)',
+                           're.compile(open("file").read())', 're.compile(**settings)'):
+            assert not self._literal_or_pattern(ast.parse(expression, mode="eval").body)
+
     def test_it_does_nothing_at_import_but_name_things(self):
         """Top level: the docstring, imports, functions, and constants that
         are literals or compiled patterns. Nothing that reads a file, a
@@ -2218,12 +2380,7 @@ class TestTheSharedWireModule:
             if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
                 continue                                    # the docstring
             assert isinstance(node, ast.Assign), ast.dump(node)[:120]
-            value = node.value
-            ok = isinstance(value, ast.Constant) or (
-                isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
-                and isinstance(value.func.value, ast.Name)
-                and (value.func.value.id, value.func.attr) == ("re", "compile"))
-            assert ok, ast.dump(node)[:120]
+            assert self._literal_or_pattern(node.value), ast.dump(node)[:120]
 
     def test_a_hook_without_it_leaves_the_question_with_the_person(self, tmp_path):
         """No decision on stdout and a failing exit: Claude Code then asks
@@ -2924,15 +3081,21 @@ class TestSigningInFromTheWrist:
         assert groups == [4242]
         assert watch_relay._host.stop_tree(1) is False and watch_relay._host.stop_tree("x") is False
 
-    def test_where_means_nothing_to_claude_code(self, monkeypatch):
+    def test_where_means_nothing_to_claude_code(self, monkeypatch, quiet_ends):
         monkeypatch.setattr(watch_relay, "ensure_claude_on_path", lambda: True)
         monkeypatch.setattr(watch_relay, "signed_in", lambda **k: pytest.fail("asked"))
         started = []
         proc = self._Proc([])
-        answer = watch_relay.start_signin(
-            "claude", popen=lambda cmd, **k: started.append(cmd) or proc, where="computer")
-        assert answer["status"] == "opened" and started == [["claude", "auth", "login"]]
-        proc.done.set()
+        try:
+            answer = watch_relay.start_signin(
+                "claude", popen=lambda cmd, **k: started.append(cmd) or proc, where="computer")
+            assert answer["status"] == "opened" and started == [["claude", "auth", "login"]]
+        finally:
+            # Only the preflight is forbidden: finishing legitimately asks
+            # again. Release even after a failed assertion, then quiet_ends
+            # waits for that refresh before the test's patches disappear.
+            monkeypatch.setattr(watch_relay, "signed_in", lambda **k: None)
+            proc.done.set()
 
     def test_codex_without_a_code_fails_in_words_and_stops(self, monkeypatch):
         monkeypatch.setattr(crc, "ensure_codex_on_path", lambda: "/x/codex")
@@ -4547,6 +4710,20 @@ class TestTheTravelEnvelope:
         return re.search(r'static let envelopeAnswerHex = "([0-9a-f]+)"', source).group(1)
 
 
+def test_no_test_can_open_a_real_public_address(monkeypatch, tmp_path):
+    """2026-12-30: every full run on a computer with cloudflared opened one.
+    A thread a test left behind looked for the program a minute later, and
+    the public address it opened outlived the run; now and then it fell
+    between two tests and emptied the real relay's own tunnel log."""
+    name = "cloudflared.exe" if tapproval_host.native_windows() else "cloudflared"
+    program = tmp_path / name
+    program.write_text("#!/bin/sh\n", encoding="utf-8")
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert find_cloudflared() is not None, "the program is there to be found"
+    assert relay_tunnel._cloudflared() is None
+
+
 def test_a_test_relay_runs_its_tunnel_on_its_own_port(monkeypatch, fresh_auth):
     """encryption-e2e.sh's helper must not take the live relay's tunnel port:
     --tunnel-port reaches both the listener and cloudflared."""
@@ -4560,6 +4737,9 @@ def test_a_test_relay_runs_its_tunnel_on_its_own_port(monkeypatch, fresh_auth):
     monkeypatch.setattr(watch_relay, "serve", serve)
     monkeypatch.setattr(watch_relay, "start_tunnel",
                         lambda port, token: seen.setdefault("cloudflared", port) and None)
+    # Left real, it outlived this test and opened a public address a minute
+    # later, in whatever test was running then (2026-12-30).
+    monkeypatch.setattr(watch_relay, "watch_tunnel", lambda *a: None)
     try:
         watch_relay._start_tunnel(watch_relay.CardQueue(), fresh_auth, port=18998)
         assert seen == {"listener": 18998, "cloudflared": 18998}

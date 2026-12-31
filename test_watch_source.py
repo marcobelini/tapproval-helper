@@ -380,7 +380,7 @@ class TestAnUntakenTapSaysWhy:
 
     def test_a_card_due_back_is_not_announced_as_handled_elsewhere(self):
         model = self._model()
-        adopt = model[model.index("private func adopt(_ reported: [WristCard]"):]
+        adopt = model[model.index("func adopt(_ reported: [WristCard]"):]
         adopt = adopt[:adopt.index("\n    }\n")]
         gone = adopt[adopt.index("let gone = cards.first(where:"):adopt.index('"Handled elsewhere"')]
         assert "!restarted.contains(card.id)" in gone
@@ -389,7 +389,7 @@ class TestAnUntakenTapSaysWhy:
         model = self._model()
         decide = model[model.index("func decide(_ card: WristCard"):]
         branch = decide[decide.index("case .noLongerWaiting("):]
-        branch = branch[:branch.index("return false")]
+        branch = branch[:branch.index("case .viaCloud(")]
         assert "Self.noLongerWaitingNotice(" in branch
         assert "haptic: .click" in branch
 
@@ -411,6 +411,9 @@ class TestAnICloudCardIsTheWholeCard:
               "deny_label": "denyLabel", "agent": "agent",
               "multi_select": "multiSelect", "question_header": "questionHeader",
               "option_details": "optionDetails"}
+    # New form data has no legacy plaintext copy. Production deployment
+    # remains a required gate before either writer is installed.
+    ENCRYPTED_ONLY = {"interaction": "encInteraction"}
     # Fields the watch reads only from the relay, on purpose, each with its
     # reason. Production refuses a record with a field it does not know, so
     # the bridge may write one only after it is deployed there (CLAUDE.md);
@@ -438,7 +441,7 @@ class TestAnICloudCardIsTheWholeCard:
             detail += self._read("Tapproval", moved)
         assert 'session. \\(computer)' not in detail
         cards = self._read("Tapproval", "Cards.swift")
-        assert "Answer on \\(relay.computer) or iPhone" in cards
+        assert "Continue on \\(relay.computer) or iPhone" in cards
 
     def test_every_card_list_the_watch_takes_says_whether_missing_means_gone(self):
         """2026-11-15 review: the iCloud branch called adopt() bare, so a
@@ -456,7 +459,7 @@ class TestAnICloudCardIsTheWholeCard:
         a tap not seen to arrive was dropped, and the card came back with
         a second buzz."""
         model = self._read("Tapproval", "RelayModel.swift")
-        start = model.index("private func adopt(_ reported: [WristCard]")
+        start = model.index("func adopt(_ reported: [WristCard]")
         body = model[start:model.index("\n    }\n", start)]
         assert "announceDepartures" not in model
         assert "Self.nextList(cards, fetched, missingMeansGone: missingMeansGone" in body
@@ -532,7 +535,7 @@ class TestAnICloudCardIsTheWholeCard:
                 part = part.strip()
                 decoded.add(part.split('"')[1] if '"' in part else part)
         decoded.discard("id")
-        assert decoded - self.RELAY_ONLY == set(self.FIELDS), \
+        assert decoded - self.RELAY_ONLY == set(self.FIELDS) | set(self.ENCRYPTED_ONLY), \
             "a new card field needs an iCloud field here, or a reason in RELAY_ONLY"
 
     def test_a_relay_only_field_never_reaches_icloud_unannounced(self):
@@ -591,7 +594,12 @@ class TestAnICloudCardIsTheWholeCard:
             # Read sealed first, plain only when a bridge left none.
             assert 'sealed(record, "%s", plain: "%s")' % (sealed, plain) in cloud, sealed
         written = set(re.findall(r'record\.encryptedValues\["(\w+)"\] =', mirror))
-        assert written == set(self.SEALED.values()), sorted(written)
+        assert written == set(self.SEALED.values()) | set(self.ENCRYPTED_ONLY.values()), sorted(written)
+        for plain, encrypted in self.ENCRYPTED_ONLY.items():
+            assert 'record.encryptedValues["%s"] =' % encrypted in mirror
+            assert 'record.encryptedValues["%s"]' % encrypted in cloud
+            assert 'record["%s"]' % plain not in mirror
+            assert 'record["%s"]' % plain not in cloud
 
     def test_the_readable_copies_go_once_the_watch_has_updated(self):
         # #820: each plain copy of a sealed field is written only while
@@ -816,7 +824,9 @@ class TestTheBridgeReadsTheWholeCard:
             "plan_marked": "**1.** Delete", "allow_label": "Yes, proceed",
             "deny_label": "No, continue without running it",
             "agent": "codex", "multi_select": True,
-            "question_header": "Auth method", "option_details": ["a", "b"]}
+            "question_header": "Auth method", "option_details": ["a", "b"],
+            "interaction": {"version": 1, "can_decline": True, "fields": [
+                {"id": "name", "label": "Name", "kind": "text", "required": True}]}}
 
     def _read(self, *parts):
         path = os.path.join(_ROOT, "WatchApp", *parts)
@@ -859,7 +869,8 @@ class TestTheBridgeReadsTheWholeCard:
             if depth == 0:
                 end = i + 1
                 break
-        (tmp_path / "Card.swift").write_text("import Foundation\n" + source[start:end] + "\n")
+        (tmp_path / "Card.swift").write_text("import Foundation\n" + source[start:end] + "\n"
+                                            + self._read("Shared", "Interaction.swift"))
         (tmp_path / "main.swift").write_text(
             "import Foundation\n"
             "let data = FileHandle.standardInput.readDataToEndOfFile()\n"
@@ -1566,3 +1577,245 @@ class TestNoOtherCompanysNameInTheApp:
         root = Path(__file__).parent / "WatchApp"
         for path in sorted(root.rglob("*.swift")):
             assert "coral" not in path.read_text(encoding="utf-8").lower(), path.name
+
+
+class TestInteractionReceiptsReachTheWatch:
+    """Compile the bridge's real receipt path against isolated cloud/HTTP stand-ins."""
+
+    def _read(self, *parts):
+        path = os.path.join(_ROOT, "WatchApp", *parts)
+        if not os.path.isfile(path) and parts[0] in ("Shared", "Bridge"):
+            path = os.path.join(_ROOT, "bridge", *parts[1:])
+        if not os.path.isfile(path):
+            pytest.skip("no Watch source in this layout")
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_receipt_cache_restart_keeps_confirmed_outcome_private(self, tmp_path):
+        import shutil
+        import subprocess
+        import sys
+        if sys.platform != "darwin" or not shutil.which("swiftc"):
+            pytest.skip("the Mac bridge requires CryptoKit and Swift")
+        harness = r'''
+import Foundation
+let folder = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+let file = folder.appendingPathComponent("receipts.sealed")
+let key = "isolated-receipt-test-key"
+let privateAnswer = "private answer must not appear on disk"
+if CommandLine.arguments.contains("--restore-only") {
+    let restored = InteractionReceiptCache(storage: file, key: key, now: 13)
+    let accepted = restored.outcome(id: "card", changeTag: "one", verdict: "answer", answer: privateAnswer, now: 13) == .accepted
+    let refused = restored.outcome(id: "refused", changeTag: "two", verdict: "deny", answer: nil, now: 13) == .refused("answered-elsewhere")
+    print(accepted && refused ? "restored" : "missing")
+    exit(accepted && refused ? 0 : 1)
+}
+var results: [String: Bool] = [:]
+var cache = InteractionReceiptCache(storage: file, key: key, now: 10)
+results["saved"] = cache.remember(id: "card", changeTag: "one", verdict: "answer", answer: privateAnswer,
+    outcome: .accepted, now: 10)
+let data = try Data(contentsOf: file)
+results["noPlaintextAnswer"] = data.range(of: Data(privateAnswer.utf8)) == nil
+let restored = InteractionReceiptCache(storage: file, key: key, now: 11)
+results["restartKeepsAcceptance"] = restored.outcome(id: "card", changeTag: "one", verdict: "answer", answer: privateAnswer, now: 11) == .accepted
+results["changedAnswerNotAccepted"] = restored.outcome(id: "card", changeTag: "one", verdict: "answer", answer: "changed", now: 11) == nil
+results["changedRecordNotAccepted"] = restored.outcome(id: "card", changeTag: "two", verdict: "answer", answer: privateAnswer, now: 11) == nil
+results["changedVerdictNotAccepted"] = restored.outcome(id: "card", changeTag: "one", verdict: "deny", answer: privateAnswer, now: 11) == nil
+let wrongKey = InteractionReceiptCache(storage: file, key: "other-test-key", now: 11)
+results["changedKeyNotAccepted"] = wrongKey.outcome(id: "card", changeTag: "one", verdict: "answer", answer: privateAnswer, now: 11) == nil
+let expired = InteractionReceiptCache(storage: file, key: key, now: 86410)
+results["expiredNotAccepted"] = expired.outcome(id: "card", changeTag: "one", verdict: "answer", answer: privateAnswer, now: 86410) == nil
+let future = InteractionReceiptCache(storage: file, key: key, now: 9)
+results["clockRollbackNotAccepted"] = future.outcome(id: "card", changeTag: "one", verdict: "answer", answer: privateAnswer, now: 9) == nil
+var changed = data
+changed[changed.count / 2] ^= 1
+try changed.write(to: file)
+let corrupt = InteractionReceiptCache(storage: file, key: key, now: 11)
+results["corruptionNotAccepted"] = corrupt.outcome(id: "card", changeTag: "one", verdict: "answer", answer: privateAnswer, now: 11) == nil
+try data.write(to: file)
+_ = cache.remember(id: "refused", changeTag: "two", verdict: "deny", answer: nil,
+    outcome: .refused("answered-elsewhere"), now: 12)
+_ = cache.remember(id: "untagged", changeTag: nil, verdict: "deny", answer: nil,
+    outcome: .accepted, now: 12)
+_ = cache.remember(id: "retry", changeTag: "three", verdict: "deny", answer: nil,
+    outcome: .retry, now: 12)
+let after = InteractionReceiptCache(storage: file, key: key, now: 13)
+results["refusalSurvives"] = after.outcome(id: "refused", changeTag: "two", verdict: "deny", answer: nil, now: 13) == .refused("answered-elsewhere")
+results["noUnversionedEvidence"] = after.outcome(id: "untagged", changeTag: nil, verdict: "deny", answer: nil, now: 13) == nil
+results["noRetryEvidence"] = after.outcome(id: "retry", changeTag: "three", verdict: "deny", answer: nil, now: 13) == nil
+var unwritable = InteractionReceiptCache(storage: folder, key: key, now: 20)
+results["writeFailureReported"] = !unwritable.remember(id: "memory", changeTag: "one", verdict: "deny", answer: nil,
+    outcome: .accepted, now: 20)
+results["writeFailureKeepsMemory"] = unwritable.outcome(id: "memory", changeTag: "one", verdict: "deny", answer: nil, now: 21) == .accepted
+let permissions = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber
+results["privatePermissions"] = permissions?.intValue == 0o600
+let boundedFile = folder.appendingPathComponent("bounded.sealed")
+var bounded = InteractionReceiptCache(storage: boundedFile, key: key, now: 10)
+let largeAnswer = String(repeating: "a", count: 60000)
+for index in 0..<40 {
+    _ = bounded.remember(id: "large-\(index)", changeTag: "one", verdict: "answer", answer: largeAnswer,
+        outcome: .accepted, now: Double(index + 10))
+}
+let boundedData = try Data(contentsOf: boundedFile)
+let boundedRestart = InteractionReceiptCache(storage: boundedFile, key: key, now: 50)
+results["boundedDiskSize"] = boundedData.count <= 2 * 1024 * 1024 + 128
+results["newestEvidenceKept"] = boundedRestart.outcome(id: "large-39", changeTag: "one", verdict: "answer", answer: largeAnswer, now: 50) == .accepted
+results["evictedEvidenceNotInvented"] = boundedRestart.outcome(id: "large-0", changeTag: "one", verdict: "answer", answer: largeAnswer, now: 50) == nil
+print(String(decoding: try JSONSerialization.data(withJSONObject: results), as: UTF8.self))
+'''
+        (tmp_path / "Interaction.swift").write_text(self._read("Shared", "Interaction.swift"))
+        (tmp_path / "main.swift").write_text(harness)
+        binary = tmp_path / "receipt-cache"
+        built = subprocess.run(["swiftc", "-module-cache-path", str(tmp_path / "modules"), "-o", str(binary),
+                                str(tmp_path / "Interaction.swift"), str(tmp_path / "main.swift")],
+                               capture_output=True, text=True, timeout=300)
+        assert built.returncode == 0, built.stderr[-4000:]
+        folder = tmp_path / "store"
+        folder.mkdir()
+        ran = subprocess.run([str(binary), str(folder)], capture_output=True, text=True, timeout=30)
+        assert ran.returncode == 0, ran.stderr[-2000:]
+        results = json.loads(ran.stdout)
+        assert len(results) == 19 and all(results.values()), results
+        restarted = subprocess.run([str(binary), str(folder), "--restore-only"], capture_output=True, text=True, timeout=30)
+        assert restarted.returncode == 0 and restarted.stdout.strip() == "restored", restarted.stderr
+
+    def test_form_paths_never_use_deletion_as_success(self):
+        model = self._read("Tapproval", "RelayModel.swift")
+        follow = model.split("private func finishICloudInteraction(", 1)[1].split("\n    }\n", 1)[0]
+        assert "CloudRelay.interactionReceipt(cardID:" in follow
+        assert "decisionTaken(" not in follow
+        assert follow.index("case .accepted(") < follow.index("Self.sentThroughICloud(")
+        assert "verdict == decision && received == answer" in follow
+        for path in ("case .viaCloud(let standing?):", "case .viaCloud(nil):"):
+            assert "finishICloudInteraction(" in model.split(path, 1)[1].split("\n        case ", 1)[0]
+        cloud = self._read("Tapproval", "CloudRelay.swift")
+        correction = cloud.split("if privateAnswer, let there, case .refused", 1)[1].split("let settled =", 1)[0]
+        assert "populateDecision(there" in correction and "save(there)" in correction
+        bridge = self._read("Bridge", "main.swift")
+        drain = bridge.split("func drainDecisions()", 1)[1].split("\n}\n", 1)[0]
+        assert drain.index("recordInteractionReceipt(") < drain.index("postDecision(")
+        assert "continue" in drain.split("recordInteractionReceipt(", 1)[1].split("postDecision(", 1)[0]
+
+    def test_the_real_bridge_receipt_path_survives_refusal_and_failed_saves(self, tmp_path):
+        import json as _json
+        import shutil
+        import subprocess
+        import sys
+        if sys.platform != "darwin" or not shutil.which("swiftc"):
+            pytest.skip("the Mac bridge requires CloudKit and Swift")
+        bridge = self._read("Bridge", "main.swift")
+
+        def function(name):
+            start = bridge.index(name)
+            end = bridge.index("\n}\n", start) + 3
+            return bridge[start:end]
+
+        harness = r'''
+import Foundation
+import CloudKit
+var answerPosts = 0
+var httpStatus = 200
+var httpBody = Data(#"{"ok":true}"#.utf8)
+var lastPostedAnswer: String?
+var savedStates: [String] = []
+var unmirrored: [String] = []
+var answered: Set<String> = []
+var interactionReceiptCache = InteractionReceiptCache()
+var interactionReceiptKey: String?
+let interactionReceiptStorage = URL(fileURLWithPath: CommandLine.arguments[1])
+var bootstrapSecret = "isolated-bridge-receipt-key"
+func bootstrapToken() -> String? { bootstrapSecret }
+func log(_ text: String) {}
+func relayRequest(_ path: String) -> URLRequest { URLRequest(url: URL(string: "http://127.0.0.1/" + path)!) }
+@MainActor func relayData(for request: URLRequest) async throws -> (Data, URLResponse) {
+    answerPosts += 1
+    let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+    lastPostedAnswer = body["answer"] as? String
+    return (httpBody, HTTPURLResponse(url: request.url!, statusCode: httpStatus, httpVersion: nil, headerFields: nil)!)
+}
+@MainActor func unmirror(_ id: String) async { unmirrored.append(id) }
+enum SaveError: Error { case isolatedFailure }
+@MainActor final class IsolatedDatabase {
+    var failNext = false
+    func save(_ record: CKRecord) async throws -> CKRecord {
+        if failNext { failNext = false; throw SaveError.isolatedFailure }
+        savedStates.append(record["receiptV1"] as? String ?? "missing")
+        return record
+    }
+}
+let database = IsolatedDatabase()
+@MainActor func cloud<T>(_ action: (IsolatedDatabase) async throws -> T) async throws -> T { try await action(database) }
+func request(_ id: String, encrypted: Bool = true) -> CKRecord {
+    let record = CKRecord(recordType: "Decision", recordID: CKRecord.ID(recordName: "decision-" + id))
+    record["cardId"] = id; record["verdict"] = "answer"; record["marker"] = 1 as Int64
+    record["receiptV1"] = "pending"
+    if encrypted { record.encryptedValues["encAnswer"] = "isolated private answer" }
+    else { record["answer"] = "must not be read" }
+    return record
+}
+'''
+        harness += function("func postInteractionDecision(") + "\n"
+        harness += "@MainActor " + function("func recordInteractionReceipt(") + "\n"
+        harness += r'''
+var results: [String: Bool] = [:]
+database.failNext = true
+await recordInteractionReceipt(request("accepted"), cardID: "accepted", verdict: "answer")
+results["failedSaveKeepsResult"] = answerPosts == 1 && savedStates.isEmpty && unmirrored.isEmpty
+await recordInteractionReceipt(request("accepted"), cardID: "accepted", verdict: "answer")
+results["retryDoesNotRepost"] = answerPosts == 1 && savedStates == ["accepted"] && unmirrored == ["accepted"]
+results["encryptedAnswerForwarded"] = lastPostedAnswer == "isolated private answer"
+httpBody = Data(#"{"ok":false,"reason":"answered-elsewhere"}"#.utf8)
+let refused = request("refused")
+await recordInteractionReceipt(refused, cardID: "refused", verdict: "answer")
+results["refusalIsNotAcceptance"] = refused["receiptV1"] as? String == "refused" && refused["marker"] as? Int64 == 2
+results["refusalKeepsCard"] = !unmirrored.contains("refused") && !answered.contains("refused")
+results["reasonPreserved"] = refused["receiptReason"] as? String == "answered-elsewhere"
+httpStatus = 503
+let retry = request("retry")
+let savesBefore = savedStates.count
+await recordInteractionReceipt(retry, cardID: "retry", verdict: "answer")
+results["temporaryFailureStaysPending"] = retry["receiptV1"] as? String == "pending" && savedStates.count == savesBefore
+httpStatus = 200
+httpBody = Data(#"{"ok":true}"#.utf8)
+await recordInteractionReceipt(request("retry"), cardID: "retry", verdict: "answer")
+results["recoveryCanAccept"] = answered.contains("retry")
+let postsBefore = answerPosts
+let plain = request("plain", encrypted: false)
+await recordInteractionReceipt(plain, cardID: "plain", verdict: "answer")
+results["noPlaintextFallback"] = answerPosts == postsBefore && plain["receiptV1"] as? String == "refused"
+await recordInteractionReceipt(request("one"), cardID: "another", verdict: "answer")
+results["identityMismatchNeverPosted"] = answerPosts == postsBefore
+let future = request("future"); future["receiptV1"] = "future"
+await recordInteractionReceipt(future, cardID: "future", verdict: "answer")
+results["futureProtocolNeverPosted"] = answerPosts == postsBefore
+database.failNext = true
+await recordInteractionReceipt(request("rotated"), cardID: "rotated", verdict: "answer")
+let beforeRotation = answerPosts
+bootstrapSecret = "new-isolated-bridge-receipt-key"
+httpBody = Data(#"{"ok":false,"reason":"answered-elsewhere"}"#.utf8)
+let rotated = request("rotated")
+await recordInteractionReceipt(rotated, cardID: "rotated", verdict: "answer")
+results["keyRotationDoesNotReplayOldAcceptance"] = answerPosts == beforeRotation + 1 && rotated["receiptV1"] as? String == "refused"
+httpBody = Data(#"{"ok":true}"#.utf8)
+let dismiss = request("dismiss", encrypted: false); dismiss["verdict"] = "dismiss"
+let beforeDismissal = answerPosts
+await recordInteractionReceipt(dismiss, cardID: "dismiss", verdict: "dismiss")
+results["dismissalReceiptExplicit"] = dismiss["receiptV1"] as? String == "accepted" && dismiss["marker"] as? Int64 == 2
+results["dismissalCarriesNoAnswer"] = answerPosts == beforeDismissal + 1 && lastPostedAnswer == nil
+results["dismissedReportUnmirrored"] = unmirrored.contains("dismiss")
+let badDismiss = request("bad-dismiss"); badDismiss["verdict"] = "dismiss"
+await recordInteractionReceipt(badDismiss, cardID: "bad-dismiss", verdict: "dismiss")
+results["dismissalWithAnswerRefused"] = answerPosts == beforeDismissal + 1 && badDismiss["receiptV1"] as? String == "refused"
+results["refusedDismissalKeepsReport"] = !unmirrored.contains("bad-dismiss")
+print(String(decoding: try JSONSerialization.data(withJSONObject: results), as: UTF8.self))
+'''
+        (tmp_path / "Interaction.swift").write_text(self._read("Shared", "Interaction.swift"))
+        (tmp_path / "main.swift").write_text(harness)
+        binary = tmp_path / "receipts"
+        built = subprocess.run(["swiftc", "-o", str(binary), str(tmp_path / "Interaction.swift"), str(tmp_path / "main.swift")],
+                               capture_output=True, text=True, timeout=300)
+        assert built.returncode == 0, built.stderr[-4000:]
+        ran = subprocess.run([str(binary), str(tmp_path / "receipts.sealed")], capture_output=True, text=True, timeout=30)
+        assert ran.returncode == 0, ran.stderr[-2000:]
+        results = _json.loads(ran.stdout)
+        assert len(results) == 17 and all(results.values()), results
