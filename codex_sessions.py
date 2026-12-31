@@ -57,6 +57,8 @@ UPSTREAM_SHAPES = {
     "channel.private": ("analysis", "A message's private channel: the model's own notes, "
                         "never shown; read since M3, not seen in a rollout here since",
                         "2026-10-27"),
+    "channel.summary": ("summary", "Private conversation summary: exclude defensively, "
+                        "whether or not the current app emits it", "2026-12-27"),
     "assistant.memory_open": ("<oai-mem-citation>", "Internal memory provenance, hidden by "
                               "the native chat but present in final message text", "2026-12-24"),
     "assistant.memory_close": ("</oai-mem-citation>", "End of internal memory provenance",
@@ -384,24 +386,30 @@ def _open_database():
     address = "file:" + quote(path.replace(os.sep, "/"), safe="/:") + "?mode=ro"
     db = None
     try:
-        db = sqlite3.connect(address, uri=True, timeout=0.25)
-        db.execute("PRAGMA query_only=ON")
-        db.execute("PRAGMA table_info(threads)").fetchall()
-    except sqlite3.OperationalError:
-        # Codex keeps this database in write-ahead mode. On the owner's
-        # Mac (2026-11-16), with Codex not holding it open and its two
-        # side files gone, the read-only open answered "unable to open
-        # database file" and the wrist said "Codex chats are
-        # unavailable" for three days. With neither side file there,
-        # nothing is unwritten and nobody is writing, so the file is
-        # read as it stands; this second open creates nothing.
+        try:
+            db = sqlite3.connect(address, uri=True, timeout=0.25)
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA table_info(threads)").fetchall()
+        except sqlite3.OperationalError:
+            # Codex keeps this database in write-ahead mode. On the owner's
+            # Mac (2026-11-16), with Codex not holding it open and its two
+            # side files gone, the read-only open answered "unable to open
+            # database file" and the wrist said "Codex chats are
+            # unavailable" for three days. With neither side file there,
+            # nothing is unwritten and nobody is writing, so the file is
+            # read as it stands; this second open creates nothing.
+            if db is not None:
+                db.close()
+                db = None
+            if os.path.lexists(path + "-wal") or os.path.lexists(path + "-shm"):
+                raise
+            db = sqlite3.connect(address + "&immutable=1", uri=True, timeout=0.25)
+            db.execute("PRAGMA query_only=ON")
+        db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+    except BaseException:
         if db is not None:
             db.close()
-        if os.path.lexists(path + "-wal") or os.path.lexists(path + "-shm"):
-            raise
-        db = sqlite3.connect(address + "&immutable=1", uri=True, timeout=0.25)
-        db.execute("PRAGMA query_only=ON")
-    db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+        raise
     return db
 
 
@@ -717,6 +725,7 @@ class SessionCatalog:
         self.lock = threading.Lock()
         self.rows, self.paths = [], {}
         self.status, self.checked, self.busy = "loading", None, False
+        self._refresh_generation = 0
         self.forgotten = {}
         self._by_real = None   # real path -> row, made once per snapshot
 
@@ -753,10 +762,18 @@ class SessionCatalog:
             self.checked = None
 
     def refresh(self):
+        with self.lock:
+            self._refresh_generation += 1
+            generation = self._refresh_generation
+            self.busy = True
         started = time.monotonic()
         try:
             rows, paths = self.reader()
             with self.lock:
+                # A repair can ask for a fresh read while an older poll is
+                # still waiting. Only the newest read may publish a result.
+                if generation != self._refresh_generation:
+                    return
                 # A slow read cannot outlive an archive made while it ran.
                 # Only a read begun after the grace period can expire it.
                 self.forgotten = {sid: at for sid, at in self.forgotten.items()
@@ -767,10 +784,12 @@ class SessionCatalog:
                 self._status("ready")
         except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError):
             with self.lock:
-                self._status("unavailable")
+                if generation == self._refresh_generation:
+                    self._status("unavailable")
         finally:
             with self.lock:
-                self.checked, self.busy = time.monotonic(), False
+                if generation == self._refresh_generation:
+                    self.checked, self.busy = time.monotonic(), False
 
     def _status(self, status):
         """Called under the catalog lock; diagnostics never decide readiness."""
@@ -806,25 +825,28 @@ _CATALOG_HOME = None
 _CATALOG_LOCK = threading.Lock()
 
 
-def catalog_snapshot():
+def _home_catalog():
+    """Find this profile's catalog without starting a background read."""
     global _CATALOG, _CATALOG_HOME
     home = _home()
     # Claude-only installations do not need a Codex server or warning.
     if not os.path.isdir(home):
-        return {"sessions": [], "status": "ready"}
+        return None
     with _CATALOG_LOCK:
         if _CATALOG is None or _CATALOG_HOME != home:
             _CATALOG, _CATALOG_HOME = SessionCatalog(), home
-        catalog = _CATALOG
-    return catalog.snapshot()
+        return _CATALOG
+
+
+def catalog_snapshot():
+    catalog = _home_catalog()
+    return catalog.snapshot() if catalog is not None else {"sessions": [], "status": "ready"}
 
 
 def catalog_reread():
     """Read the chat list now and say what came of it: "ready" or
     "unavailable". Waits for the read; never on an HTTP thread."""
-    catalog_snapshot()              # this home's catalog exists from here on
-    with _CATALOG_LOCK:
-        catalog = _CATALOG if _CATALOG_HOME == _home() else None
+    catalog = _home_catalog()
     if catalog is None:
         return "ready"              # no Codex here: nothing to read
     catalog.refresh()
@@ -1114,7 +1136,8 @@ def _fold(state, row, number):
     if kind != shape("item.message"):
         return                         # includes private reasoning records
     role = payload.get("role")
-    if role not in ("user", "assistant") or payload.get("channel") == shape("channel.private"):
+    if (role not in ("user", "assistant")
+            or payload.get("channel") in (shape("channel.private"), shape("channel.summary"))):
         return
     content = payload.get("content")
     if not isinstance(content, list):

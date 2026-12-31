@@ -3769,7 +3769,7 @@ class TestTheWristAnswersAHeadlessSend:
             self.asked, self.policy_extra = [], {}
             self.asked_the_watch = False
 
-        questions_need_typing = staticmethod(crc.questions_need_typing)
+        question_form = staticmethod(crc.question_form)
         asks_the_user = staticmethod(crc.asks_the_user)
         _permission_output = staticmethod(crc._permission_output)
 
@@ -3815,7 +3815,7 @@ class TestTheWristAnswersAHeadlessSend:
         asked = {"questions": [{"question": "Which?", "options": [
             {"label": "The first one"}, {"label": "The second one"}]}]}
         out = wpt.decide("AskUserQuestion", asked,
-                         crc=self._Fake("answer", answer="The second one"))
+                         crc=self._Fake("answer", answer=json.dumps({"version": 1, "values": {"q0": "The second one"}})))
         assert out["behavior"] == "allow"
         assert out["updatedInput"] == dict(asked, answers={"Which?": "The second one"})
 
@@ -3824,7 +3824,7 @@ class TestTheWristAnswersAHeadlessSend:
         asked = {"questions": [{"question": "Which?", "multiSelect": True, "options": [
             {"label": "A"}, {"label": "B"}, {"label": "C"}]}]}
         out = wpt.decide("AskUserQuestion", asked,
-                         crc=self._Fake("answer", answer="A\nC"))
+                         crc=self._Fake("answer", answer=json.dumps({"version": 1, "values": {"q0": ["A", "C"]}})))
         assert out == {"behavior": "allow",
                        "updatedInput": dict(asked, answers={"Which?": ["A", "C"]})}
 
@@ -3833,22 +3833,23 @@ class TestTheWristAnswersAHeadlessSend:
             {"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]},
             {"question": "When?", "options": [{"label": "Now"}, {"label": "Later"}]}]}
         fake = self._Fake("answer")
-        replies = iter(["B", "Later"])
+        replies = iter([json.dumps({"version": 1, "values": {"q0": "B", "q1": "Later"}})])
         fake.ask_watch = lambda card, policy, project=None: ("answer", next(replies))
         out = wpt.decide("AskUserQuestion", asked, crc=fake)
         assert out["updatedInput"]["answers"] == {"Which?": "B", "When?": "Later"}
 
-    def test_a_typed_question_is_not_sent_to_the_wrist(self):
-        """A question without options (2.1.300's kind "text"/"number") has
-        no answer the wrist can give: an Allow went back as an allow with
-        no answers. A headless run has no terminal to leave it to, so it
-        is refused with a reason Claude can act on, and no card is sent."""
+    def test_a_typed_question_needs_a_valid_answer_not_a_bare_allow(self):
+        """The headless path now carries a form; old-client Allow is still no answer."""
         asked = {"questions": [{"question": "Branch name?", "kind": "text"}]}
         fake = self._Fake("allow")
         out = wpt.decide("AskUserQuestion", asked, crc=fake)
         assert out["behavior"] == "deny"
-        assert "options" in out["message"]
-        assert fake.asked_the_watch is False
+        assert fake.asked_the_watch and fake.card["kind"] == "handoff"
+        assert fake.card["interaction"]["fields"][0]["kind"] == "text"
+        fake = self._Fake("answer", answer=json.dumps({"version": 1, "values": {"q0": "feature/example"}}))
+        out = wpt.decide("AskUserQuestion", asked, crc=fake)
+        assert out["behavior"] == "allow"
+        assert out["updatedInput"]["answers"] == {"Branch name?": "feature/example"}
 
     def test_a_plan_approved_on_the_wrist_goes_ahead(self):
         out = wpt.decide("ExitPlanMode", {"plan": "x"},
@@ -7890,13 +7891,25 @@ class TestWristMessagesCarryNoMark:
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(path)
         server.listen(1)
-        server.settimeout(5)
+        server.settimeout(0.05)
         got = []
+        errors = []
+        stop = threading.Event()
 
         def accept():
-            conn, _ = server.accept()
-            got.append(conn.makefile("rb").readline())
-            conn.close()
+            try:
+                while not stop.is_set():
+                    try:
+                        conn, _ = server.accept()
+                    except socket.timeout:
+                        continue
+                    with conn:
+                        conn.settimeout(5)
+                        with conn.makefile("rb") as stream:
+                            got.append(stream.readline())
+                    return
+            except Exception as error:
+                errors.append(error)
         worker = threading.Thread(target=accept, daemon=True)
         worker.start()
         try:
@@ -7905,8 +7918,15 @@ class TestWristMessagesCarryNoMark:
             if posted:
                 worker.join(5)
         finally:
+            # A deliberately refused send never connects. Stop its listener
+            # before closing the socket or removing the temporary folder.
+            stop.set()
+            worker.join(6)
             server.close()
             shutil.rmtree(folder, ignore_errors=True)
+            assert not worker.is_alive(), "the inbox listener outlived its test"
+            if errors:
+                raise errors[0]
         return posted, (json.loads(got[0])["message"]["content"] if got else None)
 
     @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"),

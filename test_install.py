@@ -2202,7 +2202,7 @@ class TestTunnelBinaryLookup:
         fake.write_text("#!/bin/sh\n", encoding="utf-8")
         fake.chmod(0o755)
         monkeypatch.setenv("PATH", str(tmp_path))
-        assert os.path.normcase(relay_tunnel._cloudflared()) == os.path.normcase(str(fake))
+        assert os.path.normcase(find_cloudflared()) == os.path.normcase(str(fake))
 
     def test_found_where_homebrew_puts_it_when_path_is_bare(
             self, monkeypatch, tmp_path):
@@ -2211,13 +2211,13 @@ class TestTunnelBinaryLookup:
         fake.chmod(0o755)
         monkeypatch.setenv("PATH", "/nonexistent")
         monkeypatch.setattr(relay_tunnel, "_TUNNEL_PATHS", (str(fake),))
-        assert relay_tunnel._cloudflared() == str(fake)
+        assert find_cloudflared() == str(fake)
 
     def test_none_when_genuinely_absent(self, monkeypatch):
         monkeypatch.setenv("PATH", "/nonexistent")
         monkeypatch.setattr(relay_tunnel, "_TUNNEL_PATHS",
                             ("/nonexistent/cloudflared",))
-        assert relay_tunnel._cloudflared() is None
+        assert find_cloudflared() is None
 
 
 class TestHelperKeepsItselfCurrent:
