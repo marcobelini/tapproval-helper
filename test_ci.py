@@ -196,7 +196,10 @@ class TestAnE2ERunRefusesATakenPort:
             # A lookahead for the ";": "PLAIN=18994; TLS=18995" is two ports.
             ports = re.findall(r"(?:^|;)\s*([A-Z_]+)=(\d{4,5})\s*(?=;|$)", text, re.M)
             assert ports, "%s names no port" % path
-            starts = [i for i in (text.find("\ne2e_start_relay "), text.find("watch_relay.py --"))
+            # question-e2e.sh runs a Python beside the repo's own that holds
+            # the relay in its own process.
+            starts = [i for i in (text.find("\ne2e_start_relay "), text.find("watch_relay.py --"),
+                                  text.find('python3 "$E2E_ROOT/e2e_'))
                       if i > 0]
             assert starts, "%s starts no relay" % path
             before = text[:min(starts)]
@@ -216,9 +219,9 @@ class TestAnE2ERunRefusesATakenPort:
         defined = set(re.findall(r"^(e2e_[a-z_]+)\(\) \{", lib, re.M))
 
         # The Python beside the scripts (e2e_fixture.py, which a heredoc
-        # imports): a module's name, never a shell function.
-        modules = {os.path.basename(path)[:-3]
-                   for path in glob.glob(os.path.join(_ROOT, "WatchApp", "e2e_*.py"))}
+        # imports) or at the root: a module's name, never a shell function.
+        modules = {os.path.basename(path)[:-3] for folder in ("WatchApp", "")
+                   for path in glob.glob(os.path.join(_ROOT, folder, "e2e_*.py"))}
 
         def calls(text):
             # Code only: a comment naming a function is not a call, nor is
@@ -341,6 +344,18 @@ class TestPluginInstallHarnessAimsAwayFromTheLiveRelay:
             "RELAY_PORT = 8977\n", "RELAY_PORT = int('8977')\n"), encoding="utf-8")
         with pytest.raises(SystemExit):
             harness.aim(str(tree), 41001, 41002, 41003)
+
+    def test_shadow_fault_covers_the_form_hook_without_reaching_the_live_relay(self, tmp_path):
+        import e2e_plugin_install as harness
+        tree = self._tree(tmp_path)
+        harness.aim(str(tree), 41001, 41002, 41003, sabotage=harness.NEGATIVES["A"][0])
+        hooks = json.loads((tree / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+        for event in ("PermissionRequest", "Elicitation", "ElicitationResult", "PreToolUse", "UserPromptSubmit"):
+            command = hooks[event][0]["hooks"][0]["command"]
+            assert "CLAUDE_RISK_MODE=enforce" not in command
+            assert "CLAUDE_RISK_RELAY=http://127.0.0.1:41001 " in command
+            assert "CLAUDE_RISK_RELAY_WAIT=%d " % harness.UNANSWERED_WAIT in command
+        assert "8977" not in json.dumps(hooks)
 
 
 class TestTheRelayRefusesASimulator:
@@ -746,10 +761,9 @@ class TestCiRunsWhatTheChangeCanBreak:
                ref="refs/pull/1/merge"):
         import shutil
         import subprocess
-        _ci_files("ci-scope.sh")
+        _ci_files("ci_plan.py")
         repo = tmp_path / "repo"
         repo.mkdir(parents=True)
-        shutil.copy(os.path.join(_ROOT, "ci-scope.sh"), repo / "ci-scope.sh")
         shutil.copy(os.path.join(_ROOT, "ci_plan.py"), repo / "ci_plan.py")
         env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
                    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
@@ -766,7 +780,7 @@ class TestCiRunsWhatTheChangeCanBreak:
         for path in changed:
             target = repo / path
             target.parent.mkdir(parents=True, exist_ok=True)
-            # Appended, not replaced: ci-scope.sh changing itself must still run.
+            # Appended, not replaced: ci_plan.py changing itself must still run.
             with open(target, "a", encoding="utf-8") as handle:
                 handle.write("\n# changed\n")
         git("add", "-A")
@@ -781,7 +795,7 @@ class TestCiRunsWhatTheChangeCanBreak:
         if event:
             run_env["GITHUB_EVENT_NAME"] = event
             run_env["GITHUB_REF"] = ref
-        done = subprocess.run(["bash", str(repo / "ci-scope.sh")], cwd=repo, env=run_env,
+        done = subprocess.run([sys.executable, str(repo / "ci_plan.py"), "scope"], cwd=repo, env=run_env,
                               capture_output=True, text=True, timeout=30)
         assert done.returncode == 0, done.stderr
         return done.stdout.strip(), done.stderr
@@ -799,7 +813,7 @@ class TestCiRunsWhatTheChangeCanBreak:
         assert scope == "full" and "WatchApp/Tapproval/X.swift" in why
 
     def test_a_change_to_ci_itself_runs_everything(self, tmp_path):
-        for path in ("ci-local.sh", "ci-scope.sh", ".github/workflows/tests.yml"):
+        for path in ("ci-local.sh", "ci_plan.py", ".github/workflows/tests.yml"):
             assert self._scope(tmp_path / path.replace("/", "_"), [path])[0] == "full", path
 
     def test_a_merge_to_main_is_judged_like_its_pr(self, tmp_path):
@@ -1081,7 +1095,7 @@ class TestCiRunsWhatTheChangeCanBreak:
 
     def test_ci_local_says_what_it_left_out(self):
         (local,) = _ci_files("ci-local.sh")
-        assert "SCOPE=$(./ci-scope.sh)" in local
+        assert "SCOPE=$(python3 ci_plan.py scope)" in local
         assert local.count('NOT_NEEDED+=(') == 2, "the flows and the purchase tests"
         assert "NOT RUN %s (scope light" in local
 
@@ -1157,7 +1171,7 @@ class TestCiFailsSafeOnWhatItCannotRead:
 
     @pytest.mark.private_layout
     def test_only_an_explicit_light_leaves_the_watch_jobs_out(self):
-        """An empty answer from a ci-scope.sh that crashed meant "light":
+        """An empty answer from a planner that crashed meant "light":
         the flows and purchase tests went unrun, unremarked."""
         script = open(os.path.join(_ROOT, "ci-local.sh"), encoding="utf-8").read()
         assert '"$SCOPE" = full' not in script
@@ -1174,7 +1188,7 @@ class TestCiFailsSafeOnWhatItCannotRead:
         def run(*cmd):
             return subprocess.run(cmd, check=True, capture_output=True, text=True,
                                   env=env, cwd=str(tmp_path))
-        shutil.copy(os.path.join(_ROOT, "ci-scope.sh"), tmp_path / "ci-scope.sh")
+        shutil.copy(os.path.join(_ROOT, "ci_plan.py"), tmp_path / "ci_plan.py")
         (tmp_path / "WatchApp").mkdir()
         (tmp_path / "design").mkdir()
         (tmp_path / "WatchApp" / "Foo.swift").write_text("a\nb\nc\nd\n")
@@ -1186,7 +1200,7 @@ class TestCiFailsSafeOnWhatItCannotRead:
         run("git", "commit", "-q", "-m", "move")
         run("git", "checkout", "-q", "main")
         run("git", "merge", "-q", "--no-ff", "--no-edit", "pr")
-        assert run("bash", "ci-scope.sh").stdout.strip() == "full"
+        assert run(sys.executable, "ci_plan.py", "scope").stdout.strip() == "full"
 
     @pytest.mark.private_layout
     def test_a_failed_build_number_lookup_reaches_its_warning(self):
@@ -1286,12 +1300,39 @@ class TestTheLocalFallbackRunsWhatCiRuns:
         every = re.search(r'^  PYTHONS="([^"]+)"$', local, re.MULTILINE).group(1).split()
         assert every == versions, (every, versions)
 
-    def test_the_interpreters_run_at_once_and_each_is_judged(self):
-        workflow, local = self._files()
-        block = local[local.index('for version in $PYTHONS; do'):]
-        assert "&\n" in block[:400], "each interpreter in the background"
-        assert 'wait "${PY_PIDS[$i]}"' in local
-        assert 'judge_log "$code" "$PY_LOGS/$version.log" "pytest $version"' in local
+    def test_the_interpreters_run_at_once_and_each_is_judged(self, tmp_path):
+        """What users run on every interpreter, our own scripts' tests on the
+        oldest and newest (owner, 2026-12-31): two halves of one mark, so on
+        both ends nothing is left out. Any one of the runs failing is a red."""
+        _ci_files("ci-local.sh")
+        shutil.copy(os.path.join(_ROOT, "ci-local.sh"), tmp_path / "ci-local.sh")
+        for name in ("e2e_host_roundtrip.py", "e2e_plugin_install.py"):
+            (tmp_path / name).write_text("")
+        (tmp_path / "WatchApp").mkdir()
+        (tmp_path / "bin").mkdir()
+        for path, body in (
+                ("sync-helper.sh", ""), ("WatchApp/sim-turn.sh", ""),
+                ("bin/uvx", 'while [ $# -gt 0 ]; do case "$1" in --python) v=$2;; -m) m=$2;; esac; shift; done\n'
+                            'echo "$v $m" >> runs; [ "$v $m" != "$FAILS" ]\n')):
+            (tmp_path / path).write_text("#!/bin/bash\n" + body)
+            (tmp_path / path).chmod(0o755)
+
+        def run(fails=""):
+            (tmp_path / "runs").write_text("")
+            done = subprocess.run(["bash", "ci-local.sh", "pytest"], cwd=tmp_path, capture_output=True, text=True,
+                                  timeout=30, env=dict(os.environ, FAILS=fails, PATH="%s:%s" % (
+                                      tmp_path / "bin", os.environ["PATH"])))
+            return done, sorted((tmp_path / "runs").read_text().splitlines())
+
+        done, runs = run()
+        assert done.returncode == 0, done.stdout + done.stderr
+        versions = ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        assert runs == sorted(["%s not private_layout" % v for v in versions]
+                              + ["%s private_layout" % v for v in (versions[0], versions[-1])])
+        for which in runs:
+            done, _ = run(which)
+            name = ("pytest " if " not " in which else "own scripts ") + which.split()[0]
+            assert done.returncode == 1 and "FAIL %s " % name in done.stdout, (which, done.stdout)
 
     def test_pytest_finishes_before_watch_work_and_is_still_judged(self):
         """Keep the full parallel matrix, without overlapping Xcode and
@@ -1567,6 +1608,106 @@ class TestNewSkipsFailCi:
     def test_a_log_with_no_counts_is_not_a_clean_one(self, tmp_path):
         done = self._run(tmp_path, "** BUILD FAILED **\n")
         assert done.returncode & 1, done.stdout + done.stderr
+
+
+@pytest.mark.private_layout
+class TestCiSkipCheckerCaller:
+    """Run the real local-CI entry points with no Xcode or simulator access.
+
+    #1984 fixed the exit-2 collision. Check the caller's verdict and final
+    summary too: reproducing its arithmetic alone cannot catch a broken
+    invocation, a lost failure or a false purchase-proof claim.
+    """
+
+    @staticmethod
+    def _run_local(tmp_path, entry, mode, script=None):
+        local, checker, allowance = _ci_files(
+            "ci-local.sh", "WatchApp/ci_skips.py", "WatchApp/expected-skips.txt")
+        (tmp_path / "ci-local.sh").write_text(local if script is None else script)
+        watch = tmp_path / "WatchApp"
+        watch.mkdir()
+        bin_path = tmp_path / "bin"
+        bin_path.mkdir()
+
+        def stand_in(path, body):
+            path.write_text("#!/bin/bash\nset -eu\n" + body)
+            path.chmod(0o755)
+
+        (tmp_path / "ci_plan.py").write_text('print("full")\n')
+        for name in ("sim-turn.sh", "sim-tidy.sh", "swift6-warnings.sh", "watch-flows.sh"):
+            stand_in(watch / name, "exit 0\n")
+        stand_in(watch / "sim-runtime.sh", "echo fixture-runtime\n")
+        stand_in(watch / "sim-devtype.sh", "echo fixture-watch\n")
+        stand_in(watch / "sim-shared.sh", 'if [ "$1" = take ]; then echo fixture-device; fi\n')
+        stand_in(watch / "sim-own.sh", "echo fixture-device\n")
+        stand_in(bin_path / "xcrun",
+                 'case "$*" in\n'
+                 '  "simctl list devicetypes") echo "iPhone (com.apple.CoreSimulator.SimDeviceType.iPhone-18)" ;;\n'
+                 '  "simctl boot fixture-device"|"simctl bootstatus fixture-device -b") ;;\n'
+                 '  *) echo "unexpected simulator command: $*" >&2; exit 99 ;;\n'
+                 'esac\n')
+        stand_in(bin_path / "xcodebuild",
+                 'case "$1" in\n'
+                 '  test|test-without-building) cat "$CI_TEST_LOG" ;;\n'
+                 '  *) echo "** BUILD SUCCEEDED **" ;;\n'
+                 'esac\n')
+        stand_in(bin_path / "python3", 'exec "$CI_TEST_PYTHON" "$@"\n')
+
+        log = _xctest_suite("PurchaseOnIOSHostTests", 5, 0)
+        if mode == "allowed_skips":
+            log = TestNewSkipsFailCi.WATCH_LOG
+        elif mode == "new_skip":
+            log += _xctest_suite("AlertsTests", 2, 1)
+        elif mode == "no_counts":
+            log = "no test counts\n"
+        (tmp_path / "xcode.log").write_text(log + "** TEST SUCCEEDED **\n")
+        if mode == "crash":
+            checker = 'raise RuntimeError("injected checker crash")\n'
+        elif mode == "unexpected_exit":
+            checker = 'raise SystemExit(8)\n'
+        if mode != "missing":
+            (watch / "ci_skips.py").write_text(checker)
+        (watch / "expected-skips.txt").write_text(
+            "malformed allowance\n" if mode == "bad_allowlist" else allowance)
+        env = {"PATH": str(bin_path) + os.pathsep + os.defpath,
+               "TMPDIR": str(tmp_path), "GITHUB_ACTIONS": "false",
+               "CI_TEST_PYTHON": sys.executable, "CI_TEST_LOG": str(tmp_path / "xcode.log")}
+        return subprocess.run(["bash", str(tmp_path / "ci-local.sh"), entry],
+                              cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
+
+    @pytest.mark.parametrize("entry", ["watch", "purchase"])
+    @pytest.mark.parametrize("mode", [
+        "missing", "crash", "bad_allowlist", "unexpected_exit", "new_skip", "no_counts",
+    ])
+    def test_checker_failure_reaches_the_final_failed_summary(self, tmp_path, entry, mode):
+        run = self._run_local(tmp_path, entry, mode)
+        output = run.stdout + run.stderr
+        assert run.returncode != 0, output
+        assert "FAIL %s tests: no new skips" % entry in run.stdout, output
+        assert "checks green" not in run.stdout, output
+        if entry == "purchase":
+            assert "FAIL purchase runtime proof" in run.stdout, output
+            assert "PURCHASES UNPROVEN:" in run.stdout, output
+
+    @pytest.mark.parametrize("entry", ["watch", "purchase"])
+    def test_successful_purchase_check_still_passes(self, tmp_path, entry):
+        run = self._run_local(tmp_path, entry, "clean")
+        assert run.returncode == 0, run.stdout + run.stderr
+        assert "PASS %s tests: no new skips" % entry in run.stdout
+        assert "PURCHASES UNPROVEN:" not in run.stdout
+
+    @pytest.mark.parametrize("entry", ["watch", "purchase"])
+    def test_allowed_skips_do_not_satisfy_the_purchase_gate(self, tmp_path, entry):
+        run = self._run_local(tmp_path, entry, "allowed_skips")
+        output = run.stdout + run.stderr
+        assert "PASS %s tests: no new skips" % entry in run.stdout, output
+        if entry == "purchase":
+            assert run.returncode != 0, output
+            assert "FAIL purchase runtime proof" in run.stdout, output
+            assert "PURCHASES UNPROVEN:" in run.stdout, output
+        else:
+            assert run.returncode == 0, output
+            assert "CI requires its separate purchase gate" in run.stdout, output
 
 
 @pytest.mark.private_layout
@@ -2097,6 +2238,31 @@ class TestWatchSimulatorsAreChosenBySize:
         run, events = self._flows(one, workers=1)
         assert run.returncode == 0, run.stdout + run.stderr
         assert [e for e in events if e.startswith("workers")] == ["workers NO 1"] * 2, events
+
+    @pytest.mark.private_layout
+    def test_every_flow_group_is_run_and_none_holds_up_the_rest(self):
+        """Xcode hands tests to the clones a class at a time. One class of 69
+        left the other clone idle for a third of the flows (2026-12-31), so
+        it became groups; a group nobody lists would pass by never running,
+        and a test in the shared FlowCase would run once in every group."""
+        with open(os.path.join(_ROOT, "WatchApp", "watch-flows.sh"), encoding="utf-8") as handle:
+            listed = re.search(r'^GROUPS_RUN="([^"]+)"', handle.read(), re.M).group(1).split()
+        sizes, flows = {}, set()
+        for path in glob.glob(os.path.join(_ROOT, "WatchApp", "TapprovalUITests", "*.swift")):
+            with open(path, encoding="utf-8") as handle:
+                parts = re.split(r"^(?:final )?class (\w+): (\w+) \{", handle.read(), flags=re.M)
+            for name, parent, body in zip(parts[1::3], parts[2::3], parts[3::3]):  # noqa: B905
+                sizes[name] = len(re.findall(r"^    func test\w+\(", body, re.M))
+                if parent == "FlowCase":
+                    flows.add(name)
+        assert sizes["FlowCase"] == 0, "a test in FlowCase runs once in every group"
+        assert flows and flows <= set(listed), "never run: %s" % sorted(flows - set(listed))
+        assert len(listed) == len(set(listed)) and set(listed) <= set(sizes), listed
+        total = sum(sizes[name] for name in listed)
+        for name in listed:
+            assert 0 < sizes[name] <= total * 0.4, (
+                "%s holds %d of the %d flows; split it, or one simulator waits for the other"
+                % (name, sizes[name], total))
 
     @pytest.mark.private_layout
     def test_each_face_is_booted_and_waited_on_before_its_tests(self, tmp_path):
@@ -3070,6 +3236,26 @@ class TestOneSimulatorRunAtATimeOnThisMac:
         return subprocess.run(["bash", self.TURN, *map(str, args)], env=env,
                               capture_output=True, text=True, timeout=60)
 
+    @pytest.mark.parametrize("missing_start", [False, True])
+    def test_a_holder_we_cannot_signal_keeps_its_turn(self, tmp_path, missing_start):
+        holder = subprocess.Popen(["sleep", "300"])
+        try:
+            assert self._turn(tmp_path, "take", holder.pid, "another account").returncode == 0
+            # A standard CI account cannot signal the personal account.
+            # Inject EPERM independently of the test machine's current UID.
+            env = dict(os.environ, SIM_TURN_DIR=str(tmp_path / "turn"), SIM_TURN_WAIT="1")
+            if missing_start:
+                env["PATH"] = self._ps_that_cannot_read(tmp_path, holder.pid)
+            run = subprocess.run(["bash", "-c",
+                                  'kill() { return 1; }; export -f kill; exec bash "$@"',
+                                  "denied-signal", self.TURN, "take", str(os.getpid()), "CI"],
+                                 env=env, capture_output=True, text=True, timeout=15)
+            assert run.returncode == 3, run.stdout + run.stderr
+            assert self._turn(tmp_path, "who").stdout.strip() == "another account (pid %d)" % holder.pid
+        finally:
+            holder.kill()
+            holder.wait()
+
     def test_a_second_run_waits_for_the_first_and_says_for_whom(self, tmp_path):
         first = subprocess.Popen(["sleep", "300"])
         second = subprocess.Popen(["sleep", "300"])
@@ -3215,7 +3401,7 @@ class TestOneSimulatorRunAtATimeOnThisMac:
     # no ticket numbers. Now each waiter takes a ticket (the folder
     # "queue"), and the oldest goes next.
 
-    def _waiter(self, tmp_path, pid, what, poll, first=False, since=None):
+    def _waiter(self, tmp_path, pid, what, poll, first=False, since=None, own_group=False):
         """A `take` left waiting in the background, once it says it waits."""
         env = dict(os.environ, SIM_TURN_DIR=str(tmp_path / "turn"), SIM_TURN_POLL=str(poll),
                    SIM_TURN_WAIT="60")
@@ -3227,7 +3413,7 @@ class TestOneSimulatorRunAtATimeOnThisMac:
             env["SIM_TURN_SINCE"] = str(since)
         proc = subprocess.Popen(
             ["bash", self.TURN, "take", str(pid), what],
-            env=env,
+            env=env, start_new_session=own_group,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         assert "waiting for a turn" in proc.stderr.readline()
         return proc
@@ -3349,24 +3535,63 @@ class TestOneSimulatorRunAtATimeOnThisMac:
         mini = flow[flow.index("\n  mini:"):flow.index("\n  pytest:")]
         assert "SIM_TURN_FIRST" in mini, "set outside the job that waits for the simulators"
 
-    def test_a_waiter_that_is_gone_does_not_hold_up_the_line(self, tmp_path):
+    @pytest.mark.parametrize("inflight_lock", [False, True])
+    def test_a_waiter_that_is_gone_does_not_hold_up_the_line(self, tmp_path, monkeypatch,
+                                                           inflight_lock):
+        release = tmp_path / "release-ln"
+        if inflight_lock:
+            # Stop the first waiter's second lock attempt inside ln. Killing
+            # only its shell leaves that child able to take the released turn
+            # for the still-live holder, so the next waiter times out (#476).
+            tools = tmp_path / "tools"
+            tools.mkdir()
+            (tools / "ln").write_text(
+                '#!/bin/bash\ncase "${@: -1}" in */turn)\n'
+                '  case "$2" in *"|came first")\n'
+                '    if [ -e "$MARKS/first-attempt" ]; then\n'
+                '      : > "$MARKS/ln-started"\n'
+                '      while [ ! -e "$MARKS/release-ln" ]; do sleep 0.1; done\n'
+                '    fi\n'
+                '    : > "$MARKS/first-attempt" ;;\n'
+                '  esac ;;\nesac\nexec /bin/ln "$@"\n')
+            os.chmod(tools / "ln", 0o755)
+            monkeypatch.setenv("PATH", "%s%s%s" % (tools, os.pathsep, os.environ["PATH"]))
+            monkeypatch.setenv("MARKS", str(tmp_path))
         holder, first, second = (subprocess.Popen(["sleep", "300"]) for _ in range(3))
         early = late = None
         try:
             assert self._turn(tmp_path, "take", holder.pid, "the run that has it").returncode == 0
-            early = self._waiter(tmp_path, first.pid, "came first", poll=1)
-            time.sleep(1.1)
-            late = self._waiter(tmp_path, second.pid, "came second", poll=1)
-            # Killed outright, so it cannot tidy up: its ticket stays behind.
-            early.kill()
-            early.wait()
-            assert len(os.listdir(tmp_path / "turn" / "queue")) == 2, \
+            early = self._waiter(tmp_path, first.pid, "came first", poll=1, own_group=True,
+                                 since=int(time.time()) - 60)
+            if inflight_lock:
+                _wait_until(lambda: (tmp_path / "ln-started").exists(),
+                            what="the cancelled waiter's in-flight lock attempt")
+            # Kill its entire private group: an orphaned ln could otherwise
+            # acquire the turn after this shell dies. No EXIT trap runs, so
+            # the stale ticket is still left for the next waiter to remove.
+            os.killpg(early.pid, signal.SIGKILL)
+            # EOF proves that children have stopped too, before releasing the
+            # holder's turn. A surviving ln keeps these pipes open.
+            early.communicate(timeout=30)
+            early = None
+            # Inspect the dead ticket before starting its successor: a live
+            # successor may already have reaped it by the time we look.
+            assert len(os.listdir(tmp_path / "turn" / "queue")) == 1, \
                 "the killed waiter left no ticket to test with"
+            late = self._waiter(tmp_path, second.pid, "came second", poll=1)
             self._turn(tmp_path, "give", holder.pid)
             assert late.wait(timeout=30) == 0
             assert self._turn(tmp_path, "who").stdout.strip() == \
                 "came second (pid %d)" % second.pid
+            assert os.listdir(tmp_path / "turn" / "queue") == [], \
+                "the dead waiter or its successor kept a ticket"
         finally:
+            release.touch()
+            if early is not None:
+                try:
+                    os.killpg(early.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             for proc in (early, late, holder, first, second):
                 if proc is not None:
                     proc.kill()

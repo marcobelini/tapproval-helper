@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -183,7 +184,33 @@ def _tunnel_answers(url, token):
     raises.
     """
     return wire.answers_as_relay("%s/t/%s/health" % (url, token), 10,
-                                 "Tapproval-helper")
+                                 "Tapproval-helper", why=_SILENCE)
+
+
+# What the last unanswered look got instead, for the log.
+_SILENCE = []
+
+
+def _computer_online():
+    """Is this computer on the internet at all?
+
+    Asked of the one place a new away address can come from. When it is out
+    of reach the silence is this computer's own connection, and throwing the
+    running tunnel away would only cost the address: cloudflared connects
+    again by itself, and could not open another now anyway. Never raises.
+    """
+    try:
+        socket.create_connection(("api.trycloudflare.com", 443), timeout=5).close()
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _say_offline():
+    note_condition(
+        "tunnel",
+        "Your computer has no internet right now, so it cannot be reached "
+        "from away. Answers still work on your own Wi-Fi.", tone="in_hand")
 
 
 # The edge needs a moment after a relay handover: cloudflared has been
@@ -251,17 +278,24 @@ def start_tunnel(port, token):
             "this computer. Install it with: %s" % _host.cloudflared_install())
         return None
     adopted = _adoptable_tunnel(port)
-    if adopted and _tunnel_answers_soon(adopted["url"], token,
-                                        tries=TUNNEL_ADOPT_TRIES):
+    answers = adopted and _tunnel_answers_soon(adopted["url"], token,
+                                               tries=TUNNEL_ADOPT_TRIES)
+    if adopted and (answers or not _computer_online()):
         _publish_tunnel_url(adopted["url"], token)
-        clear_condition("tunnel")
+        if answers:
+            clear_condition("tunnel")
+        else:
+            _say_offline()              # the watchdog looks again
         _reap_stale_tunnels(port, keep=adopted["pid"])
         print("relay: tunnel adopted %s — the travel address is unchanged"
               % adopted["url"], file=sys.stderr)
         return _AdoptedTunnel(adopted["pid"])
     reason = ("the last one no longer answered" if adopted
               else "none to adopt")
-    _reap_stale_tunnels(port)
+    # Stopped only once the new one has its address: Cloudflare can refuse
+    # one (429, too many asked for), and a silent tunnel can answer again,
+    # which the next look then finds and adopts.
+    older = _tunnel_pids(port)
     # The files this tunnel uses, fixed now: the thread below outlives this
     # call, and reading the module's names later found whatever they were
     # by then. On 2026-10-01 that was a test's fake tunnel (pid 5151,
@@ -326,6 +360,8 @@ def start_tunnel(port, token):
                 else:
                     clear_condition("tunnel")
                 _publish_tunnel_url(match.group(0), token)
+                for pid in older:
+                    _host.stop(pid)
                 print("relay: tunnel new %s (%s)" % (match.group(0), reason),
                       file=sys.stderr)
                 print("relay: off-Wi-Fi tunnel up — the watch learns this "
@@ -406,14 +442,15 @@ def watch_tunnel(handle, port, token, sleep=_tunnel_pause, checks=None):
     """Keep the travel address alive for as long as the relay runs.
 
     Every minute: is cloudflared still running? Every fifth minute: does
-    the public address still reach this relay? When either answer is no,
-    stop handing the dead address out, say so on the Connection screen,
-    and open a new tunnel — the bridge mirrors the new address through
-    iCloud, which is how a watch away from home learns it. `checks` bounds
-    the loop for tests; the relay passes None.
+    the public address still reach this relay? A silent one is asked again
+    a minute later. When it is gone, stop handing the dead address out, say
+    so on the Connection screen, and open a new tunnel — the bridge mirrors
+    the new address through iCloud, which is how a watch away from home
+    learns it. `checks` bounds the loop for tests; the relay passes None.
     """
     failures = 0
     done = 0
+    silent = None                       # looks in a row with no answer
     unannounced = 0                     # seconds alive with no address yet
     while checks is None or done < checks:
         pause = (TUNNEL_CHECK_EVERY if not failures
@@ -421,9 +458,9 @@ def watch_tunnel(handle, port, token, sleep=_tunnel_pause, checks=None):
         asked = sleep(pause) is True
         done += 1
         try:
-            handle, failures, unannounced = _look_at_tunnel(
-                handle, port, token, failures, unannounced, pause,
-                probe=asked or not done % TUNNEL_PROBE_EVERY)
+            handle, failures, unannounced, silent = _look_at_tunnel(
+                handle, port, token, failures, unannounced, pause, silent,
+                probe=asked or silent is not None or not done % TUNNEL_PROBE_EVERY)
         except Exception as error:  # noqa: BLE001 — looked at again, a little later
             # One exception ended this thread for as long as the relay ran,
             # and an away address that died afterwards stayed dead (#1491).
@@ -432,10 +469,18 @@ def watch_tunnel(handle, port, token, sleep=_tunnel_pause, checks=None):
                   % (type(error).__name__, error), file=sys.stderr)
 
 
-def _look_at_tunnel(handle, port, token, failures, unannounced, pause, probe):
+def _look_at_tunnel(handle, port, token, failures, unannounced, pause, silent,
+                    probe):
     """One look at the away address, and a new tunnel when it is gone.
     ``probe``: ask through the internet too, not only whether cloudflared
-    runs. Returns (handle, failures, unannounced) for the next look."""
+    runs. ``silent``: how many looks in a row got no answer while this
+    computer was online, or None when the last one was answered. Returns
+    (handle, failures, unannounced, silent) for the next look.
+
+    A new tunnel is a new address, which a watch away from home does not
+    know until iCloud has carried it there. So a running tunnel is replaced
+    only after two silent looks, and never while this computer is offline
+    (2026-12-30 review)."""
     global TUNNEL_URL
     if handle is None:
         # It never opened (no cloudflared when the relay started), so
@@ -443,7 +488,7 @@ def _look_at_tunnel(handle, port, token, failures, unannounced, pause, probe):
         # this only looks again. Before 2026-11-15 nobody did, and the
         # away route stayed off until the relay next restarted.
         handle = start_tunnel(port, _live_tunnel_secret(token))
-        return handle, failures + 1 if handle is None else 0, unannounced
+        return handle, failures + 1 if handle is None else 0, unannounced, None
     url = TUNNEL_URL
     if _tunnel_alive(handle):
         if not url:
@@ -452,24 +497,35 @@ def _look_at_tunnel(handle, port, token, failures, unannounced, pause, probe):
             # and the travel route stayed off (2026-10-05 review).
             unannounced += pause
             if unannounced <= TUNNEL_ANNOUNCE_WAIT + TUNNEL_CHECK_EVERY:
-                return handle, failures, unannounced
+                return handle, failures, unannounced, None
             why = "never announced its address"
             _stop_tunnel(handle)
         elif not probe:
-            return handle, 0, 0
+            return handle, 0, 0, None
         elif _tunnel_answers_soon(url.split("/t/")[0], _live_tunnel_secret(token),
                                   tries=TUNNEL_WATCH_TRIES):
             clear_condition("tunnel")   # a changed-address notice ends here
             _keep_tunnel_record(handle, port)
-            return handle, 0, 0
+            return handle, 0, 0, None
+        elif not _computer_online():
+            _say_offline()
+            return handle, 0, 0, 0      # cloudflared gets its two looks later
+        elif not silent:
+            if silent == 0:
+                clear_condition("tunnel")   # "no internet" is no longer true
+            return handle, 0, 0, 1
         else:
-            why = "no longer answers"
+            why = "no longer answers (%s)" % "".join(_SILENCE)
     else:
         why = "has exited"
+        if not _computer_online():
+            TUNNEL_URL = None
+            _say_offline()
+            return handle, 0, 0, None
     TUNNEL_URL = None
     note_condition(
         "tunnel",
         "Answering from away stopped. Reopening it — your watch learns "
         "the new address through iCloud.", tone="in_hand")
     print("relay: tunnel %s — reopening" % why, file=sys.stderr)
-    return start_tunnel(port, _live_tunnel_secret(token)), failures + 1, 0
+    return start_tunnel(port, _live_tunnel_secret(token)), failures + 1, 0, None
