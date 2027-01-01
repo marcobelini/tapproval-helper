@@ -371,3 +371,63 @@ def test_reading_a_file_that_is_gone_never_raises():
     assert dashboard._read_appended("/no/such/file", 0, each=lambda *a: seen.append(a)) == ([], 0, False)
     assert dashboard._read_appended("/no/such/file", 7) == ([], 7, False)
     assert seen == []
+
+
+def _old_line(**changes):
+    return dict({"type": "user", "timestamp": "2026-10-20T10:00:00.123Z", "sessionId": "s1",
+                 "message": {"role": "user", "content": "hello"}}, **changes)
+
+
+def _followed(tmp_path, monkeypatch, rows, parse_all):
+    """A transcript's state, with the short cut or with every line parsed;
+    and how many lines were parsed."""
+    path = write(tmp_path / "projects" / "-garden" / "s1.jsonl", rows)
+    dashboard._CONVERSATION_CACHE.clear()
+    parsed = []
+    with monkeypatch.context() as patch:
+        if parse_all:
+            patch.setattr(dashboard, "_already_counted", lambda *a: False)
+        patch.setattr(dashboard, "_json_object", lambda line: parsed.append(line) or json.loads(line))
+        state = dict(dashboard._conversation_file(str(path), "claude", "s1", NOW))
+    for stamp in ("mtime", "identity"):         # the file's own, written anew each time
+        del state[stamp]
+    return state, len(parsed)
+
+
+def test_an_old_line_that_adds_nothing_is_not_parsed(tmp_path, monkeypatch):
+    """The first count after each relay start parsed every line ever
+    written: 32 seconds of a whole processor (2026-12-31 review)."""
+    rows = [_old_line() for _ in range(200)]
+    short, parsed = _followed(tmp_path, monkeypatch, rows, False)
+    assert parsed == 1 and short["days"] == {"2026-10-20"}
+
+
+@pytest.mark.parametrize("line", [
+    _old_line(sessionId="s2"),                                      # a new id
+    _old_line(timestamp="2026-10-21T10:00:00Z"),                    # a new day
+    _old_line(timestamp="2026-10-21T01:00:00+02:00"),               # another form
+    _old_line(timestamp=STAMP),                                     # still in the window
+    _old_line(timestamp="2030-01-01T00:00:00Z"),                    # a clock gone wrong
+    _old_line(message={"id": "m", "role": "assistant", "content": "x",
+                       "usage": {"output_tokens": 7}}),             # the first count
+    _old_line(timestamp=None), _old_line(timestamp=5),
+    _old_line(snapshot={"timestamp": "2026-10-20T10:00:00Z"}, timestamp=STAMP),
+    _old_line(message={"role": "user", "content": '{"timestamp":"2026-10-20T10:00:00Z"}'}, timestamp=STAMP),
+])
+def test_the_short_cut_counts_what_parsing_every_line_counts(tmp_path, monkeypatch, line):
+    rows = [_old_line(), _old_line(), line, _old_line(sessionId=line["sessionId"])]
+    short, _ = _followed(tmp_path, monkeypatch, rows, False)
+    whole, _ = _followed(tmp_path, monkeypatch, rows, True)
+    assert short == whole
+
+
+def test_the_running_token_total_survives_the_short_cut(tmp_path):
+    old = "2026-10-20T10:00:00Z"
+    path = codex(tmp_path, outputs=(20, 45), stamp=old)
+    with open(path, "a") as handle:
+        for row in ({"type": "response_item", "timestamp": STAMP, "payload": {
+                        "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Go"}]}},
+                    {"type": "event_msg", "timestamp": STAMP, "payload": {
+                        "type": "token_count", "info": {"total_token_usage": {"output_tokens": 60}}}}):
+            handle.write(json.dumps(row) + "\n")
+    assert dashboard.conversation_activity(now=NOW)["usage"][0]["today_output"] == 15

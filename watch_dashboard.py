@@ -367,6 +367,47 @@ def _overview_history(projects_dir=None, now=None, background=False):
         return state["result"]
 
 
+_STAMP = re.compile(r'"timestamp":\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d):[\d.]+Z"')
+_SESSION_ID = re.compile(r'"sessionId":\s*"([^"\\]*)"')
+
+
+def _values_of(line, key, pattern):
+    """What each ``key`` on the line holds, or None for one of another form.
+    ``str.find`` first: it is many times faster than a pattern over a line
+    that carries a picture or a whole file."""
+    at = line.find(key)
+    while at >= 0:
+        found = pattern.match(line, at)
+        yield found and found.group(1)
+        at = line.find(key, at + len(key))
+
+
+def _already_counted(line, state, agent, before, minutes):
+    """Whether a transcript line can add nothing to ``state``, told without
+    parsing it: every stamp on it is older than ``before`` and on a day
+    already counted, and it holds no new session id and no first or running
+    token count. Anything unclear is False, and the line is parsed.
+
+    The first count after each relay start parsed every line ever written:
+    32 seconds of a whole processor for two million lines (2026-12-31).
+    ``minutes`` keeps what each minute came to while one file is read."""
+    for minute in _values_of(line, '"timestamp"', _STAMP):
+        known = minutes.get(minute)
+        if known is None:
+            stamp = _parse_stamp(minute and minute + ":00Z")
+            if stamp is None:
+                return False
+            known = minutes[minute] = (stamp + 60, time.strftime("%Y-%m-%d", time.localtime(stamp)))
+        if known[0] >= before or known[1] not in state["days"]:
+            return False
+    if agent == "codex":
+        import codex_sessions as codex
+        # Its totals run on from line to line, so each one is read.
+        return not (codex.shape("record.meta") in line or codex.shape("event.usage") in line)
+    return (all(sid == state["id"] for sid in _values_of(line, '"sessionId"', _SESSION_ID))
+            and (state["measured"] or '"output_tokens"' not in line))
+
+
 def _conversation_file(path, agent, fallback_id, now):
     """Follow complete lines, keeping session days and at most a day of usage.
 
@@ -387,8 +428,12 @@ def _conversation_file(path, agent, fallback_id, now):
                  "id": fallback_id, "days": set(), "usage": {}, "previous": 0,
                  "measured": False}
 
+    minutes = {}
+
     def fold(line, start):
         """One complete line into the state; False leaves it for later."""
+        if _already_counted(line, state, agent, now - 86400, minutes):
+            return True
         row = _json_object(line)
         if not row:
             return True
@@ -2566,17 +2611,28 @@ def _task_output_files(session_id):
     One walk of the tmp tree per session. Judging each task with its own
     glob walked the same two wildcard levels once per outstanding task,
     and the tree only grows — stale claude-* directories are never swept.
+
+    Claude Code keeps them in <temp>/claude-<uid> on macOS and Linux and in
+    <temp>\\claude on Windows. /tmp is everybody's, so only this account's
+    own files count.
     """
     import glob as _glob
-    patterns = ["/private/tmp/claude-*/*/%s/tasks/*.output" % session_id]
-    tmpdir = os.environ.get("TMPDIR")
-    if tmpdir:
-        patterns.append(os.path.join(
-            tmpdir, "claude-*", "*", session_id, "tasks", "*.output"))
+    session = _glob.escape(session_id)
+    roots = {os.path.realpath(root) for root in (
+        os.environ.get("CLAUDE_CODE_TMPDIR"), os.environ.get("TMPDIR"),
+        tempfile.gettempdir(), "/tmp") if root}
+    getuid = getattr(os, "getuid", None)        # Windows has none
     by_task = {}
-    for pattern in patterns:
-        for path in _glob.glob(pattern):
-            by_task.setdefault(os.path.basename(path)[:-7], []).append(path)
+    for root in sorted(roots):
+        for folder in ("claude", "claude-*"):
+            for path in _glob.glob(os.path.join(_glob.escape(root), folder, "*", session,
+                                                "tasks", "*.output")):
+                try:
+                    if getuid is not None and os.stat(path).st_uid != getuid():
+                        continue
+                except OSError:
+                    continue
+                by_task.setdefault(os.path.basename(path)[:-7], []).append(path)
     return by_task
 
 

@@ -114,7 +114,7 @@ class Risk(IntEnum):
 # One number the whole install can be identified by. Surfaced by --status
 # and by the relay's /health, so a support question ("what are you
 # running?") has an answer that does not depend on the user knowing.
-__version__ = "1.1.176"
+__version__ = "1.1.177"
 
 # The project's own public page. Not a deployment hostname — those belong
 # in site-rules.json — but a constant of the project itself, the same way
@@ -679,7 +679,10 @@ SQL_CLIENTS = frozenset(
 # `&` of a redirection (`2>&1`, `>&2`, `<&3`, `&>`) or of `&&` / `|&` is not
 # one. `|&` is a pipe (stderr too), so it splits like `|`.
 # `>|` is a write that overrides noclobber, not a pipe (2026-12-02 review).
-SEGMENT_SPLIT = re.compile(r"\s*(?:\|\||&&|\|&|;|(?<!>)\||\n|(?<![<>&|])&(?![&>]))\s*")
+# Blanks before an operator are matched only from the start of their run:
+# tried from every blank, 20,000 of them held the hook for 25 seconds
+# (2026-12-31 review).
+SEGMENT_SPLIT = re.compile(r"(?:(?<!\s)\s+)?(?:\|\||&&|\|&|;|(?<!>)\||\n|(?<![<>&|])&(?![&>]))\s*")
 
 # Leading VAR=value assignments before the real command; group 1 the name.
 ENV_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=\S*\s+")
@@ -3154,7 +3157,11 @@ _FUNCTION_BODY = re.compile(r"(?:function\s+[\w.:-]+\s*(?:\(\s*\))?|[\w.:-]+\s*\
 _CASE_ARM = re.compile(r"(?:case\s+\S+\s+in\s+)?\(?[^\s()]+\)\s+")
 # A `(` where a command stands opens a group; one after a word is a call.
 _OPENS_A_GROUP = re.compile(r"(?:^|[;&|({\n!]|\b(?:then|do|else|if|while|until|time)\s)\s*\((?!\()")
-_BRACE_IN_A_SUBSHELL = re.compile(r"\([\s(]*\{\s+")
+# A `{`, or what `_opened_body` reads on: `(f() { …`, `(case a in a) …`.
+_BRACE_IN_A_SUBSHELL = re.compile(
+    r"\([\s(]*(?:\{\s+|(?=(?:case|function)\s|[\w.:-]+\s*\(\s*\)\s*\{\s))")
+# Where a group's output goes: `(terraform destroy) > /dev/null 2>&1`.
+_AFTER_A_GROUP = re.compile(r"\)(?:\s*(?:\d+|&)?(?:>>|>\||>|<)\s*(?:&\d|[^\s()<>;&|]+))+\s*$")
 
 
 def _opened_body(segment):
@@ -3174,7 +3181,9 @@ def _opened_body(segment):
 def _without_group_end(segment):
     """`(cd ~; rm -rf .)` is split at its `;`, and the last half keeps the
     `)`: `.)` is no folder, so a wiped home folder read HIGH (#1491). Only a
-    `)` nothing on this half opened."""
+    `)` nothing on this half opened. What comes after the `)` goes first:
+    with it, `(terraform destroy) >/dev/null` read MEDIUM (2026-12-31)."""
+    segment = _AFTER_A_GROUP.sub(")", segment)
     while (segment.endswith(")") and not segment.endswith("\\)")
            and segment.count("(") < segment.count(")")):
         segment = segment[:-1].rstrip()
@@ -5140,7 +5149,7 @@ _DATABASE_NAME = re.compile(
 _STATEMENT_KEYS = ("sql", "query", "statement", "statements", "command", "cmd", "q")
 # Statements that only read. `WITH` only before a SELECT; a SELECT only
 # without a function that writes a file, reads one, or ends a session.
-_READ_STATEMENT = re.compile(r"^\s*\(*\s*(?:SELECT|SHOW|EXPLAIN|DESCRIBE|DESC|WITH|VALUES|TABLE)\b",
+_READ_STATEMENT = re.compile(r"^\s*(?:\(+\s*)?(?:SELECT|SHOW|EXPLAIN|DESCRIBE|DESC|WITH|VALUES|TABLE)\b",
                              re.I)
 _SELECT_WRITES = re.compile(
     r"\b(?:lo_export|lo_import|lo_unlink|pg_read_file|pg_read_binary_file|pg_ls_dir|"

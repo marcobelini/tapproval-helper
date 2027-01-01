@@ -1279,6 +1279,41 @@ class TestAPhantomTaskCannotBeBorn:
         monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
         assert watch_dashboard._task_state(session, "done1") == "done"
 
+    @pytest.mark.parametrize("folder", ["claude", "claude-1000"])
+    def test_a_task_is_found_where_each_system_keeps_it(self, tmp_path, monkeypatch, folder):
+        """Only the Mac's folder and TMPDIR were looked in. Linux keeps tasks
+        in /tmp/claude-1000 with no TMPDIR set, Windows in Temp\\claude with
+        no number, so neither ever showed one running (2026-12-31 review)."""
+        import watch_dashboard
+        tasks = tmp_path / folder / "proj" / "sess" / "tasks"
+        tasks.mkdir(parents=True)
+        (tasks / "real1.output").write_text("still working\n", encoding="utf-8")
+        for name in ("TMPDIR", "CLAUDE_CODE_TMPDIR"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setattr(watch_dashboard.tempfile, "gettempdir", lambda: str(tmp_path))
+        assert watch_dashboard._task_state("sess", "real1") == "running"
+
+    def test_a_moved_task_folder_is_followed(self, tmp_path, monkeypatch):
+        import watch_dashboard
+        tasks = tmp_path / "own" / "claude-1000" / "proj" / "sess" / "tasks"
+        tasks.mkdir(parents=True)
+        (tasks / "real1.output").write_text("still working\n", encoding="utf-8")
+        monkeypatch.setenv("CLAUDE_CODE_TMPDIR", str(tmp_path / "own"))
+        assert watch_dashboard._task_state("sess", "real1") == "running"
+
+    def test_another_accounts_file_or_a_wildcard_id_says_nothing(self, tmp_path, monkeypatch):
+        """/tmp is everybody's: a file somebody else put there is no word
+        about this person's task, and an id is never a pattern."""
+        import watch_dashboard
+        tasks = tmp_path / "claude-1" / "proj" / "sess" / "tasks"
+        tasks.mkdir(parents=True)
+        (tasks / "real1.output").write_text("still working\n", encoding="utf-8")
+        monkeypatch.setenv("TMPDIR", str(tmp_path))
+        assert watch_dashboard._task_state("*", "real1") == "unknown"
+        mine = os.stat(tasks / "real1.output").st_uid
+        monkeypatch.setattr(watch_dashboard.os, "getuid", lambda: mine + 1, raising=False)
+        assert watch_dashboard._task_state("sess", "real1") == "unknown"
+
 
 class TestTheHumansWordsSurviveAReminder:
     """Claude Code prepends a <system-reminder> block to the very text the

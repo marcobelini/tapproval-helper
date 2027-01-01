@@ -2647,6 +2647,9 @@ class TestReview20261122Classifier:
         ("UPDATE a JOIN ", lambda text: crc.classify_bash('psql -c "%s"' % text)),
         # A database connector's statement (`_statement_risk`).
         ("SELECT 1 UNION ", lambda text: crc._statement_risk(text)),
+        # Blanks: 20,000 of them held the hook for 25 seconds (2026-12-31 review).
+        ("    ", lambda text: crc.classify_bash('psql -c "%s"' % text)),
+        ("    ", lambda text: crc._statement_risk(text + "x")),
     ])
     def test_a_long_statement_is_read_in_time_proportional_to_it(self, unit, read):
         # `[^;]*?` after every match grew with the square of the text: 1.8 s
@@ -2659,6 +2662,26 @@ class TestReview20261122Classifier:
         took(200)
         small, large = took(1000), took(4000)
         assert large < 8 * small + 0.05, (small, large)
+
+    @pytest.mark.parametrize("command,tier", [
+        ("(terraform destroy) > /dev/null 2>&1", Risk.CRITICAL),
+        ("(rm -rf ~) 2>&1", Risk.CRITICAL),
+        ("(cd a; rm -rf ~) 2>/dev/null", Risk.CRITICAL),
+        ("(true && rm -rf ~) >> log.txt", Risk.CRITICAL),
+        ("(f() { terraform destroy; }; f)", Risk.CRITICAL),
+        ("(case a in a) git clean -fdx;; esac)", Risk.HIGH),
+        ("echo done; (git reset --hard HEAD~3) &> out", Risk.HIGH),
+    ])
+    def test_a_group_with_something_around_it_keeps_its_tier(self, command, tier):
+        """A redirect after the `)`, or a function inside it, hid the command
+        (2026-12-31 review, from 73,000 random wrappings)."""
+        risk, rules = crc.classify_bash(command)
+        assert risk == tier, (command, risk, rules)
+
+    def test_a_group_that_only_reads_stays_as_low_as_it_was(self):
+        for command, tier in (("(git status) 2>&1", Risk.SAFE), ("(ls; pwd) 2>&1", Risk.MEDIUM),
+                              ("(cd src && ls) 2>/dev/null", Risk.MEDIUM)):
+            assert crc.classify_bash(command)[0] == tier, command
 
     def test_the_one_pass_sql_readers_still_find_their_writes(self):
         assert crc.SQL_MUTATION.search("UPDATE t JOIN u ON t.a = u.a SET t.b = 1")

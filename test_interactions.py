@@ -1581,3 +1581,25 @@ def test_raw_form_null_envelope_metadata_is_not_typed_projection(key):
 def test_required_choice_structure_is_never_nullable_even_in_native_projection(field):
     for nullable in (False,True):
         assert tapproval_wire.mcp_form_schema({'type':'object','properties':{'answer':field}}, nullable=nullable) is None
+
+
+@pytest.mark.parametrize("name", [
+    "password", "passwords", "userPassword", "userpassword", "db_password2", "passcode", "passphrase",
+    "accessToken", "access_token", "access_tokens", "APIToken", "clientSecret", "secretKey", "secrets",
+    "credentials", "awsCredentials", "apiKey", "APIKey", "apikey", "API keys", "private key", "sshPrivateKey",
+    "accessKeyId", "PIN", "pin_code"])
+def test_a_form_asking_for_a_credential_stays_on_the_computer(name):
+    """2026-12-31 review: only whole, singular words were seen, so a form
+    asking for "accessToken" or "credentials" was shown on the watch."""
+    field = {"type": "string"}
+    assert tapproval_wire.mcp_form_schema({"type": "object", "properties": {name: field}}) is None
+    assert tapproval_wire.mcp_form_schema({"type": "object", "properties": {
+        "field": dict(field, title=name)}}) is None
+
+
+@pytest.mark.parametrize("name,field", [
+    ("maxTokens", {"type": "integer"}), ("pinned", {"type": "boolean"}), ("pin", {"type": "boolean"}),
+    ("tokenizer", {"type": "string"}), ("secretary", {"type": "string"}), ("author", {"type": "string"}),
+    ("shipping", {"type": "string"}), ("keyboard", {"type": "string"}), ("primaryKey", {"type": "string"})])
+def test_an_ordinary_field_that_only_resembles_one_still_reaches_the_watch(name, field):
+    assert tapproval_wire.mcp_form_schema({"type": "object", "properties": {name: field}}) is not None

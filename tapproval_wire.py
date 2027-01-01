@@ -374,6 +374,20 @@ def _interaction_format(kind, value):
     return False
 
 
+def _asks_for_a_credential(name, kind):
+    """Whether a form field's name or title asks for something secret.
+
+    Read as words, so "accessToken", "access_token" and "Access tokens" are
+    the same name. A count ("maxTokens") and a switch ("pin") are not one."""
+    words = re.sub(r"([a-z0-9])([A-Z])|([A-Z])([A-Z][a-z])", r"\1\3 \2\4", name)
+    words = " ".join(re.findall(r"[a-z]+", words.lower()))
+    if re.search(r"password|passwd|passphrase|passcode|credential|apikey|\b(?:secrets?|token)\b"
+                 r"|\b(?:api|access|private|signing|encryption) keys?\b", words):
+        return True
+    return ((kind == "string" and re.search(r"\btokens\b", words) is not None)
+            or (kind != "boolean" and re.search(r"\bpin\b", words) is not None))
+
+
 def mcp_form_schema(requested, nullable=False):
     """Normalize the native MCP primitive form schema, with every constraint.
 
@@ -409,8 +423,7 @@ def mcp_form_schema(requested, nullable=False):
             description = ""
         if not isinstance(name, str) or not isinstance(title, str) or not isinstance(description, str):
             return None
-        if re.search(r"(?i)(?:^|[^a-z])(?:password|passphrase|secret|token|credential|api[_ -]?key)(?:$|[^a-z])",
-                     name + " " + title):
+        if _asks_for_a_credential(name, source.get("type")) or _asks_for_a_credential(title, source.get("type")):
             return None  # Credentials are entered only in the native client.
         field = {"id": name, "label": title + ("\n" + description if description else ""), "required": name in required}
         kind = source.get("type")
