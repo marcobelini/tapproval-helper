@@ -4843,6 +4843,37 @@ class TestNewSessionFromTheWatch:
             shlex.quote(str(tmp_path / "acme")),
             shlex.quote(watch_relay.BRIEF_REPLY_SETTINGS), self.NAMED, shlex.quote(text))
 
+    @pytest.mark.parametrize("own,dropped", [(True, True), (False, False), (None, False)])
+    def test_the_limited_pass_goes_only_when_the_own_login_works(
+            self, tmp_path, monkeypatch, own, dropped):
+        """A limited pass in the shell profile made Remote Control refuse
+        every session the wrist started, so none reached the iPhone
+        (owner, 2027-01-01). With no login of the person's own, the pass is
+        all the session has, and it stays."""
+        monkeypatch.setattr(watch_relay, "_SIGNIN", {"at": 0.0, "in": True, "own": own})
+        status, _calls, shell_line, _lines = self._start(tmp_path, monkeypatch)
+        assert status == "started"
+        unset = shell_line.split(";", 1)[0].split()
+        assert unset[0] == "unset"
+        assert (watch_relay.LIMITED_PASS in unset) is dropped
+
+    def test_only_the_limited_pass_says_the_phone_cannot_open_it(self, tmp_path, monkeypatch):
+        said = lambda: {c["key"]: c["detail"] for c in watch_relay.conditions()}  # noqa: E731
+        state = {"at": 0.0, "in": True, "own": False}
+        monkeypatch.setattr(watch_relay, "_SIGNIN", state)
+        watch_relay.clear_condition("phone_login")
+        try:
+            self._start(tmp_path / "a", monkeypatch)
+            assert "phone_login" not in said(), "no pass here, so nothing to explain"
+            monkeypatch.setenv(watch_relay.LIMITED_PASS, "synthetic")
+            self._start(tmp_path / "b", monkeypatch)
+            assert "iPhone" in said()["phone_login"]
+            state["own"] = True
+            self._start(tmp_path / "c", monkeypatch)
+            assert "phone_login" not in said()
+        finally:
+            watch_relay.clear_condition("phone_login")
+
     def test_a_long_first_message_opens_the_session_whole(self, tmp_path, monkeypatch):
         """The first message of a new session was cut at 500 characters too
         (2026-10-16). It travels in a shell line, quoted, and arrives as
@@ -7143,6 +7174,13 @@ class TestEveryHostHasItsOwnWindows:
         status, opened = self._session(tmp_path, monkeypatch, r"C:\npm\claude.cmd")
         assert status == "new sessions need Claude Code's own installer on Windows"
         assert opened == []
+
+    @pytest.mark.parametrize("own", [True, False])
+    def test_windows_drops_the_limited_pass_for_the_own_login(self, tmp_path, monkeypatch, own):
+        monkeypatch.setattr(watch_relay, "_SIGNIN", {"at": 0.0, "in": True, "own": own})
+        status, opened = self._session(tmp_path, monkeypatch, r"C:\Users\x\claude.exe")
+        assert status == "started"
+        assert ("Env:%s;" % watch_relay.LIMITED_PASS in opened[0]) is own
 
     def test_windows_runs_claude_with_every_word_a_literal(self, tmp_path, monkeypatch):
         status, opened = self._session(tmp_path, monkeypatch, r"C:\Users\x\claude.exe")

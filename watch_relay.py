@@ -2860,6 +2860,31 @@ def _ask_codex_signed_in(runner, stamp, gen=None):
     return answer
 
 
+# A long-lived pass (`claude setup-token`) in the shell profile wins over the
+# person's own login, and Remote Control refuses it: a session the wrist
+# started never reached the iPhone, while a normal login sat unused on the
+# same computer (owner, 2027-01-01).
+LIMITED_PASS = "CLAUDE_CODE_OAUTH_TOKEN"
+
+
+def _own_login(said):
+    """Whether the person's own claude.ai login works with no limited pass:
+    True, False, or None when it cannot be told. ``said`` is what `claude
+    auth status` answered here; it is asked again, without the pass, only
+    when this process carries one."""
+    try:
+        if os.environ.get(LIMITED_PASS):
+            env = {k: v for k, v in os.environ.items() if k != LIMITED_PASS}
+            done = subprocess.run(["claude", "auth", "status"], capture_output=True,
+                                  timeout=5, env=env, **_host.UTF8)
+            said = json.loads(done.stdout or "")
+        if not isinstance(said, dict) or not isinstance(said.get("loggedIn"), bool):
+            return None
+        return said["loggedIn"] and said.get("authMethod") == "claude.ai"
+    except Exception:
+        return None
+
+
 def _ask_signed_in(runner, stamp, gen=None):
     answer = None
     try:
@@ -2877,10 +2902,11 @@ def _ask_signed_in(runner, stamp, gen=None):
             answer = said["loggedIn"]
     except Exception:
         answer = None
+    own = _own_login(said) if answer is True else None
     with _SIGNIN_LOCK:
         if not _current(_SIGNIN, gen):
             return answer          # begun before a sign-in: not news
-        _SIGNIN.update(at=stamp, asked=True, **{"in": answer})
+        _SIGNIN.update(at=stamp, asked=True, own=own, **{"in": answer})
     _say_signed_in("claude", answer)
     _say_login_ends(answer, said if answer is True else None, stamp)
     return answer
@@ -3401,14 +3427,14 @@ def without_host_session(environ=None):
     return env
 
 
-def host_session_scrub():
+def host_session_scrub(shed=()):
     """The shell words that shed a host session's settings, for a Terminal
     that already carries them: one launched before the relay was scrubbed
     passes them to every new window. Families are found at run time, by
-    name only, in bash and zsh alike."""
+    name only, in bash and zsh alike. ``shed`` names any others to drop."""
     families = "|".join(HOST_SESSION_FAMILIES)
     return ("unset %s; for name in $(env | cut -d= -f1 | grep -E '^(%s)'); "
-            'do unset "$name"; done' % (" ".join(HOST_SESSION_MARKERS), families))
+            'do unset "$name"; done' % (" ".join(HOST_SESSION_MARKERS + tuple(shed)), families))
 
 
 def ensure_claude_on_path(environ=None, homes=None):
@@ -5315,6 +5341,7 @@ def start_session(path, text, projects_dir=None, platform=None, agent=None,
     if project is None:
         return "unknown project"
     codex = (agent or project.get("agent")) == "codex"
+    shed = ()
     if model is not None and not session_model_offered("codex" if codex else "claude", model):
         return "unknown model"
     if codex:
@@ -5332,6 +5359,19 @@ def start_session(path, text, projects_dir=None, platform=None, agent=None,
         if signed_in() is False:
             return "signed out"
         started = "started" if trust_folder(path) else AWAITS_TRUST
+        # Remote Control, which shows a session on the phone, refuses the
+        # limited pass. Shed it only when the person's own login is known
+        # to work: with neither, the session could not run at all.
+        with _SIGNIN_LOCK:
+            own = _SIGNIN.get("own")
+        if own:
+            shed = (LIMITED_PASS,)
+            clear_condition("phone_login")
+        elif own is False and os.environ.get(LIMITED_PASS):
+            note_condition("phone_login",
+                "Claude Code on your computer uses a limited sign-in, so your "
+                "iPhone can't open sessions started from your watch. Sign in "
+                "to Claude Code normally on the computer to fix it.")
     # shlex.quote stops the shell reading the text; "--" stops claude
     # reading it as a flag, which quoting alone does not.
     # The unset is for a Terminal that is already carrying some session's
@@ -5389,7 +5429,7 @@ def start_session(path, text, projects_dir=None, platform=None, agent=None,
             words = ([program, "resume", "--remote", "unix://" + shared_socket()]
                      + attach_flags() + keep + [thread])
     script = '%s; cd %s && %s' % (
-        host_session_scrub(), shlex.quote(path), shlex.join(words))
+        host_session_scrub(shed), shlex.quote(path), shlex.join(words))
     # The first answer is waited for like any wrist message's. A Codex
     # chat with no shared server has no thread to name, so it goes unsaid.
     if thread:
@@ -5401,7 +5441,7 @@ def start_session(path, text, projects_dir=None, platform=None, agent=None,
     # Codex without the shared server has only its window to run in, so
     # that one opens whatever the setting says.
     shown = _open_session_window(path, script, words, on_mac,
-                                 minimized=not window and not codex)
+                                 minimized=not window and not codex, shed=shed)
     if shown is None:
         if not codex:
             wrist_turns.note(named, "claude", now=launched)
@@ -5415,13 +5455,15 @@ def start_session(path, text, projects_dir=None, platform=None, agent=None,
     return shown
 
 
-def _open_session_window(path, script, words, on_mac, minimized=False):
+def _open_session_window(path, script, words, on_mac, minimized=False, shed=()):
     """Show a new session on the screen. None when shown, else words.
 
     ``minimized`` puts a Mac's window straight into the Dock: Terminal is
     not brought forward, and the window's own first act asks Terminal to
     minimize it (the xterm sequence, which Terminal honours — seen
-    2026-11-01). Other hosts open the window as usual.
+    2026-11-01). Other hosts open the window as usual. ``shed`` names
+    settings to drop beside the host session's, for Windows; ``script``
+    already drops them.
     """
     if minimized and on_mac:
         script = "printf '\\033[2t'; " + script
@@ -5431,7 +5473,7 @@ def _open_session_window(path, script, words, on_mac, minimized=False):
         # reaches the program whole (`_host.powershell_call`).
         windows = "%s; Set-Location -LiteralPath %s -ErrorAction Stop; %s" % (
             "; ".join("Remove-Item -ErrorAction SilentlyContinue Env:%s" % name
-                      for name in HOST_SESSION_MARKERS
+                      for name in HOST_SESSION_MARKERS + tuple(shed)
                       + tuple(family + "*" for family in HOST_SESSION_FAMILIES)),
             _host.powershell_literal(path),
             _host.powershell_call(words))
