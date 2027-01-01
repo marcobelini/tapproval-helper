@@ -2661,7 +2661,9 @@ class TestReview20261122Classifier:
             return time.process_time() - began
         took(200)
         small, large = took(1000), took(4000)
-        assert large < 8 * small + 0.05, (small, large)
+        # Windows counts processor time in steps of 1/64 s, so a short run can
+        # read 0.0 there: nothing is compared with less than one step.
+        assert large < 8 * max(small, 1 / 64) + 0.05, (small, large)
 
     @pytest.mark.parametrize("command,tier", [
         ("(terraform destroy) > /dev/null 2>&1", Risk.CRITICAL),
