@@ -1730,6 +1730,8 @@ class TestTheHelperKeepsItsFilesInOneFolder:
         monkeypatch.setattr(watch_relay, "ensure_claude_on_path", lambda: None)
         monkeypatch.setattr(watch_relay, "helper_provenance", lambda: None)
         monkeypatch.setattr(watch_relay, "install_crash_reporting", lambda: None)
+        # What holds the port never answers, so the whole wait is spent.
+        monkeypatch.setattr(watch_relay, "PORT_TAKEN_WAIT", 0.5)
         holder = socket.socket()
         holder.bind(("127.0.0.1", 0))
         holder.listen(1)

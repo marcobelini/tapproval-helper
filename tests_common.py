@@ -48,6 +48,7 @@ import watch_permission_tool as wpt
 import relay_network
 import relay_state
 import relay_tunnel
+import risk_reading
 import watch_relay
 import watch_dashboard
 import tapproval_wire
@@ -515,6 +516,9 @@ def _no_real_home_files(tmp_path, monkeypatch):
     # about signing in put the real function back.
     monkeypatch.setattr(watch_relay, "_SIGNIN", {"at": 0.0, "in": None})
     monkeypatch.setattr(watch_relay, "signed_in", lambda *a, **k: None)
+    # A limited pass in this computer's own shell profile would make the
+    # tests about signing in ask the real CLI a second time.
+    monkeypatch.delenv(watch_relay.LIMITED_PASS, raising=False)
     # A send remembered by one test must not be answered as a repeat in
     # the next.
     monkeypatch.setattr(watch_relay, "_RECENT_SENDS", {})
@@ -1244,6 +1248,7 @@ __all__ = [
     'relay_network',
     'relay_state',
     'relay_tunnel',
+    'risk_reading',
     'settings',
     'shlex',
     'shutil',

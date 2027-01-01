@@ -28,7 +28,7 @@ struct PlanChangesDraft: Equatable {
 }
 
 /// A reused ID or changed plan must not inherit an earlier review.
-struct PlanChangesIdentity: Hashable {
+struct PlanChangesIdentity: DraftIdentity {
     let cardID: String
     let agent: String
     let sessionID: String
@@ -39,41 +39,44 @@ struct PlanChangesIdentity: Hashable {
     let options: [String]?
 }
 
-/// Words only: returning to a plan restores the draft, never its Send intent.
-/// Nothing is written to disk, preferences, logs or iCloud.
-struct PlanChangesDraftStore {
+/// What was typed for a card and not sent, kept in memory while its card
+/// waits: at most 32 cards, a day each. Nothing is written to disk,
+/// preferences, logs or iCloud. Both kinds of draft age, and are withdrawn,
+/// by this one set of rules.
+struct DraftStore<Identity: DraftIdentity, Kept: Equatable> {
     private struct Entry {
-        let identity: PlanChangesIdentity
-        let words: String
+        let identity: Identity
+        let kept: Kept
         let editedAt: TimeInterval
     }
     private var entries: [String: Entry] = [:]
 
-    mutating func save(_ draft: PlanChangesDraft, for identity: PlanChangesIdentity, now: TimeInterval) {
+    /// Nil withdraws what was kept for this card.
+    fileprivate mutating func keep(_ kept: Kept?, for identity: Identity, now: TimeInterval) {
         expire(now: now)
-        // Keep invalid-but-editable text too, with a separate memory bound.
-        guard now.isFinite, !draft.words.isEmpty, draft.words.unicodeScalars.count <= 16000 else {
+        guard now.isFinite, let kept else {
             entries.removeValue(forKey: identity.cardID); return
         }
         // A view restoring the same words is not a new edit or a renewed TTL.
-        if let entry = entries[identity.cardID], entry.identity == identity, entry.words == draft.words { return }
-        entries[identity.cardID] = Entry(identity: identity, words: draft.words, editedAt: now)
+        if let entry = entries[identity.cardID], entry.identity == identity, entry.kept == kept { return }
+        entries[identity.cardID] = Entry(identity: identity, kept: kept, editedAt: now)
         if entries.count > 32, let oldest = entries.min(by: { $0.value.editedAt < $1.value.editedAt })?.key {
             entries.removeValue(forKey: oldest)
         }
     }
 
-    mutating func draft(for identity: PlanChangesIdentity, now: TimeInterval) -> PlanChangesDraft {
+    /// Reading an old screen is not evidence that the current request
+    /// changed. Only save/reconcile may replace or withdraw its draft.
+    fileprivate mutating func kept(for identity: Identity, now: TimeInterval) -> Kept? {
         expire(now: now)
-        var draft = PlanChangesDraft()
-        if let entry = entries[identity.cardID], entry.identity == identity { draft.words = entry.words }
-        return draft
+        guard let entry = entries[identity.cardID], entry.identity == identity else { return nil }
+        return entry.kept
     }
 
-    mutating func reconcile(_ identities: [PlanChangesIdentity], authoritative: Bool,
+    mutating func reconcile(_ identities: [Identity], authoritative: Bool,
                             preserving: Set<String> = [], now: TimeInterval) {
         expire(now: now)
-        var current: [String: PlanChangesIdentity] = [:]
+        var current: [String: Identity] = [:]
         var ambiguous: Set<String> = []
         for identity in identities {
             if let old = current[identity.cardID], old != identity { ambiguous.insert(identity.cardID) }
@@ -90,6 +93,28 @@ struct PlanChangesDraftStore {
     mutating func clear() { entries.removeAll() }
     private mutating func expire(now: TimeInterval) {
         entries = entries.filter { now.isFinite && now >= $0.value.editedAt && now - $0.value.editedAt < 86400 }
+    }
+}
+
+/// Which card, and exactly what it asked, a draft was typed for.
+protocol DraftIdentity: Hashable {
+    var cardID: String { get }
+}
+
+/// Words only: returning to a plan restores the draft, never its Send intent.
+typealias PlanChangesDraftStore = DraftStore<PlanChangesIdentity, String>
+
+extension DraftStore where Identity == PlanChangesIdentity, Kept == String {
+    mutating func save(_ draft: PlanChangesDraft, for identity: PlanChangesIdentity, now: TimeInterval) {
+        // Keep invalid-but-editable text too, with a separate memory bound.
+        let fits = !draft.words.isEmpty && draft.words.unicodeScalars.count <= 16000
+        keep(fits ? draft.words : nil, for: identity, now: now)
+    }
+
+    mutating func draft(for identity: PlanChangesIdentity, now: TimeInterval) -> PlanChangesDraft {
+        var draft = PlanChangesDraft()
+        if let words = kept(for: identity, now: now) { draft.words = words }
+        return draft
     }
 }
 
@@ -316,7 +341,7 @@ struct InteractionReview {
 
 /// A card ID alone is insufficient: reused IDs, changed terms or a new
 /// schema must never inherit an earlier answer.
-struct InteractionDraftIdentity: Hashable {
+struct InteractionDraftIdentity: DraftIdentity {
     let cardID: String
     let agent: String
     let sessionID: String
@@ -325,56 +350,17 @@ struct InteractionDraftIdentity: Hashable {
     let form: InteractionForm
 }
 
-struct InteractionDraftStore {
-    private struct Entry {
-        let identity: InteractionDraftIdentity
-        let draft: InteractionDraft
-        let editedAt: TimeInterval
-    }
-    private var entries: [String: Entry] = [:]
+typealias InteractionDraftStore = DraftStore<InteractionDraftIdentity, InteractionDraft>
 
+extension DraftStore where Identity == InteractionDraftIdentity, Kept == InteractionDraft {
     mutating func save(_ draft: InteractionDraft, for identity: InteractionDraftIdentity,
                        now: TimeInterval) {
-        expire(now: now)
-        guard now.isFinite, !draft.isEmpty, draft.canRetain(for: identity.form) else {
-            entries.removeValue(forKey: identity.cardID); return
-        }
-        if let entry = entries[identity.cardID], entry.identity == identity, entry.draft == draft { return }
-        entries[identity.cardID] = Entry(identity: identity, draft: draft, editedAt: now)
-        if entries.count > 32, let oldest = entries.min(by: { $0.value.editedAt < $1.value.editedAt })?.key {
-            entries.removeValue(forKey: oldest)
-        }
+        let fits = !draft.isEmpty && draft.canRetain(for: identity.form)
+        keep(fits ? draft : nil, for: identity, now: now)
     }
 
     mutating func draft(for identity: InteractionDraftIdentity, now: TimeInterval) -> InteractionDraft {
-        expire(now: now)
-        guard let entry = entries[identity.cardID] else { return InteractionDraft() }
-        // Reading an old screen is not evidence that the current request
-        // changed. Only save/reconcile may replace or withdraw its draft.
-        guard entry.identity == identity else { return InteractionDraft() }
-        return entry.draft
-    }
-
-    mutating func reconcile(_ identities: [InteractionDraftIdentity], authoritative: Bool,
-                            preserving: Set<String> = [], now: TimeInterval) {
-        expire(now: now)
-        var current: [String: InteractionDraftIdentity] = [:]
-        var ambiguous: Set<String> = []
-        for identity in identities {
-            if let old = current[identity.cardID], old != identity { ambiguous.insert(identity.cardID) }
-            current[identity.cardID] = identity
-        }
-        entries = entries.filter { id, entry in
-            if ambiguous.contains(id) { return false }
-            if let identity = current[id] { return entry.identity == identity }
-            return !authoritative || preserving.contains(id)
-        }
-    }
-
-    mutating func remove(_ cardID: String) { entries.removeValue(forKey: cardID) }
-    mutating func clear() { entries.removeAll() }
-    private mutating func expire(now: TimeInterval) {
-        entries = entries.filter { now.isFinite && now >= $0.value.editedAt && now - $0.value.editedAt < 86400 }
+        kept(for: identity, now: now) ?? InteractionDraft()
     }
 }
 

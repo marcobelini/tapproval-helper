@@ -20,7 +20,7 @@ class TestSiteRules:
         crc.configure_site_rules({})
 
     def test_no_site_rules_by_default(self):
-        assert crc.SITE_RULES == []
+        assert risk_reading.SITE_RULES == []
         risk, _ = crc.classify_bash("cp out.csv //fileserver-01/data/")
         assert risk < Risk.HIGH
 
@@ -2571,11 +2571,11 @@ class TestHereDocumentsNeverHideCommands:
         # `--body "$(cat <<'EOF' … EOF)"`: the substitution reopens the
         # shell inside the double quotes, so its heredoc is real.
         command = 'gh pr create --title t --body "$(cat <<\'EOF\'\nline one\nline two\nEOF\n)"'
-        assert crc._without_heredoc_bodies(command) == \
+        assert risk_reading._without_heredoc_bodies(command) == \
             'gh pr create --title t --body "$(cat <<\'EOF\'\n)"'
 
     def test_a_shift_in_arithmetic_is_no_here_document(self):
-        assert crc._without_heredoc_bodies("echo $((1<<X))\nls\nX") == "echo $((1<<X))\nls\nX"
+        assert risk_reading._without_heredoc_bodies("echo $((1<<X))\nls\nX") == "echo $((1<<X))\nls\nX"
 
     def test_a_second_heredoc_on_a_line_keeps_the_commands_after_it(self):
         # The `)` that closes a substitution joins the marker's own line.

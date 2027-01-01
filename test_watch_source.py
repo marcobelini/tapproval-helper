@@ -229,10 +229,8 @@ class TestTextFollowsTheTextSize:
             'Text(state.detail)',                   # the same row
             'Text(Self.lockedLine(',                # the unlock row
             'Text("\\(PurchaseModel.wholePrice(',  # its price
-            'Image(systemName: "envelope")',        # Write to Marco
-            'Text("Write to Marco")',
-            'Image(systemName: "paperplane.fill")', # Send them a link
-            'Text("Send them a link")',
+            'Image(systemName: symbol)',            # Write to Marco, Send them a link
+            'Text(words)',
             'Image(systemName: "hand.raised")',     # Privacy policy, in How it works
             'Text("Privacy policy")',
             'Text(TextSize.names[index])',          # a choice in the Text size list

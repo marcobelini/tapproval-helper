@@ -217,10 +217,13 @@ class TestCardFacts:
         assert "struct CardAnswerBar" not in session, "the pinned answer bar is back"
         loop = session[session.index("ForEach(Self.threadCards(waiting: waiting))"):]
         loop = loop[:loop.index('Color.clear.frame(height: 1).id("bottom")')]
-        assert loop.count("CardRow(card: card)") == 1
-        assert loop.index("CardRow(card: card)") < loop.index("inlineAnswers(card)"), \
+        assert loop.count("waitingCard(card, foot: foot)") == 1 and "CardRow(" not in loop
+        card = session[session.index("private func waitingCard("):]
+        card = card[:card.index("\n    }\n")]
+        assert card.count("CardRow(card: card)") == 1
+        assert card.index("CardRow(card: card)") < card.index("inlineAnswers(card)"), \
             "the answers are not under the card's words"
-        assert "chevron.right" not in loop, "the chevron is back beside the card (C2)"
+        assert "chevron.right" not in loop + card, "the chevron is back beside the card (C2)"
         foot = session[session.index("switch foot {"):]
         foot = foot[:foot.index("case .sends")]
         assert "case .answers: EmptyView()" in foot
@@ -1858,14 +1861,14 @@ class TestEveryPress:
     identical ask without touching the wrist."""
 
     def _hook(self, port, tmp_path, command="rm -r build",
-              description=None):
+              description=None, wait="10"):
         import io
         import os as _os
         env_backup = dict(_os.environ)
         _os.environ.update({
             "CLAUDE_RISK_MODE": "enforce",
             "CLAUDE_RISK_RELAY": "http://127.0.0.1:%d" % port,
-            "CLAUDE_RISK_RELAY_WAIT": "10",
+            "CLAUDE_RISK_RELAY_WAIT": wait,
             "CLAUDE_RISK_AUDIT_LOG": str(tmp_path / "a.jsonl"),
             "CLAUDE_SETTINGS_PATH": str(tmp_path / "user-settings.json"),
         })
@@ -1928,7 +1931,8 @@ class TestEveryPress:
         self._press(queue, "always")
         assert _behavior(self._hook(port, tmp_path)) == "allow"
         # A DIFFERENT command from the same session must still ask.
-        result = self._hook(port, tmp_path, command="git push --force origin main")
+        # Nobody presses, so this waits out its whole time: one second of it.
+        result = self._hook(port, tmp_path, command="git push --force origin main", wait="1")
         assert _behavior(result) == "escalate"
 
     def test_always_keys_on_the_command_not_the_headline(self, live_relay,
@@ -2364,21 +2368,21 @@ class TestTheHookStaysFast:
         a place, which cut a third of the classifier's work. For every such
         word the long route must say the same: nothing reached, not home."""
         for word in self._words():
-            if crc._may_name_a_place(word):
+            if risk_reading._may_name_a_place(word):
                 continue
-            assert crc._root_reach_by_its_path(word) is None, word
-            assert crc._is_home_by_its_path(word) is False, word
-            assert crc._root_reach(word) is None and crc._is_home(word) is False, word
+            assert risk_reading._root_reach_by_its_path(word) is None, word
+            assert risk_reading._is_home_by_its_path(word) is False, word
+            assert risk_reading._root_reach(word) is None and risk_reading._is_home(word) is False, word
 
     def test_the_path_shortcut_still_lets_every_place_through(self):
         for word in self._words():
-            assert crc._root_reach(word) == crc._root_reach_by_its_path(word), word
-            assert crc._is_home(word) == crc._is_home_by_its_path(word), word
-        assert crc._root_reach("/") == crc.Reach.SYSTEM
-        assert crc._root_reach("/etc") == crc.Reach.SYSTEM
-        assert crc._root_reach("/Users") == crc.Reach.MACHINE
-        assert crc._is_home("~") and crc._is_home("$HOME")
-        assert crc._is_home(os.path.expanduser("~"))
+            assert risk_reading._root_reach(word) == risk_reading._root_reach_by_its_path(word), word
+            assert risk_reading._is_home(word) == risk_reading._is_home_by_its_path(word), word
+        assert risk_reading._root_reach("/") == risk_reading.Reach.SYSTEM
+        assert risk_reading._root_reach("/etc") == risk_reading.Reach.SYSTEM
+        assert risk_reading._root_reach("/Users") == risk_reading.Reach.MACHINE
+        assert risk_reading._is_home("~") and risk_reading._is_home("$HOME")
+        assert risk_reading._is_home(os.path.expanduser("~"))
 
     def test_importing_the_hook_opens_no_connection_and_starts_no_process(self):
         """The clock-free half of the same promise. The hook imports its

@@ -238,8 +238,8 @@ class TestTheHolesTheReviewFound:
         "gh api repos/o/r --jq '(.total -) as $n", "gh api repos/o/r -q '.n > -1'",
     ])
     def test_words_that_are_not_gh_api_s_own_flags_are_not_read_as_them(self, segment):
-        assert crc._gh_api_only_reads(segment), segment
-        assert not crc._gh_api_mutates(segment), segment
+        assert risk_reading._gh_api_only_reads(segment), segment
+        assert not risk_reading._gh_api_mutates(segment), segment
 
     @pytest.mark.parametrize("command", [
         # 2026-10-25 whole-repository review: the shell expands a glob or a
@@ -390,7 +390,7 @@ class TestClassifyBashDestructive:
 
     @pytest.mark.parametrize("command", ["diskutil list", "diskutil info disk2", "helm list"])
     def test_the_reads_beside_those_spellings_name_no_effect(self, command):
-        assert crc._ontology_risk(command) is None, command
+        assert risk_reading._ontology_risk(command) is None, command
 
     @pytest.mark.parametrize("command", [
         # 2026-10-25 whole-repository review: the home folder by its
@@ -806,21 +806,21 @@ class TestClassifyDispatch:
         deploy quietly becoming CRITICAL. The finding this holds was found
         by exactly one missing example — an underscored server."""
         shapes = ("github", "a_b", "a_b_c", "x-y")
-        for word, effect in crc.EFFECT_WORDS.items():
+        for word, effect in risk_reading.EFFECT_WORDS.items():
             if "-" in word:
                 continue                  # split apart before lookup; not an MCP verb shape
-            expected = max(min(crc.derive_risk(effect, crc.Reach.SHARED), Risk.HIGH),
+            expected = max(min(risk_reading.derive_risk(effect, risk_reading.Reach.SHARED), Risk.HIGH),
                            Risk.MEDIUM)
             for server in shapes:
                 tool = "mcp__%s__%s_something" % (server, word)
                 got = crc.classify({"tool_name": tool, "tool_input": {}})["risk"]
                 assert got == expected, (tool, got, expected)
-        for word in crc.MCP_MUTATE_WORDS | crc.MCP_EXECUTE_WORDS:
+        for word in risk_reading.MCP_MUTATE_WORDS | risk_reading.MCP_EXECUTE_WORDS:
             for server in shapes:
                 tool = "mcp__%s__%s_something" % (server, word)
                 got = crc.classify({"tool_name": tool, "tool_input": {}})["risk"]
                 assert got == Risk.HIGH, (tool, got)
-        for word in crc.SECRET_WORDS:
+        for word in risk_reading.SECRET_WORDS:
             if "-" in word:
                 continue
             tool = "mcp__x__get_%s" % word
@@ -831,7 +831,7 @@ class TestClassifyDispatch:
         """The cap is for servers the classifier cannot place. One it can —
         a row in TOOL_REACH, the same table binaries use — gets the tier
         the ontology says."""
-        monkeypatch.setitem(crc.TOOL_REACH, "wp", crc.Reach.PUBLIC)
+        monkeypatch.setitem(risk_reading.TOOL_REACH, "wp", risk_reading.Reach.PUBLIC)
         got = crc.classify({"tool_name": "mcp__wp__publish_post", "tool_input": {}})
         assert got["risk"] == Risk.CRITICAL
 
@@ -981,7 +981,7 @@ class TestTheEffectOntology:
     wrong before it existed.
     """
 
-    E, RE, U = crc.Effect, crc.Reach, crc.Undo
+    E, RE, U = risk_reading.Effect, risk_reading.Reach, risk_reading.Undo
 
     # --- the guardrails, over the whole table rather than per example -----
 
@@ -992,7 +992,7 @@ class TestTheEffectOntology:
             for reach in self.RE:
                 for undo in self.U:
                     for secret in (False, True):
-                        tier = crc.derive_risk(effect, reach, undo, secret=secret)
+                        tier = risk_reading.derive_risk(effect, reach, undo, secret=secret)
                         where = (effect.name, reach.name, undo.name, secret)
                         if secret:                                    # G4
                             assert tier >= crc.Risk.HIGH, where
@@ -1010,8 +1010,8 @@ class TestTheEffectOntology:
     def test_observing_is_safe_unless_the_resource_is_a_credential(self):
         """Looking is what an agent does all day; looking at a secret is not."""
         for reach in self.RE:
-            assert crc.derive_risk(self.E.OBSERVE, reach) == crc.Risk.SAFE
-            assert crc.derive_risk(self.E.OBSERVE, reach, secret=True) >= crc.Risk.HIGH
+            assert risk_reading.derive_risk(self.E.OBSERVE, reach) == crc.Risk.SAFE
+            assert risk_reading.derive_risk(self.E.OBSERVE, reach, secret=True) >= crc.Risk.HIGH
 
     def test_a_command_naming_no_effect_yields_no_opinion(self):
         """G5: absence of a fact is not a licence. The ontology returns None
@@ -1019,7 +1019,7 @@ class TestTheEffectOntology:
         for command in ("ls -la", "git status", "docker ps", "kubectl get pods",
                         "gh pr view 123", "defaults read com.apple.dock",
                         "sort -d notes.txt", "docker logs web"):
-            assert crc._ontology_risk(command) is None, command
+            assert risk_reading._ontology_risk(command) is None, command
 
     def test_it_can_only_raise(self):
         """Wired ahead of every recognition table, and bump() takes the
@@ -1028,7 +1028,7 @@ class TestTheEffectOntology:
         for command in ("flyctl apps destroy myapp --yes", "terraform destroy",
                         "kubectl delete namespace production", "ls -la",
                         "rm -rf build/", "git status"):
-            named = crc._ontology_risk(command)
+            named = risk_reading._ontology_risk(command)
             shipped, _ = crc.classify_bash(command)
             assert shipped >= (named[1] if named else crc.Risk.SAFE), command
 
@@ -1054,7 +1054,7 @@ class TestTheEffectOntology:
         "aws s3 ls", "aws ec2 describe-instances",
     ])
     def test_a_hyphenated_name_is_not_a_verb(self, command):
-        assert crc._ontology_risk(command) is None, command
+        assert risk_reading._ontology_risk(command) is None, command
 
     @pytest.mark.parametrize("command", [
         'sh -c "rm -rf /"', "bash -c 'rm -rf ~'", 'eval "rm -rf ~"',
@@ -1103,8 +1103,8 @@ class TestTheEffectOntology:
         among a tool's read verbs makes everything under it read-only, which
         is how `gh auth logout` read SAFE. Held over the tables, not over
         examples, so the next group added in the wrong place fails here."""
-        for (tool, group) in crc.SUBCOMMAND_SECOND_LEVEL:
-            verbs = crc.VERB_TOOLS_READ_ONLY.get(tool, frozenset())
+        for (tool, group) in risk_reading.SUBCOMMAND_SECOND_LEVEL:
+            verbs = risk_reading.VERB_TOOLS_READ_ONLY.get(tool, frozenset())
             assert group not in verbs, "%s %s is a group, not a verb" % (tool, group)
 
     @pytest.mark.parametrize("command", [
@@ -1211,7 +1211,7 @@ class TestTheEffectOntology:
         """The paths SECRET_PATH did not name, each holding a live token."""
         for path in ("~/.kube/config", "~/.npmrc", "~/.pypirc",
                      "~/.docker/config.json", "~/.config/gh/hosts.yml"):
-            assert crc.SECRET_PATH.search(path), path
+            assert risk_reading.SECRET_PATH.search(path), path
 
 
 class TestSafeIsSound:
@@ -1366,20 +1366,20 @@ class TestSafeIsSound:
         assert risk == crc.Risk.MEDIUM, (command, risk.name, rules)
 
     def test_no_safe_command_survives_a_file_redirect(self):
-        for command in sorted(crc.READ_ONLY_COMMANDS):
+        for command in sorted(risk_reading.READ_ONLY_COMMANDS):
             for redirect in ("> f", "1> f", "2> f", ">> f", "&> f"):
                 line = "%s x %s" % (command, redirect)
                 assert crc.classify_bash(line)[0] >= crc.Risk.MEDIUM, line
 
     def test_no_safe_command_survives_a_program_choosing_prefix(self):
-        for command in sorted(crc.READ_ONLY_COMMANDS):
+        for command in sorted(risk_reading.READ_ONLY_COMMANDS):
             for prefix in ("PATH=/tmp:$PATH", "DYLD_INSERT_LIBRARIES=x",
                            "LD_PRELOAD=x.so", "BASH_ENV=x", "PAGER=x"):
                 line = "%s %s x" % (prefix, command)
                 assert crc.classify_bash(line)[0] >= crc.Risk.MEDIUM, line
 
     def test_no_read_only_git_subcommand_survives_a_program_choosing_option(self):
-        for sub in sorted(crc.GIT_READ_ONLY):
+        for sub in sorted(risk_reading.GIT_READ_ONLY):
             for option in ("-c core.pager=x", "--exec-path=/x",
                            "-c core.fsmonitor=x", "-c core.sshCommand=x"):
                 line = "git %s %s" % (option, sub)
@@ -1708,14 +1708,14 @@ class TestWordsMeanTheSameForEveryTool:
         "update users to set x",
     ])
     def test_prose_with_update_and_set_is_not_sql(self, text):
-        assert not crc.SQL_MUTATION.search(text)
+        assert not risk_reading.SQL_MUTATION.search(text)
 
     @pytest.mark.parametrize("text", [
         "UPDATE users u SET a=1", "UPDATE users AS u SET a=1",
         "UPDATE ONLY users x SET a=1", "UPDATE users SET a=1",
     ])
     def test_an_aliased_update_is_still_sql(self, text):
-        assert crc.SQL_MUTATION.search(text)
+        assert risk_reading.SQL_MUTATION.search(text)
 
     @pytest.mark.parametrize("command", [
         "echo x >> ~/.Trash/../.zshrc",
@@ -1756,15 +1756,15 @@ class TestWordsMeanTheSameForEveryTool:
 
     def test_git_words_belong_to_git(self):
         for word in ("set-url", "set-head", "set-branches"):
-            assert word not in crc.EFFECT_WORDS, word
-            assert word in crc.TOOL_EFFECT_WORDS["git"], word
+            assert word not in risk_reading.EFFECT_WORDS, word
+            assert word in risk_reading.TOOL_EFFECT_WORDS["git"], word
 
     def test_a_tools_words_only_ever_raise(self):
         """A tool's own entry may sharpen a shared word, never soften it."""
-        for tool, words in crc.TOOL_EFFECT_WORDS.items():
+        for tool, words in risk_reading.TOOL_EFFECT_WORDS.items():
             for word, meaning in words.items():
                 effect = meaning[0] if isinstance(meaning, tuple) else meaning
-                shared = crc.EFFECT_WORDS.get(word)
+                shared = risk_reading.EFFECT_WORDS.get(word)
                 assert shared is None or effect >= shared, (tool, word)
 
 
@@ -2372,20 +2372,20 @@ class TestReview20261121Classifier:
         assert result["risk"] >= Risk.MEDIUM, result
 
     def test_a_number_for_a_command_still_makes_a_card(self):
-        card = crc.wrist_card("Bash", crc._command_as_text({"command": 5}), Risk.MEDIUM)
+        card = crc.wrist_card("Bash", risk_reading._command_as_text({"command": 5}), Risk.MEDIUM)
         assert card
 
     @pytest.mark.parametrize("word, read", [
         ("curl ", crc.classify_bash), ("wget ", crc.classify_bash), ("sh ", crc.classify_bash),
         ("curl -x ", crc.classify_bash), ("bash -c x ", crc.classify_bash),
-        ("curl -x ", crc.classify_powershell), ("iex ", crc.classify_powershell),
+        ("curl -x ", risk_reading.classify_powershell), ("iex ", risk_reading.classify_powershell),
     ], ids=["curl", "wget", "sh", "curl-x", "bash-c", "ps-curl-x", "ps-iex"])
     def test_a_long_line_of_one_word_is_read_in_linear_time(self, word, read):
         # Measured as growth, in the process's own time, as the git test
         # above is: a single bound once passed a pattern that doubled.
         def cost(repeats):
             command = word * repeats
-            crc._read_words.cache_clear()      # each reading does its own work
+            risk_reading._read_words.cache_clear()      # each reading does its own work
             began = time.process_time()
             read(command)
             return time.process_time() - began
@@ -2646,10 +2646,10 @@ class TestReview20261122Classifier:
     @pytest.mark.parametrize("unit,read", [
         ("UPDATE a JOIN ", lambda text: crc.classify_bash('psql -c "%s"' % text)),
         # A database connector's statement (`_statement_risk`).
-        ("SELECT 1 UNION ", lambda text: crc._statement_risk(text)),
+        ("SELECT 1 UNION ", lambda text: risk_reading._statement_risk(text)),
         # Blanks: 20,000 of them held the hook for 25 seconds (2026-12-31 review).
         ("    ", lambda text: crc.classify_bash('psql -c "%s"' % text)),
-        ("    ", lambda text: crc._statement_risk(text + "x")),
+        ("    ", lambda text: risk_reading._statement_risk(text + "x")),
     ])
     def test_a_long_statement_is_read_in_time_proportional_to_it(self, unit, read):
         # `[^;]*?` after every match grew with the square of the text: 1.8 s
@@ -2684,13 +2684,13 @@ class TestReview20261122Classifier:
             assert crc.classify_bash(command)[0] == tier, command
 
     def test_the_one_pass_sql_readers_still_find_their_writes(self):
-        assert crc.SQL_MUTATION.search("UPDATE t JOIN u ON t.a = u.a SET t.b = 1")
-        assert crc.SQL_MUTATION.search("update t set a = 1")
-        assert not crc.SQL_MUTATION.search("UPDATE t JOIN u ON t.a = u.a; SET x = 1")
-        assert not crc.SQL_MUTATION.search("select 1")
-        assert crc._select_writes("SELECT a INTO newtab FROM t")
-        assert not crc._select_writes("SELECT a FROM t; INTO x")
-        assert not crc._select_writes("SELECT a INTO @v FROM t")
+        assert risk_reading.SQL_MUTATION.search("UPDATE t JOIN u ON t.a = u.a SET t.b = 1")
+        assert risk_reading.SQL_MUTATION.search("update t set a = 1")
+        assert not risk_reading.SQL_MUTATION.search("UPDATE t JOIN u ON t.a = u.a; SET x = 1")
+        assert not risk_reading.SQL_MUTATION.search("select 1")
+        assert risk_reading._select_writes("SELECT a INTO newtab FROM t")
+        assert not risk_reading._select_writes("SELECT a FROM t; INTO x")
+        assert not risk_reading._select_writes("SELECT a INTO @v FROM t")
 
 
 class TestWholeRepoReview20261202Classifier:
@@ -2923,8 +2923,8 @@ class TestReview20261203HighUnderRatings:
     def test_a_quote_inside_the_other_kind_reads_no_milder_than_stripping_did(self):
         # `"'/'"` is `'/'` to the shell; stripping the ends read it as `/`,
         # and the reading that replaced it must not be milder.
-        assert crc._unquoted("\"'/'\"") == "/"
-        assert crc._unquoted('"$HOME"/') == "$HOME/"
+        assert risk_reading._unquoted("\"'/'\"") == "/"
+        assert risk_reading._unquoted('"$HOME"/') == "$HOME/"
 
     # 3. The shell removes quoting from the whole word: `"$HOME"/` is the
     # home folder, its quotes closed before the slash.
@@ -2987,10 +2987,10 @@ class TestReview20261203HighUnderRatings:
         assert risk == tier, (command, risk, rules)
 
     def test_timeout_skips_its_duration_and_nothing_after_it(self):
-        assert crc._unwrapped("timeout 5 7z x a.7z") == "7z x a.7z"
-        assert crc._unwrapped("timeout -s KILL 5s rm x") == "rm x"
-        assert crc._unwrapped("sudo -n rm -rf /") == "rm -rf /"
-        assert crc._unwrapped("sudo -u bob -n ls") == "ls"
+        assert risk_reading._unwrapped("timeout 5 7z x a.7z") == "7z x a.7z"
+        assert risk_reading._unwrapped("timeout -s KILL 5s rm x") == "rm x"
+        assert risk_reading._unwrapped("sudo -n rm -rf /") == "rm -rf /"
+        assert risk_reading._unwrapped("sudo -u bob -n ls") == "ls"
 
 
 class TestReview20261203MediumUnderRatings:
@@ -3099,7 +3099,7 @@ class TestReview20261203MediumUnderRatings:
         "kubectl port-forward svc/x 8080:80", "docker run -v a:b img",
     ])
     def test_a_colon_word_that_names_no_effect_keeps_its_tier(self, command):
-        assert crc._ontology_risk(command) is None, (command, crc._ontology_risk(command))
+        assert risk_reading._ontology_risk(command) is None, (command, risk_reading._ontology_risk(command))
         assert crc.classify_bash(command)[0] <= Risk.MEDIUM, crc.classify_bash(command)
 
     # 9. Cloud commands that print a credential.
@@ -3220,7 +3220,7 @@ class TestReview20261203MediumUnderRatings:
         ("${a:-{b,c}}", None), ("{}", None), ("{one}", None), ("{1..x}", None),
     ])
     def test_braces_written_out_as_the_shell_writes_them(self, word, written):
-        assert crc._braces_written_out(word) == written
+        assert risk_reading._braces_written_out(word) == written
 
     @pytest.mark.parametrize("command", [
         "rm -rf {a,b}", "git push --force {a,b}", "cat ~/.ssh/{id_rsa,x}", "ls {a,b}",
@@ -3229,7 +3229,7 @@ class TestReview20261203MediumUnderRatings:
     def test_the_brace_reading_only_ever_raises(self, command, monkeypatch):
         """Read beside the line as written, never instead of it."""
         with_braces = crc.classify_bash(command)[0]
-        monkeypatch.setattr(crc, "_braces_written_out", lambda segment, mask=None: None)
+        monkeypatch.setattr(risk_reading, "_braces_written_out", lambda segment, mask=None: None)
         assert with_braces >= crc.classify_bash(command)[0], command
 
     # Found by comparing tiers on real commands (2026-12-04): text that is
@@ -3305,7 +3305,7 @@ class TestWrapperNeverLowers:
         "bash -c 'unclosed",
     ])
     def test_only_a_shell_with_c_and_a_script_is_read_whole(self, command):
-        assert crc._shell_c_script(command) is None
+        assert risk_reading._shell_c_script(command) is None
 class TestTheUntestedCornersOfTheClassifier:
     """Branches of the decision code that no test reached, found by
     measuring the suite (2026-12-17). Each holds a tier the classifier
@@ -3339,7 +3339,7 @@ class TestTheUntestedCornersOfTheClassifier:
         assert risk == crc.Risk.CRITICAL and "cmd-substitution-unread" in rules, rules
 
     def test_substitutions_nested_past_any_honest_command_are_critical(self):
-        depth = crc._SUBSTITUTION_DEPTH + 2
+        depth = risk_reading._SUBSTITUTION_DEPTH + 2
         risk, rules = self._tier("echo " + "$(" * depth + "ls" + ")" * depth)
         assert risk == crc.Risk.CRITICAL, rules
         assert any(rule.endswith("cmd-substitution-unread") for rule in rules), rules
@@ -3653,7 +3653,7 @@ class TestRiskMarksThatSaidTooLittle1930:
         # The process's own time: by the wall clock, another program on a
         # busy Mac failed this (2026-12-23).
         start = time.process_time()
-        crc.classify_powershell(piece * 2000)
+        risk_reading.classify_powershell(piece * 2000)
         crc.classify_bash(piece * 2000)
         assert time.process_time() - start < 20, piece
 
@@ -3717,7 +3717,7 @@ class TestRiskMarksThatSaidTooLittle1222:
         # The process's own time: by the wall clock, another program on a
         # busy Mac failed this (2026-12-23).
         start = time.process_time()
-        crc.classify_powershell(piece * 2000)
+        risk_reading.classify_powershell(piece * 2000)
         crc.classify_bash(piece * 2000)
         assert time.process_time() - start < 20, piece
 
@@ -3740,7 +3740,7 @@ class TestCodexOnWindowsRunsPowerShell:
         "git status", "Set-Content -LiteralPath 'C:\\Users\\me\\a b.txt' -Value ok"])
     def test_the_wrapped_script_is_marked_as_powershell_marks_it(self, wrapper, script):
         risk, _ = crc.classify_bash(self.wrapped(wrapper, script))
-        assert risk >= crc.classify_powershell(script)[0]
+        assert risk >= risk_reading.classify_powershell(script)[0]
 
     def test_deleting_the_home_folder_is_critical_quoted_or_not(self):
         for command in (self.wrapped(self.WRAPPERS[0], "Remove-Item -Recurse -Force $HOME"),
@@ -3756,6 +3756,34 @@ class TestCodexOnWindowsRunsPowerShell:
 
     def test_wrappers_inside_wrappers_end(self):
         crc.classify_bash("pwsh -c " * 3000 + "ls")
+
+    @pytest.mark.parametrize("piece", ["pwsh -c ", "<<A "])
+    def test_four_times_the_line_takes_about_four_times_as_long(self, piece):
+        """It took ten times as long and more: 4,000 of the first held the hook for
+        24 s, of the second 3.4 s (2027-01-01 review). Compared with itself,
+        so a slow computer does not fail it; the better of two each, so
+        a busy one does not either."""
+        def spent(count):
+            best = 99.0
+            for _ in range(2):
+                start = time.process_time()
+                crc.classify_bash(piece * count + "ls")
+                best = min(best, time.process_time() - start)
+            return best
+        # Windows counts processor time in steps of 1/64 s, so a short run can
+        # read 0.0 there: nothing is compared with less than one step.
+        assert spent(2000) < 7 * max(spent(500), 1 / 64), piece
+
+    @pytest.mark.parametrize("command,found", [
+        ("pwsh -enc QUJDREVGRw==", True),
+        ("ls; pwsh -NoProfile -e 'QUJDREVGRw=='", True),
+        ("powershell.exe -c pwsh -EncodedCommand QUJDREVGRw==", True),
+        ("pwsh -c ls; echo -enc QUJDREVGRw==", False),
+        ("pwshx -enc QUJDREVGRw==", False),
+    ])
+    def test_a_script_in_base64_is_found_after_the_first_powershell(self, command, found):
+        rule = [pattern for name, pattern, _tier in risk_reading._PS_RULES if name == "encoded-command"]
+        assert bool(rule[0].search(command)) is found
 
 
 class TestRiskMarksThatSaidTooLittle1225:
@@ -3866,8 +3894,8 @@ class TestRiskMarksThatSaidTooLittle1225:
         assert risk <= crc.Risk.MEDIUM, rules
 
     def test_powershell_formatting_a_disk_is_critical(self):
-        assert crc.classify_powershell("format D:")[0] == crc.Risk.CRITICAL
-        assert crc.classify_powershell("Get-Process | Format-Table")[0] < crc.Risk.HIGH
+        assert risk_reading.classify_powershell("format D:")[0] == crc.Risk.CRITICAL
+        assert risk_reading.classify_powershell("Get-Process | Format-Table")[0] < crc.Risk.HIGH
 
     @pytest.mark.parametrize("command", [
         "G() { env -u GH_TOKEN gh api x; }", "( { env -u GH_TOKEN gh api x; } )"])

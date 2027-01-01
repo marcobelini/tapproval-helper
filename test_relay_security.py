@@ -2400,6 +2400,20 @@ class TestTheSharedWireModule:
         assert done.stdout.strip() == "", "no decision may be printed"
         assert "tapproval_wire" in done.stderr
 
+    def test_a_hook_without_the_risk_reading_leaves_it_with_the_person_too(self, tmp_path):
+        """Everything but risk_reading.py is there, as in a copy cut short."""
+        import shutil
+        here = os.path.dirname(os.path.abspath(crc.__file__))
+        for name in ("ClaudeRiskClassifier.py", "tapproval_wire.py", "tapproval_host.py"):
+            shutil.copy(os.path.join(here, name), tmp_path / name)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_RISK_")}
+        env.update(PYTHONPATH="", HOME=str(tmp_path))
+        done = subprocess.run([sys.executable, str(tmp_path / "ClaudeRiskClassifier.py")],
+                              input='{"tool_name": "Bash", "tool_input": {"command": "ls"}}',
+                              capture_output=True, text=True, env=env, timeout=30, cwd=str(tmp_path))
+        assert done.returncode != 0 and "risk_reading" in done.stderr
+        assert done.stdout.strip() == "", "no decision may be printed"
+
     def test_the_enrolment_seal_is_the_shared_one_and_bound_to_its_request(self):
         """One sealing primitive (2026-10-25 review): the issued key crosses
         under seal_body's ChaCha20, keyed from the bootstrap and bound to the
@@ -2574,6 +2588,39 @@ class TestASignedOutMacSaysSo:
         """None, never False: this must not become a reason a send fails."""
         assert watch_relay.signed_in(runner=self._answer(code, out)) is None
         assert "signin" not in [c["key"] for c in watch_relay.conditions()]
+
+    @pytest.mark.parametrize("out,own", [
+        ('{"loggedIn": true, "authMethod": "claude.ai"}', True),
+        ('{"loggedIn": true, "authMethod": "oauth_token"}', False),
+        ('{"loggedIn": false, "authMethod": "none"}', False),
+        ("not json", None), ('{"loggedIn": "yes"}', None),
+    ])
+    def test_the_own_login_is_asked_for_without_the_limited_pass(self, monkeypatch, out, own):
+        """`claude auth status` answers for the pass when there is one, and
+        says nothing of the login Remote Control needs (2027-01-01)."""
+        import subprocess as sp
+        monkeypatch.setenv(watch_relay.LIMITED_PASS, "synthetic")
+        monkeypatch.setenv("KEPT", "1")
+        envs = []
+        def run(cmd, **kw):
+            envs.append(kw.get("env"))
+            first = '{"loggedIn": true, "authMethod": "oauth_token"}'
+            return sp.CompletedProcess(cmd, 0, out if kw.get("env") else first, "")
+        monkeypatch.setattr(watch_relay.subprocess, "run", run)
+        assert watch_relay.signed_in() is True
+        assert watch_relay._SIGNIN["own"] is own
+        assert len(envs) == 2 and watch_relay.LIMITED_PASS not in envs[1]
+        assert envs[1]["KEPT"] == "1"
+
+    def test_with_no_limited_pass_one_question_is_enough(self):
+        calls = []
+        def once():
+            import subprocess as sp
+            calls.append(1)
+            return sp.CompletedProcess(
+                ["claude"], 0, '{"loggedIn": true, "authMethod": "claude.ai"}', "")
+        assert watch_relay.signed_in(runner=once) is True
+        assert watch_relay._SIGNIN["own"] is True and len(calls) == 1
 
     def test_an_unreadable_answer_is_cached_too(self):
         """Left uncached, every /health started `claude auth status` again."""

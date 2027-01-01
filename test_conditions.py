@@ -815,7 +815,7 @@ class TestTheReportingItselfIsChecked:
     # exercised by a test that fires them, not merely declared.
     VOCABULARY = {"bonjour", "bridge", "bridge_install", "bridge_saves", "claude", "codex", "codex_sync", "codex_sessions", "codex_shared_service", "crash",
                   "dashboard", "helper", "icloud_off", "interaction_reports", "login_item_off", "no_tls", "outdated", "pairing",
-                  "port", "signin", "signin_codex", "signin_expiring", "stuck", "tunnel",
+                  "phone_login", "port", "signin", "signin_codex", "signin_expiring", "stuck", "tunnel",
                   "unsigned", "unverifiable", "update"}
 
     # A trouble the wrist shows and cannot fix, each with its reason. Any
@@ -823,7 +823,8 @@ class TestTheReportingItselfIsChecked:
     # same for Claude Code and Codex).
     NO_REPAIR = {
         "signin": "Sign in is its button", "signin_codex": "Sign in is its button",
-        "signin_expiring": "a notice, days ahead", "codex": "Codex asks for trust only on the computer",
+        "signin_expiring": "a notice, days ahead",
+        "phone_login": "a normal sign-in happens at the computer", "codex": "Codex asks for trust only on the computer",
         "bonjour": "the relay tries again by itself", "port": "another program holds the port",
         "no_tls": "openssl is missing there", "crash": "over once it happened",
         "pairing": "a click on the computer is the safeguard",
@@ -2024,7 +2025,7 @@ class TestIssue402:
         project.mkdir()
         elsewhere.mkdir()
         # The system's temp folder is scratch, which is another rule.
-        monkeypatch.setattr(crc, "TEMP_ROOT", re.compile(r"(?!)"))
+        monkeypatch.setattr(risk_reading, "TEMP_ROOT", re.compile(r"(?!)"))
         event = {"tool_name": "apply_patch", "cwd": str(project), "tool_input": {
             "command": self.PATCH.replace("src/a.py", path)}}
         for folder in (project, elsewhere):
