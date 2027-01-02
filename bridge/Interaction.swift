@@ -178,6 +178,15 @@ struct InteractionForm: Codable, Hashable {
             && (context.map { (1...4000).contains($0.unicodeScalars.count) } ?? true)
     }
 
+    /// The form's only field, when it is a plain choice that needs an
+    /// answer and nothing else has to be read first. Everything else,
+    /// a tool's own context above all, keeps the longer form and its review.
+    var oneChoice: InteractionField? {
+        guard isSupported, context == nil, fields.count == 1, let field = fields.first, field.required,
+              field.kind == "single" || (field.kind == "multi" && (field.minItems ?? 0) > 0) else { return nil }
+        return field
+    }
+
     private static func formUnits(_ data: Data) -> Int {
         // Match the helper's JSON framing plus 32 units per numeric value.
         // This consumes JSONEncoder output, not unvalidated source text.
@@ -284,6 +293,54 @@ struct InteractionDraft: Equatable {
     }
 
     var isEmpty: Bool { values.isEmpty && text.values.allSatisfy(\.isEmpty) }
+
+    /// Is this one of the answers picked for the field?
+    func picked(_ choice: String, in field: InteractionField) -> Bool {
+        switch values[field.id] {
+        case .text(let value): value == choice
+        case .list(let chosen): chosen.contains(choice)
+        default: false
+        }
+    }
+
+    /// A tap on an answer: in a multiple choice it goes on or off; in any
+    /// other it takes the place of what was there, typed words included.
+    mutating func pick(_ choice: String, in field: InteractionField) {
+        if field.kind == "multi" {
+            var chosen: [String] = []
+            if case .list(let existing) = values[field.id] { chosen = existing }
+            if chosen.contains(choice) { chosen.removeAll { $0 == choice } } else { chosen.append(choice) }
+            values[field.id] = .list(chosen)
+        } else {
+            values[field.id] = .text(choice)
+            text.removeValue(forKey: field.id)
+        }
+    }
+
+    /// Words of the wearer's own for a choice: in a multiple choice beside
+    /// the picked ones, otherwise in their place. None left is no answer.
+    mutating func write(_ words: String, in field: InteractionField) {
+        text[field.id] = words
+        if field.kind == "multi" {
+            var chosen: [String] = []
+            if case .list(let existing) = values[field.id] { chosen = existing.filter { field.choices.contains($0) } }
+            if !words.isEmpty && !chosen.contains(words) { chosen.append(words) }
+            values[field.id] = .list(chosen)
+        } else {
+            values[field.id] = words.isEmpty ? nil : .text(words)
+        }
+    }
+
+    func hasWords(in field: InteractionField) -> Bool { !(text[field.id] ?? "").isEmpty }
+
+    /// A choice's whole answer, one line each.
+    func words(in field: InteractionField) -> String {
+        switch values[field.id] {
+        case .text(let value): value
+        case .list(let chosen): chosen.joined(separator: "\n")
+        default: ""
+        }
+    }
 
     /// Bound raw and parsed input together, while retaining unfinished or
     /// invalid values for correction. Never keep a truncated partial draft.
@@ -482,6 +539,18 @@ struct InteractionField: Codable, Hashable, Identifiable {
         return maximum.map(InteractionNumber.floating)
     }
     var choices: [String] { options ?? [] }
+    /// The helper puts a question's short heading on a line above it. Both
+    /// agents keep that heading to a word or two; a longer first line is
+    /// part of the question, and stays in it.
+    var topic: String? {
+        guard let end = label.firstIndex(of: "\n"), label[..<end].count <= 24,
+              !label[end...].allSatisfy(\.isWhitespace), label.startIndex < end else { return nil }
+        return String(label[..<end])
+    }
+    var question: String {
+        guard topic != nil, let end = label.firstIndex(of: "\n") else { return label }
+        return String(label[label.index(after: end)...])
+    }
     var isSupported: Bool {
         guard !unknownFields, !id.isEmpty, id.unicodeScalars.count <= 256,
               !label.isEmpty, label.unicodeScalars.count <= 2000,

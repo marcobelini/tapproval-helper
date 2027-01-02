@@ -9,6 +9,38 @@ from tests_common import *
 import test_codex_in_helper as _codex_tests  # its fixtures, not collected twice
 
 
+def _thread_poll_clock(monkeypatch, arrive_on, write):
+    """Advance only the relay's wait clock and write during a chosen poll.
+
+    HTTP, transcript reads and the wait loops stay real. A Timer's late
+    start on a busy host must not look like a slow reply; count the polls
+    instead, including one whose transcript arrives after two seconds.
+    Never patch the shared time module: urllib and the server keep real
+    deadlines, and no writer thread can outlive the test.
+    """
+    class Clock:
+        def __init__(self):
+            self.now = time.monotonic()
+            self.sleeps = []
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, seconds):
+            assert seconds > 0, "the relay must pause between looks"
+            self.sleeps.append(seconds)
+            self.now += seconds
+            if len(self.sleeps) == arrive_on:
+                write()
+
+    clock = Clock()
+    monkeypatch.setattr(watch_relay, "time", clock)
+    return clock
+
+
 class TestRelayBonjour:
     def test_without_the_systems_tool_the_relay_announces_itself(self, monkeypatch):
         """Windows has neither dns-sd nor avahi-publish, and Ubuntu's desktop
@@ -1879,8 +1911,9 @@ class TestRelayRoutes:
         status, body = self._call(base + "/thread?id=dddd4444", token=auth.bootstrap)
         assert (body["state"], body["state_reason"]) == ("asking", "card")
 
+    @pytest.mark.parametrize("arrive_on", [2, 12], ids=["early-line", "late-line"])
     def test_a_watch_that_catches_up_is_answered_the_moment_a_line_lands(
-            self, relay, monkeypatch, tmp_path):
+            self, relay, monkeypatch, tmp_path, arrive_on):
         """2026-10-22: the watch asked every 2.5 s, so an answer waited on
         the wrist for up to that long. A held question is answered when the
         line is written."""
@@ -1895,25 +1928,16 @@ class TestRelayRoutes:
         assert status == 200 and first["reset"] is True
         assert [t["text"] for t in first["turns"]] == ["Hi"]
 
-        written_at = []
-
         def answer():
             with open(transcript, "a") as handle:
                 handle.write(json.dumps({"message": {"role": "assistant", "content": [
                     {"type": "text", "text": "Hello"}]}, "timestamp": "2"}) + "\n")
-            written_at.append(time.monotonic())
-        threading.Timer(0.5, answer).start()
-        started = time.monotonic()
+        clock = _thread_poll_clock(monkeypatch, arrive_on, answer)
         status, news = self._call(base + "/thread?id=eeee5555&after=%d&wait=10"
                                   % first["mark"], token=auth.bootstrap)
-        took = time.monotonic() - started
         assert status == 200 and [t["text"] for t in news["turns"]] == ["Hello"]
         assert news["reset"] is False and news["mark"] == os.path.getsize(transcript)
-        assert 0.4 < took < 2.0, {
-            "request_seconds": took,
-            "writer_seconds": written_at[0] - started if written_at else None,
-            "after_write_seconds": time.monotonic() - written_at[0] if written_at else None,
-        }
+        assert clock.sleeps == [0.25] * arrive_on, "answer on the first look after the line"
 
     def test_a_chat_that_is_nowhere_is_held_for_its_wait(
             self, relay, monkeypatch, tmp_path):
@@ -1936,8 +1960,9 @@ class TestRelayRoutes:
         self._call(base + "/thread?id=0a0a0a0a&wait=1", token=auth.bootstrap)
         assert time.monotonic() - started < 0.8
 
+    @pytest.mark.parametrize("arrive_on", [2, 12], ids=["early-thread", "late-thread"])
     def test_a_thread_that_appears_during_the_wait_is_answered_at_once(
-            self, relay, monkeypatch, tmp_path):
+            self, relay, monkeypatch, tmp_path, arrive_on):
         """A session just started from the wrist has no transcript for a
         moment; the held question is answered as soon as it has one."""
         base, _, auth = relay
@@ -1952,18 +1977,13 @@ class TestRelayRoutes:
         def appear():
             transcript.write_text(json.dumps({"message": {"role": "user", "content": "Hi"},
                                               "timestamp": "1"}) + "\n")
-        timer = threading.Timer(0.3, appear)
-        timer.start()
-        try:
-            started = time.monotonic()
-            status, body = self._call(base + "/thread?id=0b0b0b0b&after=0&wait=10",
-                                      token=auth.bootstrap)
-            took = time.monotonic() - started
-        finally:
-            timer.join()
+        clock = _thread_poll_clock(monkeypatch, arrive_on, appear)
+        status, body = self._call(base + "/thread?id=0b0b0b0b&after=0&wait=10",
+                                  token=auth.bootstrap)
         assert status == 200 and [t["text"] for t in body["turns"]] == ["Hi"]
         assert body["mark"] == os.path.getsize(transcript)
-        assert took < 2.0, took
+        assert body["reset"] is True
+        assert clock.sleeps == [0.25] * arrive_on, "answer on the first look after it appears"
 
     def test_a_watch_before_catching_up_is_answered_as_it_always_was(
             self, relay, monkeypatch, tmp_path):

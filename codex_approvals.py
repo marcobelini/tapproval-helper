@@ -1122,6 +1122,7 @@ class ApprovalSync:
     HISTORY_PAGE_ITEMS = 10     # old tool output can make even 25 items exceed the wire limit
     HISTORY_MAX_PAGES = 4096    # long chats still share one ANSWER_SECONDS deadline
     HISTORY_RETAINED_BYTES = 8 * 1024 * 1024  # only questions and reply envelopes are retained
+    HISTORY_AUDIT_SECONDS = 60  # unchanged heads cannot prove older items stayed unchanged
 
     def __init__(self, queue, connect=None, card_title=None, status=None, socket_path=None,
                  ownership_guard=None, keep_open=False, async_attempt_path=None):
@@ -1157,6 +1158,7 @@ class ApprovalSync:
         self._async_revision = {}
         self._async_recent = {}
         self._async_next = {}
+        self._async_poll_cache = {}
         self._async_refreshing = set()
         self._async_errors = set()
         self._async_echoes = {}
@@ -1305,6 +1307,7 @@ class ApprovalSync:
                 self._titles = {sid: title for sid, title in self._titles.items() if sid in loaded}
                 self._silent = {sid: kept for sid, kept in self._silent.items() if sid in loaded}
                 self._async_next = {sid: at for sid, at in self._async_next.items() if sid in loaded}
+                self._async_poll_cache = {sid: saved for sid, saved in self._async_poll_cache.items() if sid in loaded}
                 self._async_errors.intersection_update(loaded)
                 self._async_unavailable.intersection_update(loaded)
                 self._async_seen.intersection_update(loaded)
@@ -1412,6 +1415,7 @@ class ApprovalSync:
     def _drop_async(self, thread_id):
         self._async_cards = {key: value for key, value in self._async_cards.items() if key[0] != thread_id}
         self._async_next.pop(thread_id, None)
+        self._async_poll_cache.pop(thread_id, None)
         self._async_errors.discard(thread_id)
         self._async_recent.pop(thread_id, None)
         self._async_revision[thread_id] = self._async_revision.get(thread_id, 0) + 1
@@ -1423,6 +1427,11 @@ class ApprovalSync:
         blocking request, the answer can arrive in a later native turn.
         """
         cursor, seen_cursors, identities = None, set(), set()
+        with self._lock:
+            sock = self._socket
+            revision = self._async_revision.get(thread_id, 0)
+            self._async_poll_cache.pop(thread_id, None)
+        head = None
         deadline = time.monotonic() + self.ANSWER_SECONDS
         questions, replies = {}, set()
         retained = 0
@@ -1432,6 +1441,8 @@ class ApprovalSync:
                 raise ValueError("Question history took too long to verify")
             page = self._rpc("thread/items/list", {"threadId": thread_id, "limit": self.HISTORY_PAGE_ITEMS,
                              "sortDirection": "desc", "cursor": cursor, "deferImages": True}, timeout=remaining)
+            if cursor is None:
+                head = self._history_head(page)
             entries = page.get("data") if isinstance(page, dict) else None
             if not isinstance(entries, list) or len(entries) > self.HISTORY_PAGE_ITEMS:
                 raise ValueError("Question history is unavailable; check this chat on your computer.")
@@ -1467,11 +1478,41 @@ class ApprovalSync:
                     if not self._async_recent.get(thread_id, set()) <= identities:
                         raise ValueError("Question history has not caught up with the live session")
                     self._async_recent.pop(thread_id, None)
+                    if (self._socket is sock and not self._stop.is_set()
+                            and revision == self._async_revision.get(thread_id, 0)):
+                        self._async_poll_cache[thread_id] = (head, revision,
+                                                            time.monotonic() + self.HISTORY_AUDIT_SECONDS)
                 return questions, replies
             if not isinstance(cursor, str) or not 1 <= len(cursor) <= 4096 or cursor in seen_cursors:
                 raise ValueError("Question history is incomplete; check this chat on your computer.")
             seen_cursors.add(cursor)
         raise ValueError("Question history is too long to verify; check this chat on your computer.")
+
+    @staticmethod
+    def _history_head(page):
+        return hashlib.sha256(json.dumps(page, sort_keys=True, ensure_ascii=False).encode("utf-8")).digest()
+
+    def _async_poll_unchanged(self, thread_id):
+        """Skip only a background scan, never the full check before an answer.
+
+        Item IDs are not immutable snapshots. Compare the entire newest page
+        and its cursor, then periodically recheck older pages even without an
+        event. A live question/reply, disconnect or failed scan invalidates this.
+        """
+        with self._lock:
+            saved = self._async_poll_cache.get(thread_id)
+            sock = self._socket
+            if (saved is None or saved[1] != self._async_revision.get(thread_id, 0)
+                    or time.monotonic() >= saved[2] or self._async_recent.get(thread_id)):
+                return False
+        page = self._rpc("thread/items/list", {"threadId": thread_id, "limit": self.HISTORY_PAGE_ITEMS,
+                         "sortDirection": "desc", "cursor": None, "deferImages": True})
+        head = self._history_head(page)
+        with self._lock:
+            return (not self._stop.is_set() and self._socket is sock
+                    and self._async_poll_cache.get(thread_id) is saved
+                    and saved[0] == head and saved[1] == self._async_revision.get(thread_id, 0)
+                    and time.monotonic() < saved[2] and not self._async_recent.get(thread_id))
 
     def _async_echo(self, thread_id, item):
         with self._lock:
@@ -1499,8 +1540,11 @@ class ApprovalSync:
                     # These stand until answered in Codex, and an older app
                     # can neither answer nor hide one: keep them off its list.
                     self._withdraw_async(thread_id)
+                    self._async_poll_cache.pop(thread_id, None)
                     return
             try:
+                if due and self._async_poll_unchanged(thread_id):
+                    return
                 for _ in range(3):
                     with self._lock:
                         revision = self._async_revision.get(thread_id, 0)
@@ -1565,6 +1609,7 @@ class ApprovalSync:
                         if self.ownership_guard and not self.ownership_guard(thread_id):
                             raise ValueError("Question ownership is unavailable; check this chat on your computer.")
                         if not self.attach(thread_id):
+                            self._async_poll_cache.pop(thread_id, None)
                             return
                         continue  # Replies may have arrived between the scan and the subscription.
                     with self._lock:
@@ -1587,6 +1632,7 @@ class ApprovalSync:
                         return
                 raise ValueError("Question history is changing; check this chat on your computer.")
             except _RpcError as error:
+                self._async_poll_cache.pop(thread_id, None)
                 if (error.code in (-32601, -32602) and thread_id not in self._async_seen
                         and not any(identity[0] == thread_id for identity in self._async_cards)):
                     # Native background/title threads can reject history even
@@ -1606,6 +1652,7 @@ class ApprovalSync:
 
     def _async_failure(self, thread_id):
         with self._lock:
+            self._async_poll_cache.pop(thread_id, None)
             if self._stop.is_set():
                 return
             self._withdraw_async(thread_id)
@@ -2251,6 +2298,7 @@ class ApprovalSync:
             self._hook_events.clear()
             self._async_cards.clear()
             self._async_next.clear()
+            self._async_poll_cache.clear()
             self._async_errors.clear()
             self._async_unavailable.clear()
             self._async_seen.clear()

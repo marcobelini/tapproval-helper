@@ -241,6 +241,10 @@ class TestAsyncHistoryPaging:
         adapter._lock = threading.RLock()
         adapter._async_recent = {}
         adapter._async_echoes = {}
+        adapter._async_poll_cache = {}
+        adapter._async_revision = {}
+        adapter._socket = object()
+        adapter._stop = threading.Event()
         adapter._rpc = rpc
         return adapter
 
@@ -334,6 +338,168 @@ class TestAsyncHistoryPaging:
         with pytest.raises(ValueError, match="too long"):
             adapter._async_history("thread-1")
         assert len(calls) == 2
+
+
+class TestAsyncHistoryPolling:
+    @staticmethod
+    def pages(native, count=2000, question=None):
+        entries = [{"turnId": "old-turn", "item": {"type": "agentMessage", "id": "ordinary-%d" % index,
+                                                    "text": "Ordinary text"}}
+                   for index in range(count)]
+        if question is not None:
+            entries[-1] = {"turnId": "old-turn", "item": question}
+        native.pages = {}
+        for offset in range(0, count, 10):
+            end = offset + 10
+            native.pages[str(offset) if offset else None] = {
+                "data": entries[offset:end], "nextCursor": str(end) if end < count else None}
+        return entries
+
+    @staticmethod
+    def reads(native):
+        return sum(message.get("method") == "thread/items/list" for message in native.sent)
+
+    @staticmethod
+    def poll(adapter):
+        adapter._async_next.clear()
+        adapter._refresh_async("thread-1", due=True)
+
+    def test_idle_long_chat_poll_reads_one_page_but_explicit_refresh_reads_every_page(self, async_sync):
+        adapter, native, _cards, _receipts = async_sync
+        adapter.ANSWER_SECONDS = 3  # production budget for this 200-page fixture
+        self.pages(native)
+        adapter._refresh_async("thread-1")
+        assert self.reads(native) == 200
+        for _ in range(5):
+            self.poll(adapter)
+        assert self.reads(native) == 205
+        adapter._refresh_async("thread-1")
+        assert self.reads(native) == 405
+
+    def test_unchanged_polls_do_not_extend_full_audit_deadline(self, async_sync):
+        adapter, native, _cards, _receipts = async_sync
+        self.pages(native, count=20)
+        adapter._refresh_async("thread-1")
+        before = adapter._async_poll_cache["thread-1"]
+        self.poll(adapter)
+        assert adapter._async_poll_cache["thread-1"] is before
+        adapter._async_poll_cache["thread-1"] = (before[0], before[1], time.monotonic() - 1)
+        self.poll(adapter)
+        assert self.reads(native) == 5  # two full walks and one head check
+
+    @pytest.mark.parametrize("change", ["text", "cursor", "invalid"])
+    def test_changed_head_never_reuses_old_snapshot(self, async_sync, change):
+        adapter, native, cards, _receipts = async_sync
+        entries = self.pages(native, count=20, question=async_item())
+        adapter._refresh_async("thread-1")
+        until(lambda: bool(cards.pending()))
+        if change == "text":
+            entries[0]["item"]["text"] = "Changed under the same ID"
+        elif change == "cursor":
+            native.pages[None]["nextCursor"] = "changed-cursor"
+            native.pages["changed-cursor"] = native.pages.pop("10")
+        else:
+            native.pages[None]["data"] = None
+        self.poll(adapter)
+        assert self.reads(native) >= 4  # a head check cannot replace the full validation
+        if change == "invalid":
+            assert "thread-1" not in adapter._async_poll_cache
+            until(lambda: not cards.pending())
+            assert "thread-1" in adapter._async_errors
+        else:
+            assert self.reads(native) == 5
+            assert "thread-1" in adapter._async_poll_cache
+
+    def test_old_question_change_is_caught_by_periodic_full_audit(self, async_sync):
+        adapter, native, cards, _receipts = async_sync
+        entries = self.pages(native, count=20, question=async_item())
+        adapter._refresh_async("thread-1")
+        until(lambda: bool(cards.pending()))
+        old = cards.pending()[0]["id"]
+        # Older pages may change without a notification; IDs alone are not proof.
+        changed = async_item()
+        changed["questions"][0]["title"] = "Changed older question?"
+        entries[-1]["item"] = changed
+        saved = adapter._async_poll_cache["thread-1"]
+        adapter._async_poll_cache["thread-1"] = (saved[0], saved[1], time.monotonic() - 1)
+        self.poll(adapter)
+        until(lambda: len(cards.pending()) == 1 and cards.pending()[0]["id"] != old)
+        assert cards.pending()[0]["interaction"]["fields"][0]["label"] == "Changed older question?"
+        # Withdrawing the old card can also schedule its final reconciliation.
+        assert self.reads(native) >= 4
+
+    def test_answer_always_checks_older_pages_even_when_poll_cache_is_fresh(self, async_sync):
+        adapter, native, cards, receipts = async_sync
+        item = async_item()
+        entries = self.pages(native, count=20, question=item)
+        adapter._refresh_async("thread-1")
+        until(lambda: bool(cards.pending()))
+        text = approvals.async_question_reply(item, approvals.async_question_form("thread-1", item),
+            json.dumps({"version": 1, "values": {"question_0": "Red", "question_1": "Circle"}}))
+        entries[-2]["item"] = {"type": "userMessage", "id": "external-reply",
+                                "content": [{"type": "text", "text": text}]}
+        self.poll(adapter)  # unchanged newest page; the old reply is outside it
+        assert self.reads(native) == 3
+        async_answer(cards)
+        until(lambda: not adapter._async_cards and not cards.pending())
+        assert not receipts
+        assert not any(m.get("method") in ("turn/start", "turn/steer") for m in native.sent)
+        assert self.reads(native) >= 5
+
+    def test_live_revision_during_head_check_forces_full_scan(self, async_sync, monkeypatch):
+        adapter, native, _cards, _receipts = async_sync
+        self.pages(native, count=20)
+        adapter._refresh_async("thread-1")
+        rpc = adapter._rpc
+        changed = []
+
+        def intervene(method, params, **kwargs):
+            result = rpc(method, params, **kwargs)
+            if not changed and method == "thread/items/list":
+                with adapter._lock:
+                    adapter._async_revision["thread-1"] = 1
+                changed.append(True)
+            return result
+
+        monkeypatch.setattr(adapter, "_rpc", intervene)
+        self.poll(adapter)
+        assert self.reads(native) == 5
+        assert adapter._async_poll_cache["thread-1"][1] == 1
+
+    def test_failed_head_check_discards_cache_and_recovers_with_full_scan(self, async_sync, monkeypatch):
+        adapter, native, _cards, _receipts = async_sync
+        self.pages(native, count=20)
+        adapter._refresh_async("thread-1")
+        rpc = adapter._rpc
+
+        def unavailable(*_args, **_kwargs):
+            raise OSError("private fixture connection failure")
+
+        monkeypatch.setattr(adapter, "_rpc", unavailable)
+        self.poll(adapter)
+        assert "thread-1" not in adapter._async_poll_cache
+        monkeypatch.setattr(adapter, "_rpc", rpc)
+        self.poll(adapter)
+        assert self.reads(native) == 4
+        assert "thread-1" not in adapter._async_errors
+
+    @pytest.mark.parametrize("invalidate", ["close", "unload", "ownership", "old-watch"])
+    def test_connection_or_capability_loss_discards_cache(self, async_sync, monkeypatch, invalidate):
+        adapter, native, cards, _receipts = async_sync
+        self.pages(native, count=20)
+        adapter._refresh_async("thread-1")
+        assert adapter._async_poll_cache
+        if invalidate == "close":
+            adapter.close()
+        elif invalidate == "unload":
+            native.loaded = []
+            adapter.reconcile()
+        elif invalidate == "ownership":
+            adapter._suspend_thread("thread-1")
+        else:
+            monkeypatch.setattr(cards, "shows_forms", lambda: False)
+            self.poll(adapter)
+        assert not adapter._async_poll_cache
 
 
 class TestAsyncAnswerAttempts:
