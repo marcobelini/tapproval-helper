@@ -1869,3 +1869,138 @@ print(String(decoding: try JSONSerialization.data(withJSONObject: results), as: 
         assert ran.returncode == 0, ran.stderr[-2000:]
         results = _json.loads(ran.stdout)
         assert len(results) == 17 and all(results.values()), results
+
+
+@pytest.mark.private_layout
+class TestSettingsButtonSnapshot:
+    def test_a_toolbar_copy_disappearing_keeps_the_same_on_glass_target(self, tmp_path):
+        """Run the actual UI helper against a controlled three-to-two AX change.
+
+        The stand-ins model the failure captured in #2073's xcresults;
+        real navigation and hit-testing are checked by ArchivedListUITests.
+        """
+        import json
+        import shutil
+        import subprocess
+        import sys
+        if sys.platform != "darwin" or not shutil.which("swiftc"):
+            pytest.skip("the UI helper uses the Mac's CoreGraphics and Swift")
+        source = (Path(__file__).parent / "WatchApp" / "TapprovalUITests"
+                  / "StoreScreenshotsUITests.swift").read_text()
+        start = source.index("    func tapSettingsButton(")
+        helper = source[start:source.index("    /// Launch at the text size", start)]
+        harness = r'''
+import Foundation
+import CoreGraphics
+
+enum ElementType { case window, button }
+protocol XCUIElementSnapshot {
+    var identifier: String { get }
+    var elementType: ElementType { get }
+    var frame: CGRect { get }
+    var children: [XCUIElementSnapshot] { get }
+}
+struct Snapshot: XCUIElementSnapshot {
+    let identifier: String
+    let elementType: ElementType
+    let frame: CGRect
+    var children: [XCUIElementSnapshot] = []
+}
+final class Screen {
+    let scenario: String
+    let glass = CGRect(x: 10, y: 20, width: 180, height: 220)
+    let target = CGRect(x: 128, y: 32, width: 28, height: 24)
+    let offGlass = CGRect(x: 250, y: 250, width: 28, height: 24)
+    var frames: [CGRect] = []
+    var errors: [String] = []
+    var taps: [[Double]] = []
+    init(_ scenario: String) {
+        self.scenario = scenario
+        // The first accessibility copy is not the on-glass toolbar button.
+        frames = scenario == "missing" ? [] : scenario == "outside" ? [offGlass]
+            : [offGlass, target, target]
+    }
+}
+var current: Screen!
+func XCTFail(_ message: String, file: StaticString = #filePath, line: UInt = #line) {
+    current.errors.append(message)
+}
+struct Coordinate {
+    let screen: Screen
+    let point: CGPoint
+    func withOffset(_ vector: CGVector) -> Coordinate {
+        Coordinate(screen: screen, point: CGPoint(x: point.x + vector.dx, y: point.y + vector.dy))
+    }
+    func tap() { screen.taps.append([Double(point.x), Double(point.y)]) }
+}
+struct Element {
+    let screen: Screen
+    let index: Int?  // nil is the containing window, never a toolbar copy
+    func waitForExistence(timeout: TimeInterval) -> Bool {
+        let existed = index.map { screen.frames.indices.contains($0) } ?? true
+        // CI: index 2 existed during the wait, then only two copies remained.
+        if screen.scenario == "shrinking", screen.frames.count == 3 {
+            screen.frames.removeLast()
+        }
+        return existed
+    }
+    var frame: CGRect {
+        guard let index else { return screen.glass }
+        guard screen.frames.indices.contains(index) else {
+            XCTFail("stale index \(index) with \(screen.frames.count) toolbar copies")
+            return .zero
+        }
+        return screen.frames[index]
+    }
+    func coordinate(withNormalizedOffset vector: CGVector) -> Coordinate {
+        let bounds = frame
+        return Coordinate(screen: screen, point: CGPoint(
+            x: bounds.minX + vector.dx * bounds.width, y: bounds.minY + vector.dy * bounds.height))
+    }
+    func snapshot() throws -> XCUIElementSnapshot {
+        if screen.scenario == "snapshot-error" { throw NSError(domain: "fixture", code: 1) }
+        return Snapshot(identifier: "window", elementType: .window, frame: screen.glass,
+                        children: screen.frames.map {
+                            Snapshot(identifier: "gearshape", elementType: .button, frame: $0)
+                        })
+    }
+}
+struct Query {
+    let screen: Screen
+    var window = false
+    func matching(identifier: String) -> Query { self }
+    var firstMatch: Element { Element(screen: screen, index: window ? nil : 0) }
+    var allElementsBoundByIndex: [Element] {
+        screen.frames.indices.map { Element(screen: screen, index: $0) }
+    }
+}
+final class XCUIApplication {
+    let screen: Screen
+    init(_ screen: Screen) { self.screen = screen }
+    var buttons: Query { Query(screen: screen) }
+    var windows: Query { Query(screen: screen, window: true) }
+}
+'''
+        harness += "\nextension XCUIApplication {\n" + helper + "}\n"
+        harness += r'''
+var results: [String: Any] = [:]
+for scenario in ["stable", "shrinking", "missing", "outside", "snapshot-error"] {
+    current = Screen(scenario)
+    XCUIApplication(current).tapSettingsButton()
+    results[scenario] = ["errors": current.errors, "taps": current.taps]
+}
+print(String(decoding: try JSONSerialization.data(withJSONObject: results), as: UTF8.self))
+'''
+        (tmp_path / "main.swift").write_text(harness)
+        binary = tmp_path / "settings-button"
+        built = subprocess.run(["swiftc", "-o", str(binary), str(tmp_path / "main.swift")],
+                               capture_output=True, text=True, timeout=300)
+        assert built.returncode == 0, built.stderr[-4000:]
+        ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+        assert ran.returncode == 0, ran.stderr[-2000:]
+        results = json.loads(ran.stdout)
+        for scenario in ("stable", "shrinking"):
+            assert results[scenario] == {"errors": [], "taps": [[142, 44]]}, results
+        for scenario in ("missing", "outside", "snapshot-error"):
+            assert results[scenario]["errors"], results
+            assert results[scenario]["taps"] == [], results

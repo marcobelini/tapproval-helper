@@ -1603,3 +1603,22 @@ def test_a_form_asking_for_a_credential_stays_on_the_computer(name):
     ("shipping", {"type": "string"}), ("keyboard", {"type": "string"}), ("primaryKey", {"type": "string"})])
 def test_an_ordinary_field_that_only_resembles_one_still_reaches_the_watch(name, field):
     assert tapproval_wire.mcp_form_schema({"type": "object", "properties": {name: field}}) is not None
+
+
+@pytest.mark.private_layout
+def test_the_short_question_screen_knows_the_heading_the_helper_sends(tmp_path, monkeypatch):
+    """The watch leaves this heading out for the question itself. Words the
+    helper changed alone would bring back a first screen without one."""
+    monkeypatch.setattr(crc, "_watches_show_forms", lambda policy: True)
+    root = Path(__file__).resolve().parent
+    swift = (root / 'WatchApp/Tapproval/QuestionCard.swift').read_text()
+    heading = re.search(r'questionHeading = "([^"]+)"', swift).group(1)
+    form = crc.question_form({"questions": [{"question": "Which?", "header": "Pick", "multiSelect": False,
+                                             "options": [{"label": "A", "description": ""}]}]})
+    assert form and form[0]["fields"][0]["label"] == "Pick\nWhich?"
+    card = {}
+    crc.ask_questions({"tier": "MEDIUM"}, {"questions": [{"question": "Which?", "options": [{"label": "A"}]}]},
+                      {"auth_file": str(tmp_path / "auth.json")},
+                      ask=lambda one, policy, project=None: card.update(one) or ("none", None))
+    assert card["headline"] == heading
+    assert (root / "codex_approvals.py").read_text().count('"headline": "%s"' % heading) == 2
